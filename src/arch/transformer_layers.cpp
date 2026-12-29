@@ -18,6 +18,40 @@ namespace si {
 
 namespace {
 
+bool disable_multi_gemm_env() noexcept {
+    static const bool dis = []() {
+        const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
+        return v && v[0] == '1';
+    }();
+    return dis;
+}
+
+void rmsnorm_heads_f32(const float* src, float* dst, uint32_t n_heads, uint32_t hd, float eps) noexcept {
+    for (uint32_t hi = 0u; hi < n_heads; ++hi) {
+        const float* sp = src + static_cast<std::size_t>(hi) * hd;
+        float* dp = dst + static_cast<std::size_t>(hi) * hd;
+        double ss = 0.0;
+        for (uint32_t d = 0u; d < hd; ++d) ss += static_cast<double>(sp[d]) * sp[d];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hd)) + eps);
+        for (uint32_t d = 0u; d < hd; ++d) dp[d] = sp[d] * inv;
+    }
+}
+
+void apply_llama4_temp_scale_f32(const ModelConfig& cfg, float* q, uint32_t seq_q,
+                                 uint32_t q_dim, uint32_t pos_offset) noexcept {
+    for (uint32_t t = 0u; t < seq_q; ++t) {
+        const float ts = cfg.llama4_temp_scale(pos_offset + t);
+        if (ts == 1.0f) continue;
+        float* row = q + static_cast<std::size_t>(t) * q_dim;
+        for (uint32_t d = 0u; d < q_dim; ++d) row[d] *= ts;
+    }
+}
+
+} // namespace
+
+
+namespace {
+
 Status run_sigmoid_mul_or_host(Device& dev, Stream& s, const Buffer& gate, Buffer& y,
                                uint32_t rows, uint32_t cols) {
     const SigmoidMulParams smp{.rows = rows, .cols = cols, .scalar_gate = false};
@@ -326,10 +360,7 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
 
     BufferPtr z_sep_buf, ba_buf, a_sep_buf;
     bool gdp_multi_done = false;
-    static const bool disable_multi_gemm = []() {
-        const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
-        return v && v[0] == '1';
-    }();
+    const bool disable_multi_gemm = disable_multi_gemm_env();
     if (!disable_multi_gemm && has_merged_qkvz && !has_merged_ba &&
         seq_q >= 1u && seq_q <= 12u && !lw.prefill_npu_dev &&
         lw.gdn_in_qkvz.dtype == DType::Q8_0 &&
@@ -920,442 +951,436 @@ Status TransformerModel::run_layer_mla(uint32_t l, uint32_t app, uint32_t kv_slo
     return Status::ok();
 }
 
-Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, LayerWeights& lw,
-                                                 Device& adev, DeviceScratch& asc, Buffer& norm_buf,
-                                                 Buffer& proj_out, uint32_t seq_q, uint32_t pos_offset,
-                                                 const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans,
-                                                 TrunkProfile& prof) {
-    Status st;
-    Stream& as = adev.default_stream();
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t layer_hd = (lw.layer_head_dim > 0u) ? lw.layer_head_dim : cfg_.head_dim;
-    const uint32_t Q_dim = cfg_.num_heads * layer_hd;
-    const uint32_t layer_kvh = cfg_.layer_num_kv_heads(l);
-    const uint32_t layer_kv_dim = layer_kvh * layer_hd;
-    const uint32_t layer_rdim = cfg_.layer_rdim(l);
-    const bool has_sep_gate = (lw.attn_gate.buf != nullptr);
-    const bool has_any_gate = lw.attn_has_output_gate || has_sep_gate;
-    // Alias attention scratch into dead GDN buffers (saves 25-69 MiB VRAM on hybrid GDN/Attn models!):
-    // - Non-gated (NemoChonk): q -> asc.gdn_qkvz, attn_out -> asc.gdn_out
-    // - Gated (Qwen4 / Muse Glimmer): q -> asc.q, gate -> asc.gdn_out, attn_out -> asc.gdn_qkvz!
-    auto& q_slot = has_any_gate ? asc.q : asc.gdn_qkvz;
-    auto q_buf_or = ensure_scratch(adev, q_slot, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
-    auto k_buf_or = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
-    auto v_buf_or = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
-    auto& ao_slot = has_any_gate ? asc.gdn_qkvz : asc.gdn_out;
-    const std::size_t ao_need = lw.attn_has_output_gate
-        ? (static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float))
-        : (static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
-    auto attn_out_or = ensure_scratch(adev, ao_slot, ao_need);
-    if (!q_buf_or || !k_buf_or || !v_buf_or || !attn_out_or) {
-        return Status::out_of_memory("attention scratch allocation failed");
-    }
-    BufferPtr q_buf = *q_buf_or;
-    BufferPtr k_buf = *k_buf_or;
-    BufferPtr v_buf = *v_buf_or;
-    BufferPtr attn_out = *attn_out_or;
-    BufferPtr q_gate_buf;
+struct StandardAttnRunner {
+    TransformerModel& self;
+    const ModelConfig& cfg;
+    uint32_t l;
+    uint32_t kv_slot;
+    TransformerModel::LayerWeights& lw;
+    Device& adev;
+    Stream& as;
+    TransformerModel::DeviceScratch& asc;
+    Buffer& norm_buf;
+    Buffer& proj_out;
+    uint32_t seq_q;
+    uint32_t pos_offset;
+    const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans;
+    TransformerModel::TrunkProfile& prof;
 
-    if (has_sep_gate) {
-        auto g_or = ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
-        if (!g_or) return Status::out_of_memory("separate attention gate scratch failed");
-        q_gate_buf = *g_or;
-        static const bool disable_multi_qgkv = []() {
-            const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
-            return v && v[0] == '1';
-        }();
-        bool fused_qgkv = false;
-        if (!lw.prefill_npu_dev && seq_q <= 6u &&
-            lw.wq.dtype == lw.attn_gate.dtype && lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
-            (lw.wq.dtype == DType::NVFP4_SPLIT || lw.wq.dtype == DType::MXFP8)) {
-            if (adev.op_fused_qkvg(as, norm_buf, *lw.wq.buf, lw.attn_gate.buf.get(), *lw.wk.buf, *lw.wv.buf,
-                                   *q_buf, q_gate_buf.get(), *k_buf, *v_buf, seq_q,
-                                   Q_dim, Q_dim, layer_kv_dim, layer_kv_dim, H,
-                                   lw.wq.dtype, lw.wq.tensor_scale, lw.attn_gate.tensor_scale,
-                                   lw.wk.tensor_scale, lw.wv.tensor_scale, true).is_ok()) {
-                fused_qgkv = true;
+    uint32_t H = 0u;
+    uint32_t layer_hd = 0u;
+    uint32_t Q_dim = 0u;
+    uint32_t layer_kvh = 0u;
+    uint32_t layer_kv_dim = 0u;
+    uint32_t layer_rdim = 0u;
+    bool has_sep_gate = false;
+    bool has_any_gate = false;
+    bool gpu_attn_done = false;
+    bool gpu_wo_done = false;
+
+    BufferPtr q_buf, k_buf, v_buf, attn_out, q_gate_buf;
+
+    StandardAttnRunner(TransformerModel& s, uint32_t layer_idx, uint32_t kv_s,
+                       TransformerModel::LayerWeights& weights, Device& dev,
+                       TransformerModel::DeviceScratch& scratch,
+                       Buffer& norm, Buffer& out, uint32_t sq, uint32_t pos,
+                       const std::vector<std::pair<uint32_t, uint32_t>>& bidir,
+                       TransformerModel::TrunkProfile& profile)
+        : self(s), cfg(s.cfg_), l(layer_idx), kv_slot(kv_s), lw(weights),
+          adev(dev), as(dev.default_stream()), asc(scratch),
+          norm_buf(norm), proj_out(out), seq_q(sq), pos_offset(pos),
+          mm_bidir_spans(bidir), prof(profile),
+          H(cfg.hidden_size),
+          layer_hd((lw.layer_head_dim > 0u) ? lw.layer_head_dim : cfg.head_dim),
+          Q_dim(cfg.num_heads * layer_hd),
+          layer_kvh(cfg.layer_num_kv_heads(l)),
+          layer_kv_dim(layer_kvh * layer_hd),
+          layer_rdim(cfg.layer_rdim(l)),
+          has_sep_gate(lw.attn_gate.buf != nullptr),
+          has_any_gate(lw.attn_has_output_gate || has_sep_gate) {}
+
+    Status alloc_scratch() {
+        // Alias attention scratch into dead GDN buffers (saves 25-69 MiB VRAM on hybrid GDN/Attn models):
+        // - Non-gated (NemoChonk): q -> asc.gdn_qkvz, attn_out -> asc.gdn_out
+        // - Gated (Qwen4 / Muse Glimmer): q -> asc.q, gate -> asc.gdn_out, attn_out -> asc.gdn_qkvz
+        auto& q_slot = has_any_gate ? asc.q : asc.gdn_qkvz;
+        auto q_buf_or = self.ensure_scratch(adev, q_slot, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+        auto k_buf_or = self.ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
+        auto v_buf_or = self.ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
+        auto& ao_slot = has_any_gate ? asc.gdn_qkvz : asc.gdn_out;
+        const std::size_t ao_need = lw.attn_has_output_gate
+            ? (static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float))
+            : (static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+        auto attn_out_or = self.ensure_scratch(adev, ao_slot, ao_need);
+        if (!q_buf_or || !k_buf_or || !v_buf_or || !attn_out_or) {
+            return Status::out_of_memory("attention scratch allocation failed");
+        }
+        q_buf = *q_buf_or;
+        k_buf = *k_buf_or;
+        v_buf = *v_buf_or;
+        attn_out = *attn_out_or;
+        return Status::ok();
+    }
+
+    static bool ensure_gpu_buf(Device& gdev, BufferPtr& slot, std::size_t bytes) {
+        if (slot && slot->size_bytes() >= bytes) return true;
+        slot.reset();
+        auto b = gdev.allocate(bytes, MemDomain::DeviceLocal);
+        if (!b) return false;
+        slot = std::move(*b);
+        return true;
+    }
+
+    bool try_stream_qkv_gpu() {
+        // Double-buffered PCIe -> GPU Tensor Core QKV prefill streaming (1 norm upload, overlapped H2D+GEMM)
+        Device& gdev = *self.dense_prefill_gpu_;
+        Stream& gs = gdev.default_stream();
+        auto& gsc = self.scratch_for(gdev);
+        const std::size_t a_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+        const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
+        const std::size_t kv_bytes = static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float);
+        std::size_t max_w = lw.wq.buf->size_bytes();
+        if (lw.has_own_kv) {
+            max_w = std::max(max_w, lw.wk.buf->size_bytes());
+            if (!lw.attn_k_eq_v) max_w = std::max(max_w, lw.wv.buf->size_bytes());
+        }
+        const std::size_t max_out = std::max(q_bytes, lw.has_own_kv ? kv_bytes : 0u);
+        std::size_t need_new = 0u;
+        if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) need_new += a_bytes;
+        if (!gsc.q    || gsc.q->size_bytes()    < max_out) need_new += max_out;
+        if (!self.dense_stream_stage_[0] || self.dense_stream_stage_[0]->size_bytes() < max_w) need_new += max_w;
+        const bool want_db = lw.has_own_kv;
+        const uint64_t free_vram = (need_new > 0u || (want_db && (!self.dense_stream_stage_[1] || self.dense_stream_stage_[1]->size_bytes() < max_w)))
+                                       ? gdev.query_free_mem_bytes() : (1ull << 40);
+        constexpr uint64_t kHeadroom = 128ull << 20;
+        if (free_vram < need_new + kHeadroom) return false;
+        if (!ensure_gpu_buf(gdev, gsc.norm, a_bytes) ||
+            !ensure_gpu_buf(gdev, gsc.q, max_out) ||
+            !ensure_gpu_buf(gdev, self.dense_stream_stage_[0], max_w)) {
+            return false;
+        }
+        bool use_db = false;
+        if (want_db) {
+            if (self.dense_stream_stage_[1] && self.dense_stream_stage_[1]->size_bytes() >= max_w) {
+                use_db = true;
+            } else if (gdev.query_free_mem_bytes() >= max_w + kHeadroom) {
+                use_db = ensure_gpu_buf(gdev, self.dense_stream_stage_[1], max_w);
             }
         }
-        if (!fused_qgkv && !disable_multi_qgkv && !lw.prefill_npu_dev &&
-            lw.wq.dtype == lw.attn_gate.dtype && lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
-            ((lw.wq.dtype == DType::NVFP4 && seq_q >= 1u) ||
-             (lw.wq.dtype == DType::Q8_0 && seq_q >= 1u && seq_q <= 12u))) {
-            const Device::GemmMultiOut mouts[4] = {
-                {lw.wq.buf.get(),        q_buf.get(),      Q_dim,        0u, Q_dim,        lw.wq.dtype,        lw.wq.tensor_scale,        0.0f},
-                {lw.attn_gate.buf.get(), q_gate_buf.get(), Q_dim,        0u, Q_dim,        lw.attn_gate.dtype, lw.attn_gate.tensor_scale, 0.0f},
-                {lw.wk.buf.get(),        k_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype,        lw.wk.tensor_scale,        0.0f},
-                {lw.wv.buf.get(),        v_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype,        lw.wv.tensor_scale,        0.0f},
-            };
-            if (adev.op_gemm_multi(as, norm_buf, mouts, 4u, seq_q, H).is_ok()) fused_qgkv = true;
+        const bool p_q = self.pin_dense_host_once(gdev, lw.wq.buf->host_ptr(), lw.wq.buf->size_bytes());
+        const bool p_k = lw.has_own_kv ? self.pin_dense_host_once(gdev, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes()) : false;
+        const bool p_v = (lw.has_own_kv && !lw.attn_k_eq_v) ? self.pin_dense_host_once(gdev, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes()) : false;
+        Status gst = gdev.copy_to_device_async(gs, *gsc.norm, 0u, norm_buf.host_ptr(), a_bytes);
+        if (gst) gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[0], 0u, lw.wq.buf->host_ptr(), lw.wq.buf->size_bytes(), 0u, p_q);
+        if (gst && lw.has_own_kv && use_db) {
+            gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[1], 0u, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes(), 1u, p_k);
         }
-        if (!fused_qgkv) {
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.attn_gate, *q_gate_buf, seq_q, Q_dim, H, /*reuse_a_preq=*/true))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+        if (gst) gst = gdev.wait_bg_copy_on_stream(gs, 0u);
+        if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *self.dense_stream_stage_[0], *gsc.q,
+                                    {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true,
+                                     .alpha = lw.wq.tensor_scale, .b_dtype = lw.wq.dtype,
+                                     .nvfp4_uniform_d = self.query_dense_nvfp4_uniform_d(lw.wq)});
+        if (gst && lw.has_own_kv && !lw.attn_k_eq_v && use_db) {
+            // Stage V into slot 0 while Q finishes & copies back
+            gst = gdev.record_compute_event(gs, 0u);
+            if (gst) gst = gdev.wait_compute_event_on_bg(0u);
+            if (gst) gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[0], 0u, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes(), 0u, p_v);
         }
-    } else if (lw.attn_has_output_gate) {
-        auto qg_or = ensure_scratch(adev, asc.gdn_qkvz, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
-        auto g_or  = ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
-        if (!qg_or || !g_or) return Status::out_of_memory("gated attention scratch failed");
-        q_gate_buf = *g_or;
-        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, **qg_or, seq_q, 2u * Q_dim, H))) return st;
-        const QGateSplitParams sp{.tokens = seq_q, .n_heads = cfg_.num_heads, .head_dim = cfg_.head_dim};
-        if (!adev.op_q_gate_split(as, **qg_or, *q_buf, *q_gate_buf, sp).is_ok()) {
-            std::vector<float> qg_h(static_cast<std::size_t>(seq_q) * 2u * Q_dim);
-            std::vector<float> q_h(static_cast<std::size_t>(seq_q) * Q_dim);
-            std::vector<float> g_h(static_cast<std::size_t>(seq_q) * Q_dim);
-            if (!(st = adev.copy_from_device(qg_h.data(), **qg_or, 0, qg_h.size() * sizeof(float)))) return st;
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                for (uint32_t h = 0; h < cfg_.num_heads; ++h) {
-                    const std::size_t src = (static_cast<std::size_t>(t) * cfg_.num_heads + h) * (2u * cfg_.head_dim);
-                    const std::size_t dst = (static_cast<std::size_t>(t) * cfg_.num_heads + h) * cfg_.head_dim;
-                    std::memcpy(q_h.data() + dst, qg_h.data() + src, cfg_.head_dim * sizeof(float));
-                    std::memcpy(g_h.data() + dst, qg_h.data() + src + cfg_.head_dim, cfg_.head_dim * sizeof(float));
-                }
+        if (gst) gst = gdev.copy_from_device(q_buf->host_ptr(), *gsc.q, 0u, q_bytes);
+        if (gst && lw.has_own_kv) {
+            const uint32_t k_slot = use_db ? 1u : 0u;
+            if (!use_db) {
+                gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[0], 0u, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes(), 0u, p_k);
             }
-            if (!(st = adev.copy_to_device(*q_buf, 0, q_h.data(), q_h.size() * sizeof(float)))) return st;
-            if (!(st = adev.copy_to_device(*q_gate_buf, 0, g_h.data(), g_h.size() * sizeof(float)))) return st;
-        }
-    } else if (!lw.has_own_kv) {
-        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-    } else {
-        const bool stream_qkv_gpu =
-            (adev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
-             seq_q >= dense_gpu_stream_min_m() && !active_lora_ &&
-             (H & 63u) == 0u && Q_dim >= 256u &&
-             dtype_supports_dense_gpu_stream(lw.wq.dtype) &&
-             lw.wq.buf && lw.wq.buf->host_ptr() && norm_buf.host_ptr() && q_buf->host_ptr() &&
-             (!lw.has_own_kv || (layer_kv_dim >= 256u && dtype_supports_dense_gpu_stream(lw.wk.dtype) &&
-                                 lw.wk.buf && lw.wk.buf->host_ptr() && k_buf->host_ptr() &&
-                                 (lw.attn_k_eq_v || (dtype_supports_dense_gpu_stream(lw.wv.dtype) &&
-                                                     lw.wv.buf && lw.wv.buf->host_ptr() && v_buf->host_ptr())))));
-        const bool use_npu_qkv = stream_qkv_gpu || !lw.has_own_kv || lw.attn_k_eq_v ||
-                                 (lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
-                                  (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf));
-        bool fused_qkv_done = false;
-        if (stream_qkv_gpu) {
-            // Double-buffered PCIe -> GPU Tensor Core QKV prefill streaming (1 norm upload, overlapped H2D+GEMM!)
-            Device& gdev = *dense_prefill_gpu_;
-            Stream& gs = gdev.default_stream();
-            DeviceScratch& gsc = scratch_for(gdev);
-            const std::size_t a_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
-            const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
-            const std::size_t kv_bytes = static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float);
-            std::size_t max_w = lw.wq.buf->size_bytes();
-            if (lw.has_own_kv) {
-                max_w = std::max(max_w, lw.wk.buf->size_bytes());
-                if (!lw.attn_k_eq_v) max_w = std::max(max_w, lw.wv.buf->size_bytes());
-            }
-            const std::size_t max_out = std::max(q_bytes, lw.has_own_kv ? kv_bytes : 0u);
-            std::size_t need_new = 0u;
-            if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) need_new += a_bytes;
-            if (!gsc.q    || gsc.q->size_bytes()    < max_out) need_new += max_out;
-            if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w) need_new += max_w;
-            const bool want_db = lw.has_own_kv;
-            const uint64_t free_vram = (need_new > 0u || (want_db && (!dense_stream_stage_[1] || dense_stream_stage_[1]->size_bytes() < max_w)))
-                                           ? gdev.query_free_mem_bytes() : (1ull << 40);
-            constexpr uint64_t kHeadroom = 128ull << 20;
-            if (free_vram >= need_new + kHeadroom) {
-                bool ok = true;
-                if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) {
-                    gsc.norm.reset();
-                    auto b = gdev.allocate(a_bytes, MemDomain::DeviceLocal);
-                    if (b) gsc.norm = std::move(*b); else ok = false;
-                }
-                if (ok && (!gsc.q || gsc.q->size_bytes() < max_out)) {
-                    gsc.q.reset();
-                    auto b = gdev.allocate(max_out, MemDomain::DeviceLocal);
-                    if (b) gsc.q = std::move(*b); else ok = false;
-                }
-                if (ok && (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w)) {
-                    dense_stream_stage_[0].reset();
-                    auto b = gdev.allocate(max_w, MemDomain::DeviceLocal);
-                    if (b) dense_stream_stage_[0] = std::move(*b); else ok = false;
-                }
-                bool use_db = false;
-                if (ok && want_db) {
-                    if (dense_stream_stage_[1] && dense_stream_stage_[1]->size_bytes() >= max_w) {
-                        use_db = true;
-                    } else if (gdev.query_free_mem_bytes() >= max_w + kHeadroom) {
-                        dense_stream_stage_[1].reset();
-                        auto b = gdev.allocate(max_w, MemDomain::DeviceLocal);
-                        if (b) { dense_stream_stage_[1] = std::move(*b); use_db = true; }
-                    }
-                }
-                if (ok) {
-                    const bool p_q = pin_dense_host_once(gdev, lw.wq.buf->host_ptr(), lw.wq.buf->size_bytes());
-                    const bool p_k = lw.has_own_kv ? pin_dense_host_once(gdev, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes()) : false;
-                    const bool p_v = (lw.has_own_kv && !lw.attn_k_eq_v) ? pin_dense_host_once(gdev, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes()) : false;
-                    Status gst = gdev.copy_to_device_async(gs, *gsc.norm, 0u, norm_buf.host_ptr(), a_bytes);
-                    if (gst) gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wq.buf->host_ptr(), lw.wq.buf->size_bytes(), 0u, p_q);
-                    if (gst && lw.has_own_kv && use_db) {
-                        gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[1], 0u, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes(), 1u, p_k);
-                    }
-                    if (gst) gst = gdev.wait_bg_copy_on_stream(gs, 0u);
-                    if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
-                                                {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true,
-                                                 .alpha = lw.wq.tensor_scale, .b_dtype = lw.wq.dtype,
-                                                 .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wq)});
-                    if (gst && lw.has_own_kv && !lw.attn_k_eq_v && use_db) {
-                        // Stage V into slot 0 while Q finishes & copies back!
-                        gst = gdev.record_compute_event(gs, 0u);
-                        if (gst) gst = gdev.wait_compute_event_on_bg(0u);
-                        if (gst) gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes(), 0u, p_v);
-                    }
-                    if (gst) gst = gdev.copy_from_device(q_buf->host_ptr(), *gsc.q, 0u, q_bytes);
-                    if (gst && lw.has_own_kv) {
-                        const uint32_t k_slot = use_db ? 1u : 0u;
-                        if (!use_db) {
-                            gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes(), 0u, p_k);
-                        }
-                        if (gst) gst = gdev.wait_bg_copy_on_stream(gs, k_slot);
-                        if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[k_slot], *gsc.q,
-                                                    {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
-                                                     .alpha = lw.wk.tensor_scale, .b_dtype = lw.wk.dtype,
-                                                     .reuse_a_preq = true,
-                                                     .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wk)});
-                        if (gst) gst = gdev.copy_from_device(k_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
-                        if (gst) {
-                            if (lw.attn_k_eq_v) {
-                                v_buf = k_buf;
-                            } else {
-                                if (!use_db) {
-                                    gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes(), 0u, p_v);
-                                }
-                                if (gst) gst = gdev.wait_bg_copy_on_stream(gs, 0u);
-                                if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
-                                                            {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
-                                                             .alpha = lw.wv.tensor_scale, .b_dtype = lw.wv.dtype,
-                                                             .reuse_a_preq = true,
-                                                             .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wv)});
-                                if (gst) gst = gdev.copy_from_device(v_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
-                            }
-                        }
-                    }
-                    if (gst) fused_qkv_done = true;
-                }
-            }
-        }
-        static const bool disable_multi_qkv = []() {
-            const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
-            return v && v[0] == '1';
-        }();
-        if (!fused_qkv_done && !use_npu_qkv && active_task_id_ < 0) {
-            if (!disable_multi_qkv && seq_q >= 1u && lw.has_own_kv && lw.attn_k_eq_v &&
-                lw.wq.dtype == lw.wk.dtype &&
-                (lw.wq.dtype == DType::NVFP4 || (lw.wq.dtype == DType::Q8_0 && seq_q <= 12u))) {
-                const Device::GemmMultiOut mouts[2] = {
-                    {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
-                    {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
-                };
-                if (adev.op_gemm_multi(as, norm_buf, mouts, 2u, seq_q, H).is_ok()) {
-                    v_buf = k_buf;
-                    fused_qkv_done = true;
-                }
-            }
-            if (!fused_qkv_done && !disable_multi_qkv && seq_q >= 1u && seq_q <= 12u && lw.has_own_kv && !lw.attn_k_eq_v &&
-                lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
-                const Device::GemmMultiOut mouts[3] = {
-                    {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
-                    {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
-                    {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, lw.wv.tensor_scale, 0.0f},
-                };
-                if (adev.op_gemm_multi(as, norm_buf, mouts, 3u, seq_q, H).is_ok()) fused_qkv_done = true;
-            }
-            if (!fused_qkv_done && lw.wq.tensor_scale == 1.0f && lw.wk.tensor_scale == 1.0f && lw.wv.tensor_scale == 1.0f) {
-                Status fq = adev.op_fused_qkv(as, norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
-                                              *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
-                                              lw.wq.dtype, lw.wk.dtype, lw.wv.dtype);
-                if (fq.is_ok()) fused_qkv_done = true;
-            }
-        }
-        if (!fused_qkv_done) {
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-            if (lw.has_own_kv) {
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+            if (gst) gst = gdev.wait_bg_copy_on_stream(gs, k_slot);
+            if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *self.dense_stream_stage_[k_slot], *gsc.q,
+                                        {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
+                                         .alpha = lw.wk.tensor_scale, .b_dtype = lw.wk.dtype,
+                                         .reuse_a_preq = true,
+                                         .nvfp4_uniform_d = self.query_dense_nvfp4_uniform_d(lw.wk)});
+            if (gst) gst = gdev.copy_from_device(k_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
+            if (gst) {
                 if (lw.attn_k_eq_v) {
                     v_buf = k_buf;
                 } else {
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                    if (!use_db) {
+                        gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[0], 0u, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes(), 0u, p_v);
+                    }
+                    if (gst) gst = gdev.wait_bg_copy_on_stream(gs, 0u);
+                    if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *self.dense_stream_stage_[0], *gsc.q,
+                                                {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
+                                                 .alpha = lw.wv.tensor_scale, .b_dtype = lw.wv.dtype,
+                                                 .reuse_a_preq = true,
+                                                 .nvfp4_uniform_d = self.query_dense_nvfp4_uniform_d(lw.wv)});
+                    if (gst) gst = gdev.copy_from_device(v_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
                 }
             }
         }
-    }
-    if (lw.attn_has_output_gate) {
-        static const bool disable_multi_kv = []() {
-            const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
-            return v && v[0] == '1';
-        }();
-        bool kv_fused = false;
-        if (!disable_multi_kv && !lw.prefill_npu_dev && seq_q >= 1u && seq_q <= 12u &&
-            lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
-            const Device::GemmMultiOut mouts[2] = {
-                {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
-                {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, lw.wv.tensor_scale, 0.0f},
-            };
-            if (adev.op_gemm_multi(as, norm_buf, mouts, 2u, seq_q, H).is_ok()) kv_fused = true;
-        }
-        if (!kv_fused) {
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
-        }
-    }
-    if (lw.bq.buf) {
-        if (!(st = adev.op_bias_add(as, *lw.bq.buf, *q_buf, {.rows = seq_q, .cols = Q_dim}))) return st;
-    }
-    if (lw.bk.buf) {
-        if (!(st = adev.op_bias_add(as, *lw.bk.buf, *k_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
-    }
-    if (lw.bv.buf) {
-        if (!(st = adev.op_bias_add(as, *lw.bv.buf, *v_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
+        return gst.is_ok();
     }
 
-    // Full-vector QK RMSNorm (OLMo 2/3 & MiniMax-M2: q_norm[Q_dim], k_norm[KV_dim])
-    if (lw.qk_norm_full) {
-        if (lw.q_norm.buf) {
-            if (!(st = adev.op_rmsnorm(as, *q_buf, *lw.q_norm.buf, *q_buf,
-                                       {.rows = seq_q, .cols = Q_dim, .eps = cfg_.rms_norm_eps,
-                                        .add_one = cfg_.qk_norm_add_one}))) return st;
-        }
-        if (lw.has_own_kv && lw.k_norm.buf) {
-            if (!(st = adev.op_rmsnorm(as, *k_buf, *lw.k_norm.buf, *k_buf,
-                                       {.rows = seq_q, .cols = layer_kv_dim, .eps = cfg_.rms_norm_eps,
-                                        .add_one = cfg_.qk_norm_add_one}))) return st;
-        }
-    }
-    const Buffer* qk_qn_buf = lw.qk_norm_full ? nullptr : lw.q_norm.buf.get();
-    const Buffer* qk_kn_buf = lw.qk_norm_full ? nullptr : lw.k_norm.buf.get();
-
-    // Fused Q/K RMSNorm + RoPE/NoPE + direct KV-cache quantize/store in ONE dispatch!
-    const uint32_t kv_layer = kv_slot;
-    const float layer_theta = cfg_.layer_theta(l);
-    const bool layer_rope_prop = cfg_.layer_is_rope_proportional(l);
-    const bool need_qk_op = (layer_theta > 0.0f) || (qk_qn_buf != nullptr) || (qk_kn_buf != nullptr) || cfg_.has_v_norm;
-    if (!lw.has_own_kv) {
-        if (need_qk_op) {
-            if (!(st = adev.op_qk_norm_rope(as, *q_buf, *q_buf, qk_qn_buf, nullptr,
-                                            {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
-                                             .n_kv_heads = 0u, .head_dim = layer_hd,
-                                             .pos_offset = pos_offset, .theta = layer_theta,
-                                             .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                             .add_one = cfg_.qk_norm_add_one,
-                                             .rope_dim = layer_rdim,
-                                             .rope_proportional = layer_rope_prop}))) return st;
-        }
-    } else {
-        bool fused_qk_kv = false;
-        if (need_qk_op && kv_cache_.shard_device(l) == &adev) {
-            if (!(st = kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
-            Status fk = adev.op_qk_norm_rope_kv_store(
-                as, *q_buf, *k_buf, *v_buf,
-                qk_qn_buf, qk_kn_buf,
-                kv_cache_.k_buffer_mut(l), kv_cache_.v_buffer_mut(l),
-                {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
-                 .n_kv_heads = layer_kvh, .head_dim = layer_hd,
-                 .pos_offset = pos_offset, .theta = layer_theta,
-                 .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                 .add_one = cfg_.qk_norm_add_one,
-                 .rope_dim = layer_rdim,
-                 .v_norm = cfg_.has_v_norm,
-                 .rope_proportional = layer_rope_prop},
-                kv_cache_.kv_dtype());
-            if (fk.is_ok()) fused_qk_kv = true;
-        }
-        if (!fused_qk_kv) {
-            BufferPtr v_norm_buf = v_buf;
-            if (cfg_.has_v_norm || lw.attn_k_eq_v) {
-                const std::size_t v_elems = static_cast<std::size_t>(seq_q) * layer_kv_dim;
-                auto vb_or = ensure_scratch(adev, asc.v, v_elems * sizeof(float));
-                if (!vb_or) return vb_or.status();
-                v_norm_buf = *vb_or;
-                if (adev.info().kind == DeviceKind::Cpu && v_buf->host_ptr() && v_norm_buf->host_ptr()) {
-                    auto* dst_v = static_cast<float*>(v_norm_buf->host_ptr());
-                    const auto* src_v = static_cast<const float*>(v_buf->host_ptr());
-                    if (cfg_.has_v_norm) {
-                        const uint32_t n_vh = seq_q * layer_kvh;
-                        for (uint32_t hi = 0; hi < n_vh; ++hi) {
-                            const float* sp = src_v + static_cast<std::size_t>(hi) * layer_hd;
-                            float* dp = dst_v + static_cast<std::size_t>(hi) * layer_hd;
-                            float ss = 0.0f;
-                            for (uint32_t d = 0; d < layer_hd; ++d) ss += sp[d] * sp[d];
-                            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(layer_hd) + cfg_.rms_norm_eps);
-                            for (uint32_t d = 0; d < layer_hd; ++d) dp[d] = sp[d] * inv;
-                        }
-                    } else if (dst_v != src_v) {
-                        std::memcpy(dst_v, src_v, v_elems * sizeof(float));
+    Status project_qkv() {
+        Status st;
+        const bool disable_multi = disable_multi_gemm_env();
+        if (has_sep_gate) {
+            auto g_or = self.ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            if (!g_or) return Status::out_of_memory("separate attention gate scratch failed");
+            q_gate_buf = *g_or;
+            bool fused_qgkv = false;
+            if (!lw.prefill_npu_dev && seq_q <= 6u &&
+                lw.wq.dtype == lw.attn_gate.dtype && lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
+                (lw.wq.dtype == DType::NVFP4_SPLIT || lw.wq.dtype == DType::MXFP8)) {
+                fused_qgkv = adev.op_fused_qkvg(as, norm_buf, *lw.wq.buf, lw.attn_gate.buf.get(), *lw.wk.buf, *lw.wv.buf,
+                                                *q_buf, q_gate_buf.get(), *k_buf, *v_buf, seq_q,
+                                                Q_dim, Q_dim, layer_kv_dim, layer_kv_dim, H,
+                                                lw.wq.dtype, lw.wq.tensor_scale, lw.attn_gate.tensor_scale,
+                                                lw.wk.tensor_scale, lw.wv.tensor_scale, true).is_ok();
+            }
+            if (!fused_qgkv && !disable_multi && !lw.prefill_npu_dev &&
+                lw.wq.dtype == lw.attn_gate.dtype && lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
+                ((lw.wq.dtype == DType::NVFP4 && seq_q >= 1u) ||
+                 (lw.wq.dtype == DType::Q8_0 && seq_q >= 1u && seq_q <= 12u))) {
+                const Device::GemmMultiOut mouts[4] = {
+                    {lw.wq.buf.get(),        q_buf.get(),      Q_dim,        0u, Q_dim,        lw.wq.dtype,        lw.wq.tensor_scale,        0.0f},
+                    {lw.attn_gate.buf.get(), q_gate_buf.get(), Q_dim,        0u, Q_dim,        lw.attn_gate.dtype, lw.attn_gate.tensor_scale, 0.0f},
+                    {lw.wk.buf.get(),        k_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype,        lw.wk.tensor_scale,        0.0f},
+                    {lw.wv.buf.get(),        v_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype,        lw.wv.tensor_scale,        0.0f},
+                };
+                fused_qgkv = adev.op_gemm_multi(as, norm_buf, mouts, 4u, seq_q, H).is_ok();
+            }
+            if (!fused_qgkv) {
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.attn_gate, *q_gate_buf, seq_q, Q_dim, H, /*reuse_a_preq=*/true))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+            }
+        } else if (lw.attn_has_output_gate) {
+            auto qg_or = self.ensure_scratch(adev, asc.gdn_qkvz, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
+            auto g_or  = self.ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            if (!qg_or || !g_or) return Status::out_of_memory("gated attention scratch failed");
+            q_gate_buf = *g_or;
+            if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, **qg_or, seq_q, 2u * Q_dim, H))) return st;
+            const QGateSplitParams sp{.tokens = seq_q, .n_heads = cfg.num_heads, .head_dim = cfg.head_dim};
+            if (!adev.op_q_gate_split(as, **qg_or, *q_buf, *q_gate_buf, sp).is_ok()) {
+                std::vector<float> qg_h(static_cast<std::size_t>(seq_q) * 2u * Q_dim);
+                std::vector<float> q_h(static_cast<std::size_t>(seq_q) * Q_dim);
+                std::vector<float> g_h(static_cast<std::size_t>(seq_q) * Q_dim);
+                if (!(st = adev.copy_from_device(qg_h.data(), **qg_or, 0, qg_h.size() * sizeof(float)))) return st;
+                for (uint32_t t = 0u; t < seq_q; ++t) {
+                    for (uint32_t h = 0u; h < cfg.num_heads; ++h) {
+                        const std::size_t src = (static_cast<std::size_t>(t) * cfg.num_heads + h) * (2u * cfg.head_dim);
+                        const std::size_t dst = (static_cast<std::size_t>(t) * cfg.num_heads + h) * cfg.head_dim;
+                        std::memcpy(q_h.data() + dst, qg_h.data() + src, cfg.head_dim * sizeof(float));
+                        std::memcpy(g_h.data() + dst, qg_h.data() + src + cfg.head_dim, cfg.head_dim * sizeof(float));
                     }
-                } else {
-                    std::vector<float> vh(v_elems);
-                    if (!(st = adev.copy_from_device(vh.data(), *v_buf, 0, v_elems * sizeof(float)))) return st;
-                    if (cfg_.has_v_norm) {
-                        const uint32_t n_vh = seq_q * layer_kvh;
-                        for (uint32_t hi = 0; hi < n_vh; ++hi) {
-                            float* hp = vh.data() + static_cast<std::size_t>(hi) * layer_hd;
-                            double ss = 0.0;
-                            for (uint32_t d = 0; d < layer_hd; ++d) ss += static_cast<double>(hp[d]) * hp[d];
-                            const float inv = 1.0f / std::sqrt(static_cast<float>(ss / layer_hd) + cfg_.rms_norm_eps);
-                            for (uint32_t d = 0; d < layer_hd; ++d) hp[d] *= inv;
-                        }
+                }
+                if (!(st = adev.copy_to_device(*q_buf, 0, q_h.data(), q_h.size() * sizeof(float)))) return st;
+                if (!(st = adev.copy_to_device(*q_gate_buf, 0, g_h.data(), g_h.size() * sizeof(float)))) return st;
+            }
+        } else if (!lw.has_own_kv) {
+            if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+        } else {
+            const bool stream_qkv_gpu =
+                (adev.info().kind == DeviceKind::Cpu && self.dense_prefill_gpu_ != nullptr &&
+                 seq_q >= dense_gpu_stream_min_m() && !self.active_lora_ &&
+                 (H & 63u) == 0u && Q_dim >= 256u &&
+                 dtype_supports_dense_gpu_stream(lw.wq.dtype) &&
+                 lw.wq.buf && lw.wq.buf->host_ptr() && norm_buf.host_ptr() && q_buf->host_ptr() &&
+                 (!lw.has_own_kv || (layer_kv_dim >= 256u && dtype_supports_dense_gpu_stream(lw.wk.dtype) &&
+                                     lw.wk.buf && lw.wk.buf->host_ptr() && k_buf->host_ptr() &&
+                                     (lw.attn_k_eq_v || (dtype_supports_dense_gpu_stream(lw.wv.dtype) &&
+                                                         lw.wv.buf && lw.wv.buf->host_ptr() && v_buf->host_ptr())))));
+            const bool use_npu_qkv = stream_qkv_gpu || !lw.has_own_kv || lw.attn_k_eq_v ||
+                                     (lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
+                                      (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf));
+            bool fused_qkv_done = stream_qkv_gpu && try_stream_qkv_gpu();
+            if (!fused_qkv_done && !use_npu_qkv && self.active_task_id_ < 0) {
+                if (!disable_multi && seq_q >= 1u && lw.has_own_kv && lw.attn_k_eq_v &&
+                    lw.wq.dtype == lw.wk.dtype &&
+                    (lw.wq.dtype == DType::NVFP4 || (lw.wq.dtype == DType::Q8_0 && seq_q <= 12u))) {
+                    const Device::GemmMultiOut mouts[2] = {
+                        {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
+                        {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
+                    };
+                    if (adev.op_gemm_multi(as, norm_buf, mouts, 2u, seq_q, H).is_ok()) {
+                        v_buf = k_buf;
+                        fused_qkv_done = true;
                     }
-                    if (!(st = adev.copy_to_device(*v_norm_buf, 0, vh.data(), v_elems * sizeof(float)))) return st;
+                }
+                if (!fused_qkv_done && !disable_multi && seq_q >= 1u && seq_q <= 12u && lw.has_own_kv && !lw.attn_k_eq_v &&
+                    lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
+                    const Device::GemmMultiOut mouts[3] = {
+                        {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
+                        {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
+                        {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, lw.wv.tensor_scale, 0.0f},
+                    };
+                    fused_qkv_done = adev.op_gemm_multi(as, norm_buf, mouts, 3u, seq_q, H).is_ok();
+                }
+                if (!fused_qkv_done && lw.wq.tensor_scale == 1.0f && lw.wk.tensor_scale == 1.0f && lw.wv.tensor_scale == 1.0f) {
+                    fused_qkv_done = adev.op_fused_qkv(as, norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
+                                                       *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
+                                                       lw.wq.dtype, lw.wk.dtype, lw.wv.dtype).is_ok();
                 }
             }
+            if (!fused_qkv_done) {
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+                if (lw.has_own_kv) {
+                    if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                    if (lw.attn_k_eq_v) {
+                        v_buf = k_buf;
+                    } else {
+                        if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                    }
+                }
+            }
+        }
+        if (lw.attn_has_output_gate) {
+            bool kv_fused = false;
+            if (!disable_multi && !lw.prefill_npu_dev && seq_q >= 1u && seq_q <= 12u &&
+                lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
+                const Device::GemmMultiOut mouts[2] = {
+                    {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
+                    {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, lw.wv.tensor_scale, 0.0f},
+                };
+                kv_fused = adev.op_gemm_multi(as, norm_buf, mouts, 2u, seq_q, H).is_ok();
+            }
+            if (!kv_fused) {
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+            }
+        }
+        if (lw.bq.buf) {
+            if (!(st = adev.op_bias_add(as, *lw.bq.buf, *q_buf, {.rows = seq_q, .cols = Q_dim}))) return st;
+        }
+        if (lw.bk.buf) {
+            if (!(st = adev.op_bias_add(as, *lw.bk.buf, *k_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
+        }
+        if (lw.bv.buf) {
+            if (!(st = adev.op_bias_add(as, *lw.bv.buf, *v_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
+        }
+        return Status::ok();
+    }
+
+    Status apply_qk_norm_rope_and_kv_store() {
+        Status st;
+        // Full-vector QK RMSNorm (OLMo 2/3 & MiniMax-M2: q_norm[Q_dim], k_norm[KV_dim])
+        if (lw.qk_norm_full) {
+            if (lw.q_norm.buf) {
+                if (!(st = adev.op_rmsnorm(as, *q_buf, *lw.q_norm.buf, *q_buf,
+                                           {.rows = seq_q, .cols = Q_dim, .eps = cfg.rms_norm_eps,
+                                            .add_one = cfg.qk_norm_add_one}))) return st;
+            }
+            if (lw.has_own_kv && lw.k_norm.buf) {
+                if (!(st = adev.op_rmsnorm(as, *k_buf, *lw.k_norm.buf, *k_buf,
+                                           {.rows = seq_q, .cols = layer_kv_dim, .eps = cfg.rms_norm_eps,
+                                            .add_one = cfg.qk_norm_add_one}))) return st;
+            }
+        }
+        const Buffer* qk_qn_buf = lw.qk_norm_full ? nullptr : lw.q_norm.buf.get();
+        const Buffer* qk_kn_buf = lw.qk_norm_full ? nullptr : lw.k_norm.buf.get();
+
+        // Fused Q/K RMSNorm + RoPE/NoPE + direct KV-cache quantize/store in ONE dispatch
+        const float layer_theta = cfg.layer_theta(l);
+        const bool layer_rope_prop = cfg.layer_is_rope_proportional(l);
+        const bool need_qk_op = (layer_theta > 0.0f) || (qk_qn_buf != nullptr) || (qk_kn_buf != nullptr) || cfg.has_v_norm;
+        if (!lw.has_own_kv) {
             if (need_qk_op) {
-                if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, qk_qn_buf, qk_kn_buf,
-                                                {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
-                                                 .n_kv_heads = layer_kvh, .head_dim = layer_hd,
+                if (!(st = adev.op_qk_norm_rope(as, *q_buf, *q_buf, qk_qn_buf, nullptr,
+                                                {.tokens = seq_q, .n_q_heads = cfg.num_heads,
+                                                 .n_kv_heads = 0u, .head_dim = layer_hd,
                                                  .pos_offset = pos_offset, .theta = layer_theta,
-                                                 .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                                 .add_one = cfg_.qk_norm_add_one,
+                                                 .eps = cfg.rms_norm_eps, .neox_style = cfg.rope_neox,
+                                                 .add_one = cfg.qk_norm_add_one,
                                                  .rope_dim = layer_rdim,
                                                  .rope_proportional = layer_rope_prop}))) return st;
             }
-            if (!(st = kv_cache_.append(kv_layer, pos_offset, seq_q, *k_buf, *v_norm_buf))) return st;
-        }
-    }
-    // Llama 4 NoPE layer position-dependent attention temperature tuning
-    if (cfg_.attn_temperature_tuning && layer_theta <= 0.0f &&
-        cfg_.llama4_temp_scale(pos_offset + seq_q - 1u) != 1.0f) {
-        const std::size_t q_elems = static_cast<std::size_t>(seq_q) * Q_dim;
-        if (adev.info().kind == DeviceKind::Cpu && q_buf->host_ptr()) {
-            auto* qp = static_cast<float*>(q_buf->host_ptr());
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                const float ts = cfg_.llama4_temp_scale(pos_offset + t);
-                if (ts == 1.0f) continue;
-                float* row = qp + static_cast<std::size_t>(t) * Q_dim;
-                for (uint32_t d = 0; d < Q_dim; ++d) row[d] *= ts;
-            }
         } else {
-            std::vector<float> qh(q_elems);
-            if (!(st = adev.copy_from_device(qh.data(), *q_buf, 0, q_elems * sizeof(float)))) return st;
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                const float ts = cfg_.llama4_temp_scale(pos_offset + t);
-                if (ts == 1.0f) continue;
-                float* row = qh.data() + static_cast<std::size_t>(t) * Q_dim;
-                for (uint32_t d = 0; d < Q_dim; ++d) row[d] *= ts;
+            bool fused_qk_kv = false;
+            if (need_qk_op && self.kv_cache_.shard_device(l) == &adev) {
+                if (!(st = self.kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
+                fused_qk_kv = adev.op_qk_norm_rope_kv_store(
+                    as, *q_buf, *k_buf, *v_buf,
+                    qk_qn_buf, qk_kn_buf,
+                    self.kv_cache_.k_buffer_mut(l), self.kv_cache_.v_buffer_mut(l),
+                    {.tokens = seq_q, .n_q_heads = cfg.num_heads,
+                     .n_kv_heads = layer_kvh, .head_dim = layer_hd,
+                     .pos_offset = pos_offset, .theta = layer_theta,
+                     .eps = cfg.rms_norm_eps, .neox_style = cfg.rope_neox,
+                     .add_one = cfg.qk_norm_add_one,
+                     .rope_dim = layer_rdim,
+                     .v_norm = cfg.has_v_norm,
+                     .rope_proportional = layer_rope_prop},
+                    self.kv_cache_.kv_dtype()).is_ok();
             }
-            if (!(st = adev.copy_to_device(*q_buf, 0, qh.data(), q_elems * sizeof(float)))) return st;
+            if (!fused_qk_kv) {
+                BufferPtr v_norm_buf = v_buf;
+                if (cfg.has_v_norm || lw.attn_k_eq_v) {
+                    const std::size_t v_elems = static_cast<std::size_t>(seq_q) * layer_kv_dim;
+                    auto vb_or = self.ensure_scratch(adev, asc.v, v_elems * sizeof(float));
+                    if (!vb_or) return vb_or.status();
+                    v_norm_buf = *vb_or;
+                    if (adev.info().kind == DeviceKind::Cpu && v_buf->host_ptr() && v_norm_buf->host_ptr()) {
+                        auto* dst_v = static_cast<float*>(v_norm_buf->host_ptr());
+                        const auto* src_v = static_cast<const float*>(v_buf->host_ptr());
+                        if (cfg.has_v_norm) {
+                            rmsnorm_heads_f32(src_v, dst_v, seq_q * layer_kvh, layer_hd, cfg.rms_norm_eps);
+                        } else if (dst_v != src_v) {
+                            std::memcpy(dst_v, src_v, v_elems * sizeof(float));
+                        }
+                    } else {
+                        std::vector<float> vh(v_elems);
+                        if (!(st = adev.copy_from_device(vh.data(), *v_buf, 0, v_elems * sizeof(float)))) return st;
+                        if (cfg.has_v_norm) {
+                            rmsnorm_heads_f32(vh.data(), vh.data(), seq_q * layer_kvh, layer_hd, cfg.rms_norm_eps);
+                        }
+                        if (!(st = adev.copy_to_device(*v_norm_buf, 0, vh.data(), v_elems * sizeof(float)))) return st;
+                    }
+                }
+                if (need_qk_op) {
+                    if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, qk_qn_buf, qk_kn_buf,
+                                                    {.tokens = seq_q, .n_q_heads = cfg.num_heads,
+                                                     .n_kv_heads = layer_kvh, .head_dim = layer_hd,
+                                                     .pos_offset = pos_offset, .theta = layer_theta,
+                                                     .eps = cfg.rms_norm_eps, .neox_style = cfg.rope_neox,
+                                                     .add_one = cfg.qk_norm_add_one,
+                                                     .rope_dim = layer_rdim,
+                                                     .rope_proportional = layer_rope_prop}))) return st;
+                }
+                if (!(st = self.kv_cache_.append(kv_slot, pos_offset, seq_q, *k_buf, *v_norm_buf))) return st;
+            }
         }
+        // Llama 4 NoPE layer position-dependent attention temperature tuning
+        if (cfg.attn_temperature_tuning && layer_theta <= 0.0f &&
+            cfg.llama4_temp_scale(pos_offset + seq_q - 1u) != 1.0f) {
+            const std::size_t q_elems = static_cast<std::size_t>(seq_q) * Q_dim;
+            if (adev.info().kind == DeviceKind::Cpu && q_buf->host_ptr()) {
+                apply_llama4_temp_scale_f32(cfg, static_cast<float*>(q_buf->host_ptr()), seq_q, Q_dim, pos_offset);
+            } else {
+                std::vector<float> qh(q_elems);
+                if (!(st = adev.copy_from_device(qh.data(), *q_buf, 0, q_elems * sizeof(float)))) return st;
+                apply_llama4_temp_scale_f32(cfg, qh.data(), seq_q, Q_dim, pos_offset);
+                if (!(st = adev.copy_to_device(*q_buf, 0, qh.data(), q_elems * sizeof(float)))) return st;
+            }
+        }
+        return Status::ok();
     }
-    prof.mark(adev, prof.attn_proj_ms);
 
-    const uint32_t seq_kv = pos_offset + seq_q;
-    bool gpu_attn_done = false;
-    bool gpu_wo_done = false;
-    if (adev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
-        !(cfg_.attention_chunk_size > 0u && !cfg_.is_full_attn_layer(l) && pos_offset + seq_q > cfg_.attention_chunk_size) &&
-        seq_q >= dense_gpu_stream_min_m() &&
-        q_buf->host_ptr() && attn_out->host_ptr() &&
-        kv_cache_.k_buffer(kv_layer).host_ptr() && kv_cache_.v_buffer(kv_layer).host_ptr()) {
-        // Stream CPU-offloaded layer SDPA (+ fused wo!) onto discrete GPU FA2 (~25-40x faster prefill!)
-        Device& gdev = *dense_prefill_gpu_;
+    Status try_stream_sdpa_wo_gpu(uint32_t seq_kv) {
+        if (!(adev.info().kind == DeviceKind::Cpu && self.dense_prefill_gpu_ != nullptr &&
+              !(cfg.attention_chunk_size > 0u && !cfg.is_full_attn_layer(l) && pos_offset + seq_q > cfg.attention_chunk_size) &&
+              seq_q >= dense_gpu_stream_min_m() &&
+              q_buf->host_ptr() && attn_out->host_ptr() &&
+              self.kv_cache_.k_buffer(kv_slot).host_ptr() && self.kv_cache_.v_buffer(kv_slot).host_ptr())) {
+            return Status::ok();
+        }
+        // Stream CPU-offloaded layer SDPA (+ fused wo) onto discrete GPU FA2 (~25-40x faster prefill)
+        Device& gdev = *self.dense_prefill_gpu_;
         Stream& gs = gdev.default_stream();
-        DeviceScratch& gsc = scratch_for(gdev);
+        auto& gsc = self.scratch_for(gdev);
         const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
         const std::size_t kv_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
-                                     kv_head_stride_bytes(kv_cache_.kv_dtype(), layer_hd);
-        const bool can_fuse_wo = !q_gate_buf && !active_lora_ &&
+                                     kv_head_stride_bytes(self.kv_cache_.kv_dtype(), layer_hd);
+        const bool can_fuse_wo = !q_gate_buf && !self.active_lora_ &&
                                  H >= 256u && (Q_dim & 63u) == 0u &&
                                  dtype_supports_dense_gpu_stream(lw.wo.dtype) &&
                                  lw.wo.buf && lw.wo.buf->host_ptr() && proj_out.host_ptr();
@@ -1364,78 +1389,74 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
         std::size_t need_new = 0u;
         if (!gsc.q        || gsc.q->size_bytes()        < q_bytes)  need_new += q_bytes;
         if (!gsc.attn_out || gsc.attn_out->size_bytes() < q_bytes)  need_new += q_bytes;
-        if (!dense_attn_k_ || dense_attn_k_->size_bytes() < kv_bytes) need_new += kv_bytes;
-        if (!dense_attn_v_ || dense_attn_v_->size_bytes() < kv_bytes) need_new += kv_bytes;
+        if (!self.dense_attn_k_ || self.dense_attn_k_->size_bytes() < kv_bytes) need_new += kv_bytes;
+        if (!self.dense_attn_v_ || self.dense_attn_v_->size_bytes() < kv_bytes) need_new += kv_bytes;
         if (can_fuse_wo) {
-            if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < wo_bytes) need_new += wo_bytes;
+            if (!self.dense_stream_stage_[0] || self.dense_stream_stage_[0]->size_bytes() < wo_bytes) need_new += wo_bytes;
             if (!gsc.proj_out || gsc.proj_out->size_bytes() < p_bytes) need_new += p_bytes;
         }
         const uint64_t free_vram = (need_new > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
         constexpr uint64_t kHeadroom = 128ull << 20;
-        if (free_vram >= need_new + kHeadroom) {
-            bool ok = true;
-            auto ensure_g = [&](BufferPtr& slot, std::size_t bytes) {
-                if (!ok) return;
-                if (!slot || slot->size_bytes() < bytes) {
-                    slot.reset();
-                    auto b = gdev.allocate(bytes, MemDomain::DeviceLocal);
-                    if (b) slot = std::move(*b); else ok = false;
-                }
-            };
-            ensure_g(gsc.q, q_bytes);
-            ensure_g(gsc.attn_out, q_bytes);
-            ensure_g(dense_attn_k_, kv_bytes);
-            ensure_g(dense_attn_v_, kv_bytes);
-            if (can_fuse_wo) {
-                ensure_g(dense_stream_stage_[0], wo_bytes);
-                ensure_g(gsc.proj_out, p_bytes);
-            }
-            if (ok) {
-                Status gst = gdev.copy_to_device_async(gs, *gsc.q, 0u, q_buf->host_ptr(), q_bytes);
-                if (gst) gst = gdev.copy_to_device_async(gs, *dense_attn_k_, 0u, kv_cache_.k_buffer(kv_layer).host_ptr(), kv_bytes);
-                if (gst) gst = gdev.copy_to_device_async(gs, *dense_attn_v_, 0u, kv_cache_.v_buffer(kv_layer).host_ptr(), kv_bytes);
-                if (gst && can_fuse_wo) {
-                    // Overlap wo weight H2D DMA on bg stream with RTX 5080 FA2 attention compute!
-                    const bool p_wo = pin_dense_host_once(gdev, lw.wo.buf->host_ptr(), wo_bytes);
-                    gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wo.buf->host_ptr(), wo_bytes, 0u, p_wo);
-                }
-                if (gst) gst = gdev.op_attention(gs, *gsc.q, *dense_attn_k_, *dense_attn_v_, *gsc.attn_out,
-                                                 {.seq_q = seq_q, .seq_kv = seq_kv,
-                                                  .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
-                                                  .head_dim = layer_hd, .pos_offset = pos_offset,
-                                                  .scale = cfg_.attn_scale, .causal = cfg_.is_causal_attn(),
-                                                  .sliding_window = cfg_.layer_window(l),
-                                                  .logit_softcap = cfg_.attn_logit_softcapping,
-                                                  .kv_dtype = kv_cache_.kv_dtype()});
-                if (gst) {
-                    gpu_attn_done = true;
-                    prof.mark(gdev, prof.attn_sdpa_ms);
-                    if (can_fuse_wo) {
-                        gst = gdev.wait_bg_copy_on_stream(gs, 0u);
-                        if (gst) gst = gdev.op_gemm(gs, *gsc.attn_out, *dense_stream_stage_[0], *gsc.proj_out,
-                                                    {.M = seq_q, .N = H, .K = Q_dim, .trans_b = true,
-                                                     .alpha = lw.wo.tensor_scale, .b_dtype = lw.wo.dtype,
-                                                     .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wo)});
-                        if (gst) gst = gdev.copy_from_device(proj_out.host_ptr(), *gsc.proj_out, 0u, p_bytes);
-                        if (gst) gpu_wo_done = true;
-                    }
-                    if (!gpu_wo_done) {
-                        if (!(st = gdev.copy_from_device(attn_out->host_ptr(), *gsc.attn_out, 0u, q_bytes))) return st;
-                    }
-                }
-            }
+        if (free_vram < need_new + kHeadroom) return Status::ok();
+        if (!ensure_gpu_buf(gdev, gsc.q, q_bytes) ||
+            !ensure_gpu_buf(gdev, gsc.attn_out, q_bytes) ||
+            !ensure_gpu_buf(gdev, self.dense_attn_k_, kv_bytes) ||
+            !ensure_gpu_buf(gdev, self.dense_attn_v_, kv_bytes)) {
+            return Status::ok();
         }
+        if (can_fuse_wo &&
+            (!ensure_gpu_buf(gdev, self.dense_stream_stage_[0], wo_bytes) ||
+             !ensure_gpu_buf(gdev, gsc.proj_out, p_bytes))) {
+            return Status::ok();
+        }
+
+        Status gst = gdev.copy_to_device_async(gs, *gsc.q, 0u, q_buf->host_ptr(), q_bytes);
+        if (gst) gst = gdev.copy_to_device_async(gs, *self.dense_attn_k_, 0u, self.kv_cache_.k_buffer(kv_slot).host_ptr(), kv_bytes);
+        if (gst) gst = gdev.copy_to_device_async(gs, *self.dense_attn_v_, 0u, self.kv_cache_.v_buffer(kv_slot).host_ptr(), kv_bytes);
+        if (gst && can_fuse_wo) {
+            const bool p_wo = self.pin_dense_host_once(gdev, lw.wo.buf->host_ptr(), wo_bytes);
+            gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[0], 0u, lw.wo.buf->host_ptr(), wo_bytes, 0u, p_wo);
+        }
+        if (gst) gst = gdev.op_attention(gs, *gsc.q, *self.dense_attn_k_, *self.dense_attn_v_, *gsc.attn_out,
+                                         {.seq_q = seq_q, .seq_kv = seq_kv,
+                                          .n_heads = cfg.num_heads, .n_kv_heads = layer_kvh,
+                                          .head_dim = layer_hd, .pos_offset = pos_offset,
+                                          .scale = cfg.attn_scale, .causal = cfg.is_causal_attn(),
+                                          .sliding_window = cfg.layer_window(l),
+                                          .logit_softcap = cfg.attn_logit_softcapping,
+                                          .kv_dtype = self.kv_cache_.kv_dtype()});
+        if (!gst) return Status::ok();
+        gpu_attn_done = true;
+        prof.mark(gdev, prof.attn_sdpa_ms);
+        if (can_fuse_wo) {
+            gst = gdev.wait_bg_copy_on_stream(gs, 0u);
+            if (gst) gst = gdev.op_gemm(gs, *gsc.attn_out, *self.dense_stream_stage_[0], *gsc.proj_out,
+                                        {.M = seq_q, .N = H, .K = Q_dim, .trans_b = true,
+                                         .alpha = lw.wo.tensor_scale, .b_dtype = lw.wo.dtype,
+                                         .nvfp4_uniform_d = self.query_dense_nvfp4_uniform_d(lw.wo)});
+            if (gst) gst = gdev.copy_from_device(proj_out.host_ptr(), *gsc.proj_out, 0u, p_bytes);
+            if (gst) gpu_wo_done = true;
+        }
+        if (!gpu_wo_done) {
+            if (Status st = gdev.copy_from_device(attn_out->host_ptr(), *gsc.attn_out, 0u, q_bytes); !st) return st;
+        }
+        return Status::ok();
     }
-    // MiniMax-M3 / MiniMax-M4 (MSA / MSA2) block-sparse GQA indexer
-    if (!gpu_attn_done && lw.msa_idx.active && kv_cache_.kv_dtype() == KVDType::F32) {
-        const uint32_t inh = (cfg_.indexer_head_count > 0u) ? cfg_.indexer_head_count : layer_kvh;
-        const uint32_t ihd = (cfg_.indexer_head_dim > 0u) ? cfg_.indexer_head_dim : layer_hd;
+
+    Status run_msa_sparse_attn(uint32_t seq_kv) {
+        // MiniMax-M3 / MiniMax-M4 (MSA / MSA2) block-sparse GQA indexer
+        if (gpu_attn_done || !lw.msa_idx.active || self.kv_cache_.kv_dtype() != KVDType::F32) {
+            return Status::ok();
+        }
+        Status st;
+        const uint32_t inh = (cfg.indexer_head_count > 0u) ? cfg.indexer_head_count : layer_kvh;
+        const uint32_t ihd = (cfg.indexer_head_dim > 0u) ? cfg.indexer_head_dim : layer_hd;
         const std::size_t idx_b = static_cast<std::size_t>(seq_q) * inh * ihd * sizeof(float);
-        auto qi_or = ensure_scratch(adev, asc.gdn_out, idx_b);
-        auto ki_or = ensure_scratch(adev, asc.gdn_ba, idx_b);
+        auto qi_or = self.ensure_scratch(adev, asc.gdn_out, idx_b);
+        auto ki_or = self.ensure_scratch(adev, asc.gdn_ba, idx_b);
         if (!qi_or || !ki_or) return Status::out_of_memory("MSA indexer scratch failed");
-        if (!(st = run_linear(adev, nullptr, 0u, norm_buf, lw.msa_idx.q_proj, **qi_or, seq_q, inh * ihd, H))) return st;
-        if (!(st = run_linear(adev, nullptr, 0u, norm_buf, lw.msa_idx.k_proj, **ki_or, seq_q, inh * ihd, H))) return st;
+        if (!(st = self.run_linear(adev, nullptr, 0u, norm_buf, lw.msa_idx.q_proj, **qi_or, seq_q, inh * ihd, H))) return st;
+        if (!(st = self.run_linear(adev, nullptr, 0u, norm_buf, lw.msa_idx.k_proj, **ki_or, seq_q, inh * ihd, H))) return st;
         std::vector<float> qi_h(static_cast<std::size_t>(seq_q) * inh * ihd);
         std::vector<float> ki_h(static_cast<std::size_t>(seq_q) * inh * ihd);
         if (!(st = adev.copy_from_device(qi_h.data(), **qi_or, 0, idx_b))) return st;
@@ -1443,136 +1464,162 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
         if (lw.msa_idx.k_cache.size() < static_cast<std::size_t>(seq_kv) * inh * ihd) {
             lw.msa_idx.k_cache.resize(static_cast<std::size_t>(seq_kv) * inh * ihd, 0.0f);
         }
-        std::memcpy(lw.msa_idx.k_cache.data() + static_cast<std::size_t>(pos_offset) * inh * ihd,
-                    ki_h.data(), idx_b);
+        std::memcpy(lw.msa_idx.k_cache.data() + static_cast<std::size_t>(pos_offset) * inh * ihd, ki_h.data(), idx_b);
 
-        const uint32_t bsz = cfg_.msa_block_size;
+        const uint32_t bsz = cfg.msa_block_size;
         const uint32_t n_blks_max = (seq_kv + bsz - 1u) / bsz;
-        if (n_blks_max > cfg_.msa_topk_blocks + cfg_.msa_init_blocks + cfg_.msa_local_blocks) {
-            std::vector<float> q_h(static_cast<std::size_t>(seq_q) * Q_dim);
-            std::vector<float> k_all(static_cast<std::size_t>(seq_kv) * layer_kv_dim);
-            std::vector<float> v_all(static_cast<std::size_t>(seq_kv) * layer_kv_dim);
-            const std::size_t q_bytes_msa = q_h.size() * sizeof(float);
-            if (!(st = adev.copy_from_device(q_h.data(), *q_buf, 0, q_bytes_msa))) return st;
-            if (!(st = adev.copy_from_device(k_all.data(), kv_cache_.k_buffer(kv_layer), 0, k_all.size() * sizeof(float)))) return st;
-            if (!(st = adev.copy_from_device(v_all.data(), kv_cache_.v_buffer(kv_layer), 0, v_all.size() * sizeof(float)))) return st;
-            const float eff_scale = (cfg_.attn_scale > 0.0f) ? cfg_.attn_scale : (1.0f / std::sqrt(static_cast<float>(layer_hd)));
-            const uint32_t gqa_rep = std::max<uint32_t>(1u, cfg_.num_heads / std::max<uint32_t>(1u, layer_kvh));
-            std::vector<float> ao_msa(static_cast<std::size_t>(seq_q) * Q_dim, 0.0f);
-            std::vector<uint32_t> sel;
-            std::vector<float> logits_buf;
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                arch_msa_select_blocks_f32(
-                    qi_h.data() + static_cast<std::size_t>(t) * inh * ihd,
-                    lw.msa_idx.k_cache.data(), pos_offset + t, inh, ihd,
-                    bsz, cfg_.msa_topk_blocks, cfg_.msa_init_blocks, cfg_.msa_local_blocks, sel);
-                const uint32_t ns = static_cast<uint32_t>(sel.size());
-                logits_buf.resize(ns);
-                for (uint32_t h = 0; h < cfg_.num_heads; ++h) {
-                    const uint32_t kh_idx = h / gqa_rep;
-                    const float* qh = q_h.data() + (static_cast<std::size_t>(t) * cfg_.num_heads + h) * layer_hd;
-                    float mx = -3.402823466e+38f;
-                    for (uint32_t si = 0; si < ns; ++si) {
-                        const float* kh = k_all.data() + (static_cast<std::size_t>(sel[si]) * layer_kvh + kh_idx) * layer_hd;
-                        float dp = 0.0f;
-                        for (uint32_t d = 0; d < layer_hd; ++d) dp += qh[d] * kh[d];
-                        dp *= eff_scale;
-                        logits_buf[si] = dp;
-                        if (dp > mx) mx = dp;
-                    }
-                    float es = 0.0f;
-                    for (uint32_t si = 0; si < ns; ++si) { logits_buf[si] = std::exp(logits_buf[si] - mx); es += logits_buf[si]; }
-                    const float inv_e = 1.0f / std::max(es, 1e-12f);
-                    float* oh = ao_msa.data() + (static_cast<std::size_t>(t) * cfg_.num_heads + h) * layer_hd;
-                    for (uint32_t si = 0; si < ns; ++si) {
-                        const float pr = logits_buf[si] * inv_e;
-                        const float* vh = v_all.data() + (static_cast<std::size_t>(sel[si]) * layer_kvh + kh_idx) * layer_hd;
-                        for (uint32_t d = 0; d < layer_hd; ++d) oh[d] += pr * vh[d];
-                    }
+        if (n_blks_max <= cfg.msa_topk_blocks + cfg.msa_init_blocks + cfg.msa_local_blocks) {
+            return Status::ok();
+        }
+        std::vector<float> q_h(static_cast<std::size_t>(seq_q) * Q_dim);
+        std::vector<float> k_all(static_cast<std::size_t>(seq_kv) * layer_kv_dim);
+        std::vector<float> v_all(static_cast<std::size_t>(seq_kv) * layer_kv_dim);
+        const std::size_t q_bytes_msa = q_h.size() * sizeof(float);
+        if (!(st = adev.copy_from_device(q_h.data(), *q_buf, 0, q_bytes_msa))) return st;
+        if (!(st = adev.copy_from_device(k_all.data(), self.kv_cache_.k_buffer(kv_slot), 0, k_all.size() * sizeof(float)))) return st;
+        if (!(st = adev.copy_from_device(v_all.data(), self.kv_cache_.v_buffer(kv_slot), 0, v_all.size() * sizeof(float)))) return st;
+        const float eff_scale = (cfg.attn_scale > 0.0f) ? cfg.attn_scale : (1.0f / std::sqrt(static_cast<float>(layer_hd)));
+        const uint32_t gqa_rep = std::max<uint32_t>(1u, cfg.num_heads / std::max<uint32_t>(1u, layer_kvh));
+        std::vector<float> ao_msa(static_cast<std::size_t>(seq_q) * Q_dim, 0.0f);
+        std::vector<uint32_t> sel;
+        std::vector<float> logits_buf;
+        for (uint32_t t = 0u; t < seq_q; ++t) {
+            arch_msa_select_blocks_f32(
+                qi_h.data() + static_cast<std::size_t>(t) * inh * ihd,
+                lw.msa_idx.k_cache.data(), pos_offset + t, inh, ihd,
+                bsz, cfg.msa_topk_blocks, cfg.msa_init_blocks, cfg.msa_local_blocks, sel);
+            const uint32_t ns = static_cast<uint32_t>(sel.size());
+            logits_buf.resize(ns);
+            for (uint32_t h = 0u; h < cfg.num_heads; ++h) {
+                const uint32_t kh_idx = h / gqa_rep;
+                const float* qh = q_h.data() + (static_cast<std::size_t>(t) * cfg.num_heads + h) * layer_hd;
+                float mx = -3.402823466e+38f;
+                for (uint32_t si = 0u; si < ns; ++si) {
+                    const float* kh = k_all.data() + (static_cast<std::size_t>(sel[si]) * layer_kvh + kh_idx) * layer_hd;
+                    float dp = 0.0f;
+                    for (uint32_t d = 0u; d < layer_hd; ++d) dp += qh[d] * kh[d];
+                    dp *= eff_scale;
+                    logits_buf[si] = dp;
+                    if (dp > mx) mx = dp;
+                }
+                float es = 0.0f;
+                for (uint32_t si = 0u; si < ns; ++si) { logits_buf[si] = std::exp(logits_buf[si] - mx); es += logits_buf[si]; }
+                const float inv_e = 1.0f / std::max(es, 1e-12f);
+                float* oh = ao_msa.data() + (static_cast<std::size_t>(t) * cfg.num_heads + h) * layer_hd;
+                for (uint32_t si = 0u; si < ns; ++si) {
+                    const float pr = logits_buf[si] * inv_e;
+                    const float* vh = v_all.data() + (static_cast<std::size_t>(sel[si]) * layer_kvh + kh_idx) * layer_hd;
+                    for (uint32_t d = 0u; d < layer_hd; ++d) oh[d] += pr * vh[d];
                 }
             }
-            if (!(st = adev.copy_to_device(*attn_out, 0, ao_msa.data(), q_bytes_msa))) return st;
-            gpu_attn_done = true;
         }
+        if (!(st = adev.copy_to_device(*attn_out, 0, ao_msa.data(), q_bytes_msa))) return st;
+        gpu_attn_done = true;
+        return Status::ok();
     }
-    if (!gpu_attn_done) {
-        const uint32_t l4_chunk = (cfg_.attention_chunk_size > 0u && !cfg_.is_full_attn_layer(l))
-            ? cfg_.attention_chunk_size : 0u;
+
+    Status run_device_sdpa(uint32_t seq_kv) {
+        if (gpu_attn_done) return Status::ok();
+        Status st;
+        const uint32_t l4_chunk = (cfg.attention_chunk_size > 0u && !cfg.is_full_attn_layer(l))
+            ? cfg.attention_chunk_size : 0u;
         if (l4_chunk > 0u && seq_q > 1u && pos_offset + seq_q > l4_chunk) {
             const std::size_t q1_b = static_cast<std::size_t>(Q_dim) * sizeof(float);
-            auto q1_or = ensure_scratch(adev, asc.gate, q1_b);
-            auto o1_or = ensure_scratch(adev, asc.up, q1_b);
+            auto q1_or = self.ensure_scratch(adev, asc.gate, q1_b);
+            auto o1_or = self.ensure_scratch(adev, asc.up, q1_b);
             if (!q1_or || !o1_or) return Status::out_of_memory("chunked attn scratch failed");
-            for (uint32_t t = 0; t < seq_q; ++t) {
+            for (uint32_t t = 0u; t < seq_q; ++t) {
                 const uint32_t p = pos_offset + t;
                 const uint32_t c_win = (p % l4_chunk) + 1u;
-                if (!(st = transfer_buffer(adev, *q_buf, static_cast<std::size_t>(t) * q1_b, adev, **q1_or, 0, q1_b))) return st;
-                if (!(st = adev.op_attention(as, **q1_or, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), **o1_or,
+                if (!(st = self.transfer_buffer(adev, *q_buf, static_cast<std::size_t>(t) * q1_b, adev, **q1_or, 0, q1_b))) return st;
+                if (!(st = adev.op_attention(as, **q1_or, self.kv_cache_.k_buffer(kv_slot), self.kv_cache_.v_buffer(kv_slot), **o1_or,
                                              {.seq_q = 1u, .seq_kv = p + 1u,
-                                              .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                              .n_heads = cfg.num_heads, .n_kv_heads = layer_kvh,
                                               .head_dim = layer_hd, .pos_offset = p,
-                                              .scale = cfg_.attn_scale, .causal = true,
+                                              .scale = cfg.attn_scale, .causal = true,
                                               .sliding_window = c_win,
-                                              .logit_softcap = cfg_.attn_logit_softcapping,
-                                              .kv_dtype = kv_cache_.kv_dtype()}))) return st;
-                if (!(st = transfer_buffer(adev, **o1_or, 0, adev, *attn_out, static_cast<std::size_t>(t) * q1_b, q1_b))) return st;
+                                              .logit_softcap = cfg.attn_logit_softcapping,
+                                              .kv_dtype = self.kv_cache_.kv_dtype()}))) return st;
+                if (!(st = self.transfer_buffer(adev, **o1_or, 0, adev, *attn_out, static_cast<std::size_t>(t) * q1_b, q1_b))) return st;
             }
         } else {
             const uint32_t eff_sw = (l4_chunk > 0u && seq_q == 1u)
                 ? ((pos_offset % l4_chunk) + 1u)
-                : cfg_.layer_window(l);
-            if (!cfg_.is_causal_attn() && eff_sw > 0u && seq_kv > eff_sw && kv_cache_.kv_dtype() == KVDType::F32) {
-                if (!(st = run_symmetric_swa_attn(adev, *q_buf, kv_cache_.k_buffer(kv_layer),
-                                                  kv_cache_.v_buffer(kv_layer), *attn_out,
-                                                  seq_q, seq_kv, pos_offset,
-                                                  cfg_.num_heads, layer_kvh, layer_hd,
-                                                  cfg_.attn_scale, eff_sw))) return st;
+                : cfg.layer_window(l);
+            if (!cfg.is_causal_attn() && eff_sw > 0u && seq_kv > eff_sw && self.kv_cache_.kv_dtype() == KVDType::F32) {
+                if (!(st = self.run_symmetric_swa_attn(adev, *q_buf, self.kv_cache_.k_buffer(kv_slot),
+                                                       self.kv_cache_.v_buffer(kv_slot), *attn_out,
+                                                       seq_q, seq_kv, pos_offset,
+                                                       cfg.num_heads, layer_kvh, layer_hd,
+                                                       cfg.attn_scale, eff_sw))) return st;
             } else {
-                if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), *attn_out,
+                if (!(st = adev.op_attention(as, *q_buf, self.kv_cache_.k_buffer(kv_slot), self.kv_cache_.v_buffer(kv_slot), *attn_out,
                                              {.seq_q = seq_q, .seq_kv = seq_kv,
-                                              .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                              .n_heads = cfg.num_heads, .n_kv_heads = layer_kvh,
                                               .head_dim = layer_hd, .pos_offset = pos_offset,
-                                              .scale = cfg_.attn_scale, .causal = cfg_.is_causal_attn(),
-                                              .sliding_window = cfg_.is_causal_attn() ? eff_sw : 0u,
-                                              .logit_softcap = cfg_.attn_logit_softcapping,
-                                              .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                                              .scale = cfg.attn_scale, .causal = cfg.is_causal_attn(),
+                                              .sliding_window = cfg.is_causal_attn() ? eff_sw : 0u,
+                                              .logit_softcap = cfg.attn_logit_softcapping,
+                                              .kv_dtype = self.kv_cache_.kv_dtype()}))) return st;
                 if (!mm_bidir_spans.empty()) {
                     const std::size_t row_b = static_cast<std::size_t>(Q_dim) * sizeof(float);
                     for (const auto& [sp_s, sp_e] : mm_bidir_spans) {
                         const uint32_t sp_len = sp_e - sp_s;
                         const std::size_t sp_b = static_cast<std::size_t>(sp_len) * row_b;
-                        auto qs_or = ensure_scratch(adev, asc.gate, sp_b);
-                        auto os_or = ensure_scratch(adev, asc.up, sp_b);
+                        auto qs_or = self.ensure_scratch(adev, asc.gate, sp_b);
+                        auto os_or = self.ensure_scratch(adev, asc.up, sp_b);
                         if (!qs_or || !os_or) return Status::out_of_memory("mm bidir attn scratch failed");
-                        if (!(st = transfer_buffer(adev, *q_buf, static_cast<std::size_t>(sp_s) * row_b, adev, **qs_or, 0, sp_b))) return st;
-                        if (!(st = adev.op_attention(as, **qs_or, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), **os_or,
+                        if (!(st = self.transfer_buffer(adev, *q_buf, static_cast<std::size_t>(sp_s) * row_b, adev, **qs_or, 0, sp_b))) return st;
+                        if (!(st = adev.op_attention(as, **qs_or, self.kv_cache_.k_buffer(kv_slot), self.kv_cache_.v_buffer(kv_slot), **os_or,
                                                      {.seq_q = sp_len, .seq_kv = pos_offset + sp_e,
-                                                      .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                                      .n_heads = cfg.num_heads, .n_kv_heads = layer_kvh,
                                                       .head_dim = layer_hd, .pos_offset = pos_offset + sp_s,
-                                                      .scale = cfg_.attn_scale, .causal = false,
+                                                      .scale = cfg.attn_scale, .causal = false,
                                                       .sliding_window = eff_sw,
-                                                      .logit_softcap = cfg_.attn_logit_softcapping,
-                                                      .kv_dtype = kv_cache_.kv_dtype()}))) return st;
-                        if (!(st = transfer_buffer(adev, **os_or, 0, adev, *attn_out, static_cast<std::size_t>(sp_s) * row_b, sp_b))) return st;
+                                                      .logit_softcap = cfg.attn_logit_softcapping,
+                                                      .kv_dtype = self.kv_cache_.kv_dtype()}))) return st;
+                        if (!(st = self.transfer_buffer(adev, **os_or, 0, adev, *attn_out, static_cast<std::size_t>(sp_s) * row_b, sp_b))) return st;
                     }
                 }
             }
         }
         prof.mark(adev, prof.attn_sdpa_ms);
+        return Status::ok();
     }
 
-    if (q_gate_buf) {
-        if (!(st = run_sigmoid_mul_or_host(adev, as, *q_gate_buf, *attn_out, seq_q, Q_dim))) return st;
-    }
+    Status run() {
+        Status st;
+        if (!(st = alloc_scratch())) return st;
+        if (!(st = project_qkv())) return st;
+        if (!(st = apply_qk_norm_rope_and_kv_store())) return st;
+        prof.mark(adev, prof.attn_proj_ms);
 
-    if (!gpu_wo_done) {
-        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim))) return st;
+        const uint32_t seq_kv = pos_offset + seq_q;
+        if (!(st = try_stream_sdpa_wo_gpu(seq_kv))) return st;
+        if (!(st = run_msa_sparse_attn(seq_kv))) return st;
+        if (!(st = run_device_sdpa(seq_kv))) return st;
+
+        if (q_gate_buf) {
+            if (!(st = run_sigmoid_mul_or_host(adev, as, *q_gate_buf, *attn_out, seq_q, Q_dim))) return st;
+        }
+        if (!gpu_wo_done) {
+            if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim))) return st;
+        }
+        if (lw.bo.buf) {
+            if (!(st = adev.op_bias_add(as, *lw.bo.buf, proj_out, {.rows = seq_q, .cols = H}))) return st;
+        }
+        prof.mark(adev, prof.attn_proj_ms);
+        return Status::ok();
     }
-    if (lw.bo.buf) {
-        if (!(st = adev.op_bias_add(as, *lw.bo.buf, proj_out, {.rows = seq_q, .cols = H}))) return st;
-    }
-    prof.mark(adev, prof.attn_proj_ms);
-    return Status::ok();
+};
+
+Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, LayerWeights& lw,
+                                                 Device& adev, DeviceScratch& asc, Buffer& norm_buf,
+                                                 Buffer& proj_out, uint32_t seq_q, uint32_t pos_offset,
+                                                 const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans,
+                                                 TrunkProfile& prof) {
+    return StandardAttnRunner(*this, l, kv_slot, lw, adev, asc, norm_buf, proj_out,
+                              seq_q, pos_offset, mm_bidir_spans, prof).run();
 }
 
 } // namespace si

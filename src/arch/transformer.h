@@ -586,6 +586,7 @@ private:
     // Dual-GPU P2P Tensor Parallelism (TP=2) for MoE / Qwen4 / NemoChonk (implemented in transformer_tp2.cpp)
     friend struct TrunkRunner;
     friend struct HybridMoeRunner;
+    friend struct StandardAttnRunner;
     friend struct Tp2TrunkRunner;
     friend struct ModelLoader;
     friend struct MtpTp2Runner;
