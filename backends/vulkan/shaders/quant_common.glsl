@@ -618,6 +618,84 @@ float FN_NAME(uint dt, uint row_base, uint unit, \
 #endif
 
 #if defined(SI_VK_DP4A_BLK) || defined(SI_VK_MOE_DP4A_UNIT)
+// Pack 4 signed 6-bit quants (q_u6 - 32 in [-32, +31]) into 4 int8 bytes branchlessly with zero inter-byte carry:
+// qh2 in {0..3} -> (qh2 + 14) in {0x0E..0x11}; shifting left 4 and masking 0xF0 yields {0xE0, 0xF0, 0x00, 0x10}.
+uint q6_pack4(uint ql_w, uint qh_w, uint lo_sh, uint qh_sh) {
+    uint ql4 = (ql_w >> lo_sh) & 0x0F0F0F0Fu;
+    uint qh2 = (qh_w >> qh_sh) & 0x03030303u;
+    return (((qh2 + 0x0E0E0E0Eu) << 4u) & 0xF0F0F0F0u) | ql4;
+}
+
+// Shared Q4_K (5u), Q5_K (9u), Q6_K (6u) 32-element DP4A unit unpacker used by both GEMM and MoE shaders.
+// BLK_OFF is a 2-byte aligned byte offset for Q6_K (210B/256), and a 4-byte word offset for Q4_K (144B) / Q5_K (176B).
+#define SI_VK_DP4A_UNPACK_K_UNIT(BUF, DT, BLK_OFF, U, SH, B0, B1, DS, DM) do { \
+    if ((DT) == 6u) { \
+        uint _bo    = (BLK_OFF); \
+        bool _unal  = (_bo & 2u) != 0u; \
+        uint _n     = (U) >> 2u; \
+        uint _t     = (U) & 3u; \
+        uint _lsh   = (_t & 2u) * 2u; \
+        uint _qsh   = _t * 2u; \
+        uint _qlo   = _n * 64u + (_t & 1u) * 32u; \
+        uint _qho   = 128u + _n * 32u; \
+        uint _sco   = 192u + _n * 8u + _t * 2u; \
+        uint _dw    = (BUF)[(_bo + 208u) >> 2u]; \
+        float _d    = _unal ? unpackHalf2x16(_dw).y : unpackHalf2x16(_dw).x; \
+        uint _sw    = (BUF)[(_bo + _sco) >> 2u] >> (((_bo + _sco) & 2u) * 8u); \
+        (DS) = _d * float(bitfieldExtract(int(_sw), 0, 8)); \
+        (DM) = _d * float(bitfieldExtract(int(_sw), 8, 8)); \
+        uint _qlwi  = (_bo + _qlo) >> 2u; \
+        uint _qhwi  = (_bo + _qho) >> 2u; \
+        uint _ql0 = (BUF)[_qlwi + 0u], _ql1 = (BUF)[_qlwi + 1u], _ql2 = (BUF)[_qlwi + 2u], _ql3 = (BUF)[_qlwi + 3u], _ql4 = (BUF)[_qlwi + 4u]; \
+        uint _qh0 = (BUF)[_qhwi + 0u], _qh1 = (BUF)[_qhwi + 1u], _qh2 = (BUF)[_qhwi + 2u], _qh3 = (BUF)[_qhwi + 3u], _qh4 = (BUF)[_qhwi + 4u]; \
+        (B0) = uvec4( \
+            q6_pack4(_unal ? ((_ql0 >> 16u) | (_ql1 << 16u)) : _ql0, _unal ? ((_qh0 >> 16u) | (_qh1 << 16u)) : _qh0, _lsh, _qsh), \
+            q6_pack4(_unal ? ((_ql1 >> 16u) | (_ql2 << 16u)) : _ql1, _unal ? ((_qh1 >> 16u) | (_qh2 << 16u)) : _qh1, _lsh, _qsh), \
+            q6_pack4(_unal ? ((_ql2 >> 16u) | (_ql3 << 16u)) : _ql2, _unal ? ((_qh2 >> 16u) | (_qh3 << 16u)) : _qh2, _lsh, _qsh), \
+            q6_pack4(_unal ? ((_ql3 >> 16u) | (_ql4 << 16u)) : _ql3, _unal ? ((_qh3 >> 16u) | (_qh4 << 16u)) : _qh3, _lsh, _qsh)); \
+        uint _ql5 = (BUF)[_qlwi + 5u], _ql6 = (BUF)[_qlwi + 6u], _ql7 = (BUF)[_qlwi + 7u], _ql8 = (BUF)[_qlwi + 8u]; \
+        uint _qh5 = (BUF)[_qhwi + 5u], _qh6 = (BUF)[_qhwi + 6u], _qh7 = (BUF)[_qhwi + 7u], _qh8 = (BUF)[_qhwi + 8u]; \
+        (B1) = uvec4( \
+            q6_pack4(_unal ? ((_ql4 >> 16u) | (_ql5 << 16u)) : _ql4, _unal ? ((_qh4 >> 16u) | (_qh5 << 16u)) : _qh4, _lsh, _qsh), \
+            q6_pack4(_unal ? ((_ql5 >> 16u) | (_ql6 << 16u)) : _ql5, _unal ? ((_qh5 >> 16u) | (_qh6 << 16u)) : _qh5, _lsh, _qsh), \
+            q6_pack4(_unal ? ((_ql6 >> 16u) | (_ql7 << 16u)) : _ql6, _unal ? ((_qh6 >> 16u) | (_qh7 << 16u)) : _qh6, _lsh, _qsh), \
+            q6_pack4(_unal ? ((_ql7 >> 16u) | (_ql8 << 16u)) : _ql7, _unal ? ((_qh7 >> 16u) | (_qh8 << 16u)) : _qh7, _lsh, _qsh)); \
+    } else { \
+        uint _bo = (BLK_OFF); \
+        vec2 _dd = unpackHalf2x16((BUF)[_bo]); \
+        uint _sc, _mn; \
+        get_scale_min_k4_words((U), (BUF)[_bo + 1u], (BUF)[_bo + 2u], (BUF)[_bo + 3u], _sc, _mn); \
+        (DS) = _dd.x * float(_sc); \
+        (DM) = -_dd.y * float(_mn); \
+        if ((DT) == 9u) { \
+            uint _qhb = _bo + 4u; \
+            uint _qb  = _bo + 12u + ((U) >> 1u) * 8u; \
+            (B0) = uvec4( \
+                (((BUF)[_qb + 0u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 0u] >> (U)) & 0x01010101u) << 4u), \
+                (((BUF)[_qb + 1u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 1u] >> (U)) & 0x01010101u) << 4u), \
+                (((BUF)[_qb + 2u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 2u] >> (U)) & 0x01010101u) << 4u), \
+                (((BUF)[_qb + 3u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 3u] >> (U)) & 0x01010101u) << 4u)); \
+            (B1) = uvec4( \
+                (((BUF)[_qb + 4u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 4u] >> (U)) & 0x01010101u) << 4u), \
+                (((BUF)[_qb + 5u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 5u] >> (U)) & 0x01010101u) << 4u), \
+                (((BUF)[_qb + 6u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 6u] >> (U)) & 0x01010101u) << 4u), \
+                (((BUF)[_qb + 7u] >> (SH)) & 0x0F0F0F0Fu) | ((((BUF)[_qhb + 7u] >> (U)) & 0x01010101u) << 4u)); \
+        } else { \
+            uint _qb = _bo + 4u + ((U) >> 1u) * 8u; \
+            (B0) = uvec4( \
+                ((BUF)[_qb + 0u] >> (SH)) & 0x0F0F0F0Fu, \
+                ((BUF)[_qb + 1u] >> (SH)) & 0x0F0F0F0Fu, \
+                ((BUF)[_qb + 2u] >> (SH)) & 0x0F0F0F0Fu, \
+                ((BUF)[_qb + 3u] >> (SH)) & 0x0F0F0F0Fu); \
+            (B1) = uvec4( \
+                ((BUF)[_qb + 4u] >> (SH)) & 0x0F0F0F0Fu, \
+                ((BUF)[_qb + 5u] >> (SH)) & 0x0F0F0F0Fu, \
+                ((BUF)[_qb + 6u] >> (SH)) & 0x0F0F0F0Fu, \
+                ((BUF)[_qb + 7u] >> (SH)) & 0x0F0F0F0Fu); \
+        } \
+    } \
+} while (false)
+
 int dp4a_half(uvec4 b, uvec4 a) {
     int s = dotPacked4x8EXT(int(b.x), int(a.x));
     s += dotPacked4x8EXT(int(b.y), int(a.y));
@@ -683,11 +761,12 @@ void unpack_iq4_pair_dp4a(uint q, out uint wlo, out uint whi) {
 
 #define SI_DEFINE_DP4A_MOE_UNIT_UNPACK(FN_NAME, BUF) \
 SI_DEFINE_UNALIGNED_READERS(FN_NAME, BUF) \
-void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out float dw) { \
+void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out float ds, out float dm) { \
     if (dt == 22u) { /* IQ3_XXS: 98B / 256 (always 2-byte aligned, subgroup-uniform parity) */ \
         float d; uint aux, q0, q1; \
         SI_IQ3XXS_LOAD_RAW(BUF, row_base, unit, d, aux, q0, q1); \
-        dw = d * (0.5 + float(aux >> 28u)) * 0.5; \
+        ds = d * (0.5 + float(aux >> 28u)) * 0.5; \
+        dm = 0.0; \
         uint k0 = aux & 127u; \
         uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
         uint k1 = (aux >> 7u) & 127u; \
@@ -713,7 +792,8 @@ void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out 
         float d = unpackHalf2x16(h0 & 0xFFFFu).x; \
         uint sl_b = (h1 >> ((u >> 1u) * 8u)) & 0xFFu; \
         uint ls = ((sl_b >> ((u & 1u) * 4u)) & 0x0Fu) | ((((h0 >> 16u) >> (2u * u)) & 3u) << 4u); \
-        dw = d * float(int(ls) - 32); \
+        ds = d * float(int(ls) - 32); \
+        dm = 0.0; \
         uint qw = w_base + 2u + (u << 2u); \
         unpack_iq4_pair_dp4a(BUF[qw + 0u], w0.x, w1.x); \
         unpack_iq4_pair_dp4a(BUF[qw + 1u], w0.y, w1.y); \
@@ -721,16 +801,32 @@ void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out 
         unpack_iq4_pair_dp4a(BUF[qw + 3u], w0.w, w1.w); \
         return; \
     } \
+    if (dt == 6u) { /* Q6_K: 210B / 256 (2-byte aligned) */ \
+        uint u = unit & 7u; \
+        SI_VK_DP4A_UNPACK_K_UNIT(BUF, 6u, row_base + (unit >> 3u) * 210u, u, (u & 1u) * 4u, w0, w1, ds, dm); \
+        return; \
+    } \
+    if (dt == 9u) { /* Q5_K: 176B / 256 (4-byte aligned) */ \
+        uint u = unit & 7u; \
+        SI_VK_DP4A_UNPACK_K_UNIT(BUF, 9u, (row_base + (unit >> 3u) * 176u) >> 2u, u, (u & 1u) * 4u, w0, w1, ds, dm); \
+        return; \
+    } \
+    if (dt == 5u) { /* Q4_K: 144B / 256 (4-byte aligned) */ \
+        uint u = unit & 7u; \
+        SI_VK_DP4A_UNPACK_K_UNIT(BUF, 5u, (row_base + (unit >> 3u) * 144u) >> 2u, u, (u & 1u) * 4u, w0, w1, ds, dm); \
+        return; \
+    } \
     /* Q8_0 (3u): 34B / 32 (always 2-byte aligned -> exactly 9 word loads instead of 18) */ \
+    dm = 0.0; \
     uint bo = row_base + unit * 34u; \
     uint wi = bo >> 2u; \
     uint w00 = BUF[wi]; \
     if ((bo & 2u) != 0u) { \
-        dw = unpackHalf2x16(w00).y; \
+        ds = unpackHalf2x16(w00).y; \
         w0 = uvec4(BUF[wi + 1u], BUF[wi + 2u], BUF[wi + 3u], BUF[wi + 4u]); \
         w1 = uvec4(BUF[wi + 5u], BUF[wi + 6u], BUF[wi + 7u], BUF[wi + 8u]); \
     } else { \
-        dw = unpackHalf2x16(w00).x; \
+        ds = unpackHalf2x16(w00).x; \
         uint t1 = BUF[wi + 1u], t2 = BUF[wi + 2u], t3 = BUF[wi + 3u], t4 = BUF[wi + 4u]; \
         uint t5 = BUF[wi + 5u], t6 = BUF[wi + 6u], t7 = BUF[wi + 7u], t8 = BUF[wi + 8u]; \
         w0 = uvec4((w00 >> 16u) | (t1 << 16u), (t1 >> 16u) | (t2 << 16u), \
@@ -742,16 +838,23 @@ void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out 
 
 #define SI_DEFINE_DP4A_MOE_UNIT_DOT(FN_NAME, BUF) \
 SI_DEFINE_DP4A_MOE_UNIT_UNPACK(FN_NAME##_unpack, BUF) \
-float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da) { \
+float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da, float sa) { \
     uvec4 _w0, _w1; \
-    float _dw; \
-    FN_NAME##_unpack(dt, row_base, unit, _w0, _w1, _dw); \
-    return float(dp4a_blk(_w0, _w1, av0, av1)) * (_dw * da); \
+    float _ds, _dm; \
+    FN_NAME##_unpack(dt, row_base, unit, _w0, _w1, _ds, _dm); \
+    if (dt == 6u) { \
+        return fma(float(dp4a_half(_w0, av0)), _ds * da, float(dp4a_half(_w1, av1)) * (_dm * da)); \
+    } \
+    if (dt == 5u || dt == 9u) { \
+        return fma(float(dp4a_blk(_w0, _w1, av0, av1)), _ds * da, _dm * sa); \
+    } \
+    return float(dp4a_blk(_w0, _w1, av0, av1)) * (_ds * da); \
 }
 
-// 1-superblock (8-unit) x 8-token cooperative SIMD8 SLM loader for grouped DP4A MoE (128 uvec4 + 64 floats = 2.25 KB):
-// With 128 threads/WG (16xSIMD8), loads all up-to-8 tokens in <= 1 uvec4 load per thread!
-#define SI_VK_DP4A_LOAD_SLM8(AQ4, AD, SXQ, SXD, SBASE, LANE, LY, CNT, UBASE, N_UNITS) do { \
+// 1-superblock (8-unit) x 8-token cooperative SIMD8 SLM loader for grouped DP4A MoE:
+// With 128 threads/WG (16xSIMD8), loads all up-to-8 tokens in <= 1 uvec4 load per thread.
+// SXS (activation slab sums) is loaded only when NEED_AS is true (compile-time constant for Q4_K/Q5_K).
+#define SI_VK_DP4A_LOAD_SLM8(AQ4, AD, SXQ, SXD, SXS, SBASE, LANE, LY, CNT, UBASE, N_UNITS, TOT_SLABS, NEED_AS) do { \
     uint _tid  = (LY) * 8u + (LANE); \
     uint _wgn  = gl_WorkGroupSize.y * 8u; \
     uint _ulen = min(8u, (N_UNITS) - (UBASE)); \
@@ -763,75 +866,89 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da)
         if (_u < _ulen) { \
             uint _gu = (SBASE)[_tk] + (UBASE) + _u; \
             (SXQ)[_idx] = (AQ4)[(_gu << 1u) + _h]; \
-            if (_h == 0u) (SXD)[(_tk << 3u) + _u] = (AD)[_gu]; \
+            if (_h == 0u) { \
+                uint _do = (_tk << 3u) + _u; \
+                (SXD)[_do] = (AD)[_gu]; \
+                if (NEED_AS) (SXS)[_do] = (AD)[(TOT_SLABS) + _gu]; \
+            } \
         } \
     } \
     barrier(); \
 } while (false)
 
-#define SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, TK, AA, AB) do { \
-    uint _qk = ((TK) << 4u) + (UL); \
-    uvec4 _x0 = (SXQ)[_qk]; \
-    int _sa = dp4a_half((WA0), _x0); \
-    int _sb = dp4a_half((WB0), _x0); \
-    uvec4 _x1 = (SXQ)[_qk + 8u]; \
-    _sa += dp4a_half((WA1), _x1); \
-    _sb += dp4a_half((WB1), _x1); \
-    float _da = (SXD)[((TK) << 3u) + (UL)]; \
-    (AA) = fma(float(_sa), (DWA) * _da, (AA)); \
-    (AB) = fma(float(_sb), (DWB) * _da, (AB)); \
+#define SI_VK_DP4A_ACCUM_TERM(DT, W0, W1, DS, DM, X0, X1, DA, SA, ACC) do { \
+    if ((DT) == 6u) { \
+        (ACC) = fma(float(dp4a_half((W0), (X0))), (DS) * (DA), \
+                    fma(float(dp4a_half((W1), (X1))), (DM) * (DA), (ACC))); \
+    } else if ((DT) == 5u || (DT) == 9u) { \
+        (ACC) = fma(float(dp4a_half((W0), (X0)) + dp4a_half((W1), (X1))), (DS) * (DA), \
+                    fma((DM), (SA), (ACC))); \
+    } else { \
+        (ACC) = fma(float(dp4a_half((W0), (X0)) + dp4a_half((W1), (X1))), (DS) * (DA), (ACC)); \
+    } \
 } while (false)
 
-#define SI_VK_DP4A_ACCUM8_PAIR_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, CNT, AA0, AA1, AA2, AA3, AA4, AA5, AA6, AA7, AB0, AB1, AB2, AB3, AB4, AB5, AB6, AB7) do { \
-    SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 0u, AA0, AB0); \
+#define SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, TK, AA, AB) do { \
+    uint _qk = ((TK) << 4u) + (UL); \
+    uint _do = ((TK) << 3u) + (UL); \
+    uvec4 _x0 = (SXQ)[_qk]; \
+    uvec4 _x1 = (SXQ)[_qk + 8u]; \
+    float _da = (SXD)[_do]; \
+    float _sa = (((DTA) == 5u || (DTA) == 9u || (DTB) == 5u || (DTB) == 9u)) ? (SXS)[_do] : 0.0; \
+    SI_VK_DP4A_ACCUM_TERM(DTA, WA0, WA1, DSA, DMA, _x0, _x1, _da, _sa, AA); \
+    SI_VK_DP4A_ACCUM_TERM(DTB, WB0, WB1, DSB, DMB, _x0, _x1, _da, _sa, AB); \
+} while (false)
+
+#define SI_VK_DP4A_ACCUM8_PAIR_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, CNT, AA0, AA1, AA2, AA3, AA4, AA5, AA6, AA7, AB0, AB1, AB2, AB3, AB4, AB5, AB6, AB7) do { \
+    SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 0u, AA0, AB0); \
     if ((CNT) > 1u) { \
-        SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 1u, AA1, AB1); \
+        SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 1u, AA1, AB1); \
         if ((CNT) > 2u) { \
-            SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 2u, AA2, AB2); \
-            if ((CNT) > 3u) SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 3u, AA3, AB3); \
+            SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 2u, AA2, AB2); \
+            if ((CNT) > 3u) SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 3u, AA3, AB3); \
         } \
     } \
     if ((CNT) > 4u) { \
-        SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 4u, AA4, AB4); \
+        SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 4u, AA4, AB4); \
         if ((CNT) > 5u) { \
-            SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 5u, AA5, AB5); \
+            SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 5u, AA5, AB5); \
             if ((CNT) > 6u) { \
-                SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 6u, AA6, AB6); \
-                if ((CNT) > 7u) SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 7u, AA7, AB7); \
+                SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 6u, AA6, AB6); \
+                if ((CNT) > 7u) SI_VK_DP4A_ACCUM1_SLM(DTA, DTB, SXQ, SXD, SXS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UL, 7u, AA7, AB7); \
             } \
         } \
     } \
 } while (false)
 
-#define SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, TK, AA, AB) do { \
+#define SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, TK, AA, AB) do { \
     uint _ik = (SBASE)[(TK)] + (UNIT); uint _qk = _ik << 1u; \
     uvec4 _x0 = (AQ4)[_qk], _x1 = (AQ4)[_qk + 1u]; float _da = (AD)[_ik]; \
-    (AA) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA)); \
-    (AB) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB)); \
+    float _sa = (((DTA) == 5u || (DTA) == 9u || (DTB) == 5u || (DTB) == 9u)) ? (AD)[(TOT_SLABS) + _ik] : 0.0; \
+    SI_VK_DP4A_ACCUM_TERM(DTA, WA0, WA1, DSA, DMA, _x0, _x1, _da, _sa, AA); \
+    SI_VK_DP4A_ACCUM_TERM(DTB, WB0, WB1, DSB, DMB, _x0, _x1, _da, _sa, AB); \
 } while (false)
 
-#define SI_VK_DP4A_ACCUM8_PAIR(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, CNT, AA0, AA1, AA2, AA3, AA4, AA5, AA6, AA7, AB0, AB1, AB2, AB3, AB4, AB5, AB6, AB7) do { \
-    SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 0u, AA0, AB0); \
+#define SI_VK_DP4A_ACCUM8_PAIR(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, CNT, AA0, AA1, AA2, AA3, AA4, AA5, AA6, AA7, AB0, AB1, AB2, AB3, AB4, AB5, AB6, AB7) do { \
+    SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 0u, AA0, AB0); \
     if ((CNT) > 1u) { \
-        SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 1u, AA1, AB1); \
+        SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 1u, AA1, AB1); \
         if ((CNT) > 2u) { \
-            SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 2u, AA2, AB2); \
-            if ((CNT) > 3u) SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 3u, AA3, AB3); \
+            SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 2u, AA2, AB2); \
+            if ((CNT) > 3u) SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 3u, AA3, AB3); \
         } \
     } \
     if ((CNT) > 4u) { \
-        SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 4u, AA4, AB4); \
+        SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 4u, AA4, AB4); \
         if ((CNT) > 5u) { \
-            SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 5u, AA5, AB5); \
+            SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 5u, AA5, AB5); \
             if ((CNT) > 6u) { \
-                SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 6u, AA6, AB6); \
-                if ((CNT) > 7u) SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 7u, AA7, AB7); \
+                SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 6u, AA6, AB6); \
+                if ((CNT) > 7u) SI_VK_DP4A_ACCUM1_GLB(DTA, DTB, AQ4, AD, SBASE, TOT_SLABS, WA0, WA1, DSA, DMA, WB0, WB1, DSB, DMB, UNIT, 7u, AA7, AB7); \
             } \
         } \
     } \
 } while (false)
 #endif
-
 
 // Shared 2-column SPEC_M subgroup reduction and alpha/beta output store epilogue.
 // Safe across SIMD8/16/32/64: m_base and m are subgroup-uniform, so early break preserves subgroupAdd convergence.

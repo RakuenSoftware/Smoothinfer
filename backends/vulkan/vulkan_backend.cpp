@@ -1704,13 +1704,13 @@ StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_moe_gu_grp_dp4a_pipe
     const uint64_t key = (static_cast<uint64_t>(g_dt) << 32u) | u_dt;
     return get_or_create_cached_pipe(
         moe_gu_grp_dp4a_pipes_, key, spirv::moe_gate_up_grouped_dp4a_spv, spirv::moe_gate_up_grouped_dp4a_spv_words,
-        7, 24, {{1u, gemv_sg_}, {2u, g_dt}, {3u, u_dt}, {4u, moe_quant_wg_y()}});
+        7, 28, {{1u, gemv_sg_}, {2u, g_dt}, {3u, u_dt}, {4u, moe_quant_wg_y()}});
 }
 
 StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_moe_dn_grp_dp4a_pipe(uint32_t d_dt) {
     return get_or_create_cached_pipe(
         moe_dn_grp_dp4a_pipes_, d_dt, spirv::moe_down_grouped_dp4a_spv, spirv::moe_down_grouped_dp4a_spv_words,
-        7, 12, {{1u, gemv_sg_}, {2u, d_dt}, {4u, moe_quant_wg_y()}});
+        7, 16, {{1u, gemv_sg_}, {2u, d_dt}, {4u, moe_quant_wg_y()}});
 }
 
 VulkanBuffer::~VulkanBuffer() {

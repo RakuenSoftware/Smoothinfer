@@ -92,6 +92,8 @@ void main() {
             tot1 = fma(ew, subgroupAdd(acc1), tot1);
         }
     } else {
+        const bool need_as = (down_dt == 5u || down_dt == 9u);
+        uint tot_slabs = pc.M * pc.top_k * n_units;
         for (uint k = 0u; k < pc.top_k; ++k) {
             int eid = TopIds[m * pc.top_k + k];
             if (eid < 0) continue;
@@ -107,8 +109,9 @@ void main() {
                 uvec4 av0 = ActQ4[qb + 0u];
                 uvec4 av1 = ActQ4[qb + 1u];
                 float da  = ActD[ad_row + unit];
-                acc0 += dot_down_dp4a(down_dt, base0, unit, av0, av1, da);
-                acc1 += dot_down_dp4a(down_dt, base1, unit, av0, av1, da);
+                float sa  = need_as ? ActD[tot_slabs + ad_row + unit] : 0.0;
+                acc0 += dot_down_dp4a(down_dt, base0, unit, av0, av1, da, sa);
+                acc1 += dot_down_dp4a(down_dt, base1, unit, av0, av1, da, sa);
             }
             tot0 = fma(ew, subgroupAdd(acc0), tot0);
             tot1 = fma(ew, subgroupAdd(acc1), tot1);

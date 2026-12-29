@@ -517,9 +517,9 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
     const uint32_t g_dt = shader_dtype_code(p.gate_dtype);
     const uint32_t u_dt = shader_dtype_code(p.up_dtype);
     const uint32_t d_dt = shader_dtype_code(p.down_dtype);
-    const bool use_dp4a_gu = has_dp4a_q8_ && is_dp4a_moe_dt(p.gate_dtype) && is_dp4a_moe_dt(p.up_dtype);
-    const bool use_dp4a_dn = has_dp4a_q8_ && is_dp4a_moe_dt(p.down_dtype);
-    const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ && is_dp4a_moe_dt(p.shexp_dtype);
+    const bool use_dp4a_gu = has_dp4a_q8_ && is_dp4a_moe_dt(p.gate_dtype, p.H) && is_dp4a_moe_dt(p.up_dtype, p.H);
+    const bool use_dp4a_dn = has_dp4a_q8_ && is_dp4a_moe_dt(p.down_dtype, p.FF);
+    const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ && is_dp4a_moe_dt(p.shexp_dtype, p.H) && is_dp4a_moe_dt(p.shexp_dtype, p.shexp_ff);
 
     const uint32_t moe_wg_y = moe_quant_wg_y();
     const uint32_t moe_rows_wg = moe_wg_y * 2u;
@@ -553,8 +553,8 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
 
         auto gu_pipe_or = get_or_create_moe_gu_grp_dp4a_pipe(g_dt, u_dt);
         if (!gu_pipe_or) return gu_pipe_or.status();
-        struct GrpGuPush { uint32_t H, FF, top_k, gate_dt, up_dt, use_gelu; } ggpc{
-            p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u
+        struct GrpGuPush { uint32_t H, FF, top_k, gate_dt, up_dt, use_gelu, M; } ggpc{
+            p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u, p.M
         };
         st = dispatch_compute(**gu_pipe_or,
                               {a_q8_buf_.get(), a_q8_d_buf_.get(), moe_task_buf_.get(), &gate_exps, &up_exps,
@@ -630,7 +630,9 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         if (Status est = ensure_buf(moe_tmp_out_, tmp_bytes); !est) return est;
         auto dn_pipe_or = get_or_create_moe_dn_grp_dp4a_pipe(d_dt);
         if (!dn_pipe_or) return dn_pipe_or.status();
-        struct GrpDnPush { uint32_t H, FF, down_dt; } gdpc{ p.H, p.FF, d_dt };
+        struct GrpDnPush { uint32_t H, FF, down_dt, total_slots; } gdpc{
+            p.H, p.FF, d_dt, static_cast<uint32_t>(p.M * p.top_k)
+        };
         st = dispatch_compute(**dn_pipe_or,
                               {moe_act_q8_.get(), moe_act_d_.get(), moe_task_buf_.get(), top_w_buf, &down_exps,
                                moe_tmp_out_.get(), iq_lut_buf_.get()},
