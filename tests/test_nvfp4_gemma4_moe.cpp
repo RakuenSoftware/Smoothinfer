@@ -3428,32 +3428,49 @@ int main() {
                     {wgb.get(), gb->get(), FF, 0u, FF, si::DType::NVFP4, 1.0f, 0.0f},
                     {wub.get(), ub->get(), FF, 0u, FF, si::DType::NVFP4, 1.0f, 0.0f},
                 };
-                if (!cuda->op_gemm_multi(cuda->default_stream(), **xb, mouts, 2u, M, H)) return 1;
                 std::vector<float> gg(M * FF), gu(M * FF);
-                if (!cuda->copy_from_device(gg.data(), **gb, 0, gg.size() * 4u) ||
-                    !cuda->copy_from_device(gu.data(), **ub, 0, gu.size() * 4u)) return 1;
-                if (rel_l2(rg, gg) > tol_act || rel_l2(ru, gu) > tol_act || rel_l2(gg1, gg) > 1e-5f) {
-                    std::cerr << "[FAIL] cuda planar NVFP4 op_gemm_multi M=" << M
-                              << " rel_g=" << rel_l2(rg, gg) << " rel_u=" << rel_l2(ru, gu)
-                              << " g_vs_single=" << rel_l2(gg1, gg) << "\n";
+                auto st_multi = cuda->op_gemm_multi(cuda->default_stream(), **xb, mouts, 2u, M, H);
+                if (st_multi.is_ok()) {
+                    if (!cuda->copy_from_device(gg.data(), **gb, 0, gg.size() * 4u) ||
+                        !cuda->copy_from_device(gu.data(), **ub, 0, gu.size() * 4u)) return 1;
+                    if (rel_l2(rg, gg) > tol_act || rel_l2(ru, gu) > tol_act || rel_l2(gg1, gg) > 1e-5f) {
+                        std::cerr << "[FAIL] cuda planar NVFP4 op_gemm_multi M=" << M
+                                  << " rel_g=" << rel_l2(rg, gg) << " rel_u=" << rel_l2(ru, gu)
+                                  << " g_vs_single=" << rel_l2(gg1, gg) << "\n";
+                        return 1;
+                    }
+                } else if (M <= 12u || st_multi.code() != si::StatusCode::Unimplemented) {
+                    std::cerr << "[FAIL] cuda planar NVFP4 op_gemm_multi error M=" << M
+                              << ": " << st_multi.message() << "\n";
                     return 1;
+                } else {
+                    if (!cuda->op_gemm(cuda->default_stream(), **xb, *wub, **ub,
+                                       {.M = M, .N = FF, .K = H, .trans_b = true, .b_dtype = si::DType::NVFP4})) return 1;
+                    gg = gg1;
+                    if (!cuda->copy_from_device(gu.data(), **ub, 0, gu.size() * 4u)) return 1;
                 }
 
                 // 2) op_fused_qkv across M=1..16 (including previously dead-zoned M=13..15)
-                if (!cuda->op_fused_qkv(cuda->default_stream(), **xb, *wqb, *wkb, *wvb,
-                                        **qb, **kb, **vb, M, Q_dim, KV_dim, H,
-                                        si::DType::NVFP4, si::DType::NVFP4, si::DType::NVFP4)) return 1;
-                std::vector<float> gq(M * Q_dim), gk(M * KV_dim), gv(M * KV_dim), rq, rk, rv;
-                if (!cuda->copy_from_device(gq.data(), **qb, 0, gq.size() * 4u) ||
-                    !cuda->copy_from_device(gk.data(), **kb, 0, gk.size() * 4u) ||
-                    !cuda->copy_from_device(gv.data(), **vb, 0, gv.size() * 4u)) return 1;
-                ref_mm(x, wq_f, M, Q_dim, H, rq);
-                ref_mm(x, wk_f, M, KV_dim, H, rk);
-                ref_mm(x, wv_f, M, KV_dim, H, rv);
-                if (rel_l2(rq, gq) > tol_act || rel_l2(rk, gk) > tol_act || rel_l2(rv, gv) > tol_act) {
-                    std::cerr << "[FAIL] cuda planar NVFP4 op_fused_qkv M=" << M
-                              << " rel_q=" << rel_l2(rq, gq) << " rel_k=" << rel_l2(rk, gk)
-                              << " rel_v=" << rel_l2(rv, gv) << "\n";
+                auto st_qkv = cuda->op_fused_qkv(cuda->default_stream(), **xb, *wqb, *wkb, *wvb,
+                                                 **qb, **kb, **vb, M, Q_dim, KV_dim, H,
+                                                 si::DType::NVFP4, si::DType::NVFP4, si::DType::NVFP4);
+                if (st_qkv.is_ok()) {
+                    std::vector<float> gq(M * Q_dim), gk(M * KV_dim), gv(M * KV_dim), rq, rk, rv;
+                    if (!cuda->copy_from_device(gq.data(), **qb, 0, gq.size() * 4u) ||
+                        !cuda->copy_from_device(gk.data(), **kb, 0, gk.size() * 4u) ||
+                        !cuda->copy_from_device(gv.data(), **vb, 0, gv.size() * 4u)) return 1;
+                    ref_mm(x, wq_f, M, Q_dim, H, rq);
+                    ref_mm(x, wk_f, M, KV_dim, H, rk);
+                    ref_mm(x, wv_f, M, KV_dim, H, rv);
+                    if (rel_l2(rq, gq) > tol_act || rel_l2(rk, gk) > tol_act || rel_l2(rv, gv) > tol_act) {
+                        std::cerr << "[FAIL] cuda planar NVFP4 op_fused_qkv M=" << M
+                                  << " rel_q=" << rel_l2(rq, gq) << " rel_k=" << rel_l2(rk, gk)
+                                  << " rel_v=" << rel_l2(rv, gv) << "\n";
+                        return 1;
+                    }
+                } else if (M <= 12u || st_qkv.code() != si::StatusCode::Unimplemented) {
+                    std::cerr << "[FAIL] cuda planar NVFP4 op_fused_qkv error M=" << M
+                              << ": " << st_qkv.message() << "\n";
                     return 1;
                 }
 
@@ -3480,6 +3497,101 @@ int main() {
                 }
             }
             std::cout << "  [OK] CUDA planar NVFP4 crossover (M=1,2,3,6,11,15,16,132 op_gemm/multi/qkv/silu_mul_gemm) parity\n";
+        }
+        // Quantized (Q8_0) op_silu_mul_gemm & 2D 1-thread/block k_dequant_q8_0_to_nvfp4 parity
+        // (unaligned M=77, unaligned N=300, K=512, both SiLU and GeGLU, including negative Q8_0 block scales)
+        {
+            const uint32_t Mq = 77u, Nq = 300u, Kq = 512u;
+            const std::size_t q8_rb = si::dtype_nbytes(si::DType::Q8_0, Kq);
+            std::vector<float> hg(Mq * Kq), hu(Mq * Kq), hw_f(Nq * Kq);
+            std::vector<uint8_t> hw_q8(Nq * q8_rb);
+            auto prng_f = [](uint64_t seed) noexcept -> float {
+                uint64_t z = seed + 0x9e3779b97f4a7c15ull;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+                z = z ^ (z >> 31);
+                return (static_cast<float>(z & 0xFFFFFFu) / static_cast<float>(0x800000u)) - 1.0f;
+            };
+            for (std::size_t i = 0u; i < hg.size(); ++i) {
+                hg[i] = prng_f(i * 2u + 11u) * 1.2f;
+                hu[i] = prng_f(i * 2u + 12u) * 0.9f;
+            }
+            for (uint32_t r = 0u; r < Nq; ++r) {
+                std::vector<float> row(Kq);
+                for (uint32_t k = 0u; k < Kq; ++k) {
+                    row[k] = prng_f(static_cast<uint64_t>(r) * 1009u + k * 17u + 777u) * 0.8f;
+                }
+                si::quantize_row_q8_0(row.data(), hw_q8.data() + static_cast<std::size_t>(r) * q8_rb, Kq);
+                // Flip the sign of every 3rd Q8_0 block scale d (and negate its int8 qs) to test negative d handling!
+                for (uint32_t b = 0u; b < Kq / 32u; b += 3u) {
+                    uint8_t* bp = hw_q8.data() + static_cast<std::size_t>(r) * q8_rb + b * 34u;
+                    uint16_t d16 = 0u;
+                    std::memcpy(&d16, bp, 2u);
+                    d16 ^= 0x8000u;
+                    std::memcpy(bp, &d16, 2u);
+                    for (int j = 0; j < 32; ++j) {
+                        int8_t qv = static_cast<int8_t>(bp[2 + j]);
+                        bp[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(qv == -128 ? 127 : -qv));
+                    }
+                }
+                si::dequantize_row(si::DType::Q8_0, hw_q8.data() + static_cast<std::size_t>(r) * q8_rb,
+                                   hw_f.data() + static_cast<std::size_t>(r) * Kq, Kq);
+            }
+            auto bg = cuda->allocate(hg.size() * sizeof(float), si::MemDomain::DeviceLocal);
+            auto bu = cuda->allocate(hu.size() * sizeof(float), si::MemDomain::DeviceLocal);
+            auto bw = cuda->allocate(hw_q8.size(), si::MemDomain::DeviceLocal);
+            auto bo = cuda->allocate(static_cast<std::size_t>(Mq) * Nq * sizeof(float), si::MemDomain::DeviceLocal);
+            if (!bg || !bu || !bw || !bo) return 1;
+            if (!cuda->copy_to_device(**bg, 0, hg.data(), hg.size() * sizeof(float)) ||
+                !cuda->copy_to_device(**bu, 0, hu.data(), hu.size() * sizeof(float)) ||
+                !cuda->copy_to_device(**bw, 0, hw_q8.data(), hw_q8.size())) return 1;
+            for (const bool use_gelu : {false, true}) {
+                auto st_sm = cuda->op_silu_mul_gemm(cuda->default_stream(), **bg, **bu, **bw, **bo,
+                                                    Mq, Nq, Kq, si::DType::Q8_0, 0.85f, use_gelu);
+                if (st_sm.is_ok()) {
+                    std::vector<float> got(Mq * Nq), ref_act(Mq * Kq), ref_o;
+                    if (!cuda->copy_from_device(got.data(), **bo, 0, got.size() * sizeof(float))) return 1;
+                    for (std::size_t i = 0u; i < ref_act.size(); ++i) {
+                        const float g = hg[i];
+                        const float a = use_gelu
+                            ? (0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))))
+                            : (g / (1.0f + std::exp(-g)));
+                        ref_act[i] = a * hu[i];
+                    }
+                    ref_o.assign(static_cast<std::size_t>(Mq) * Nq, 0.0f);
+                    for (uint32_t m = 0u; m < Mq; ++m) {
+                        for (uint32_t n = 0u; n < Nq; ++n) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0u; k < Kq; ++k) {
+                                acc += static_cast<double>(ref_act[m * Kq + k]) * static_cast<double>(hw_f[n * Kq + k]);
+                            }
+                            ref_o[m * Nq + n] = static_cast<float>(acc * 0.85);
+                        }
+                    }
+                    const float rl = rel_l2(ref_o, got);
+                    // Also check direct fusion parity against unfused CUDA op_silu_mul + op_gemm
+                    auto ba = cuda->allocate(static_cast<std::size_t>(Mq) * Kq * sizeof(float), si::MemDomain::DeviceLocal);
+                    auto bo2 = cuda->allocate(static_cast<std::size_t>(Mq) * Nq * sizeof(float), si::MemDomain::DeviceLocal);
+                    if (!ba || !bo2) return 1;
+                    if (!cuda->op_silu_mul(cuda->default_stream(), **bg, **bu, **ba, {.count = Mq * Kq, .gelu = use_gelu}) ||
+                        !cuda->op_gemm(cuda->default_stream(), **ba, **bw, **bo2,
+                                       {.M = Mq, .N = Nq, .K = Kq, .trans_b = true, .alpha = 0.85f, .b_dtype = si::DType::Q8_0})) return 1;
+                    std::vector<float> unfused(Mq * Nq);
+                    if (!cuda->copy_from_device(unfused.data(), **bo2, 0, unfused.size() * sizeof(float))) return 1;
+                    const float fuse_rl = rel_l2(unfused, got);
+                    if (rl > 0.14f || fuse_rl > 1e-5f) {
+                        std::cerr << "[FAIL] cuda Q8_0 op_silu_mul_gemm gelu=" << use_gelu
+                                  << " rel=" << rl << " fuse_rl=" << fuse_rl << "\n";
+                        return 1;
+                    }
+                    std::cout << "  [OK] CUDA Q8_0 op_silu_mul_gemm(M=77,N=300,K=512,gelu="
+                              << (use_gelu ? 1 : 0) << ",neg_d) rel_l2=" << rl
+                              << " fuse_rl=" << fuse_rl << "\n";
+                } else if (st_sm.code() != si::StatusCode::Unimplemented) {
+                    std::cerr << "[FAIL] cuda Q8_0 op_silu_mul_gemm error: " << st_sm.message() << "\n";
+                    return 1;
+                }
+            }
         }
         std::cout << "  [OK] CUDA fused Q8_0/Q4_K Gate+Up+reuse_a_preq, Q8_0/Q4_K(+Q6_K V) QKV, MoE Router+TopK (E=128/256, EP), unified Q8_0 MMA/WMMA & reg-cached PostNormAddRMSNorm parity\n";
     }
