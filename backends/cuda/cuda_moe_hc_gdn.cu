@@ -1019,6 +1019,55 @@ Status CudaDevice::run_moe_grouped(const Buffer& x, const Buffer& gate_exps, con
         const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
         const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
         const uint64_t eff_e = p.preselected_topk ? std::min<uint64_t>(eff_E, 128u) : static_cast<uint64_t>(eff_E);
+        if (has_fp4_mma_ && !nvfp4_moe_disabled() && p.M >= 16u &&
+            ((p.H & 63u) == 0u) && ((p.FF & 63u) == 0u) &&
+            static_cast<uint64_t>(p.M) * p.top_k >= eff_e * 3u) {
+            // Native Blackwell OMMA.SF.16864 Triple-FP4 (W4A12_FP4) Grouped MoE for pure DType::NVFP4 (ZERO FP16 unpack!)
+            const std::size_t x_fp4_words = static_cast<std::size_t>(p.M) * (p.H >> 3u);
+            const std::size_t x_sf_words  = static_cast<std::size_t>(p.M) * (p.H >> 6u);
+            const uint32_t a_rows = p.M * p.top_k;
+            const std::size_t a_fp4_words = static_cast<std::size_t>(a_rows) * (p.FF >> 3u);
+            const std::size_t a_sf_words  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u);
+            if (ensure_dev_buf_opt(nvfp4_a_, 3u * x_fp4_words * sizeof(uint32_t)) &&
+                ensure_dev_buf_opt(nvfp4_a_sf_, 3u * x_sf_words * sizeof(uint32_t)) &&
+                ensure_dev_buf_opt(nvfp4_b_, 3u * a_fp4_words * sizeof(uint32_t)) &&
+                ensure_dev_buf_opt(nvfp4_b_sf_, 3u * a_sf_words * sizeof(uint32_t))) {
+                nvfp4_a_invalidate();
+                auto* x_fp4_0 = static_cast<uint32_t*>(nvfp4_a_->native_handle());
+                auto* x_fp4_1 = x_fp4_0 + x_fp4_words;
+                auto* x_fp4_2 = x_fp4_1 + x_fp4_words;
+                auto* x_sf_0  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
+                auto* x_sf_1  = x_sf_0 + x_sf_words;
+                auto* x_sf_2  = x_sf_1 + x_sf_words;
+                auto* a_fp4_0 = static_cast<uint32_t*>(nvfp4_b_->native_handle());
+                auto* a_fp4_1 = a_fp4_0 + a_fp4_words;
+                auto* a_fp4_2 = a_fp4_1 + a_fp4_words;
+                auto* a_sf_0  = static_cast<uint32_t*>(nvfp4_b_sf_->native_handle());
+                auto* a_sf_1  = a_sf_0 + a_sf_words;
+                auto* a_sf_2  = a_sf_1 + a_sf_words;
+                const uint32_t x_blks = p.M * (p.H >> 4u);
+                si::gpu::k_f32_to_nvfp4_triple_rowmajor<<<(x_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(x.native_handle()),
+                    x_fp4_0, x_sf_0, x_fp4_1, x_sf_1, x_fp4_2, x_sf_2, p.M, p.H);
+                if (Status st = check_launch(); !st) return st;
+                dim3 grd_gu((p.FF + 31u) / 32u, eff_E, 1u);
+                si::gpu::k_moe_grouped_nvfp4_block_mma_gate_up<<<grd_gu, 256u, 0, stream_->handle()>>>(
+                    x_fp4_0, x_sf_0, x_fp4_1, x_sf_1, x_fp4_2, x_sf_2, exp_off_ptr, sp_ptr,
+                    static_cast<const uint8_t*>(gate_exps.native_handle()),
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    a_fp4_0, a_sf_0, a_fp4_1, a_sf_1, a_fp4_2, a_sf_2,
+                    p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
+                if (Status st = check_launch(); !st) return st;
+                zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+                dim3 grd_dn((p.H + 63u) / 64u, eff_E, 1u);
+                si::gpu::k_moe_grouped_nvfp4_block_mma_down<<<grd_dn, 256u, 0, stream_->handle()>>>(
+                    a_fp4_0, a_sf_0, a_fp4_1, a_sf_1, a_fp4_2, a_sf_2, exp_off_ptr, sp_ptr, top_w,
+                    static_cast<const uint8_t*>(down_exps.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.H, p.FF, p.top_k, dn_rb, dn_eb);
+                return check_launch();
+            }
+        }
         if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u &&
             static_cast<uint64_t>(p.M) * p.top_k >= eff_e * 3u) {
             dim3 grd_gu((p.FF + 63u) / 64u, eff_E, 1u);

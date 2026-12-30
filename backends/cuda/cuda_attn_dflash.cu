@@ -18,8 +18,15 @@ inline int sm120_fp4_attn_mode() {
     return mode;
 }
 
+inline uint32_t sm120_fp4_br(uint32_t hd, uint32_t dt, bool hq) {
+    if (hd == 512u)                   return 32u; // kDWarps=4
+    if (hd == 256u && dt == 9u && hq) return 64u; // kDWarps=2 -> fits 15-bit HI_PREC_Q in 68 KB!
+    return 128u; // kDWarps=1 -> max KV reuse & 0 cross-warp syncs
+}
+
 inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
-    const uint32_t br = (hd == 512u) ? 32u : 128u;
+    const uint32_t br = sm120_fp4_br(hd, dt, hq);
+    const uint32_t d_warps = 128u / br;
     const uint32_t qp = hq ? 2u : 1u;
     const std::size_t q_b = (dt == 9u)
         ? (static_cast<std::size_t>(qp) * br * (hd + 16u))
@@ -27,9 +34,16 @@ inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
     const std::size_t k_b = (dt == 9u)
         ? (static_cast<std::size_t>(64u) * (hd + 16u))
         : (static_cast<std::size_t>(64u) * ((hd >> 3u) + 1u) * sizeof(uint32_t));
-    const std::size_t vt_off = (q_b + k_b + 15u) & ~std::size_t{15u};
+    const std::size_t k_reg_b = (d_warps > 1u && k_b < 16384u) ? std::size_t{16384u} : k_b;
+    const std::size_t vt_off = (q_b + k_reg_b + 15u) & ~std::size_t{15u};
     const std::size_t dyn_b = vt_off + static_cast<std::size_t>(hd) * 9u * sizeof(uint32_t);
-    const std::size_t static_b = (hd == 512u) ? 14336u : ((hd == 256u) ? 8192u : 4608u);
+    const uint32_t nblk16 = hd >> 4u;
+    const uint32_t vsc_w = (nblk16 + 3u) >> 2u;
+    const std::size_t static_b =
+        static_cast<std::size_t>(br) * 4u +
+        ((dt == 5u) ? (static_cast<std::size_t>((hq ? 2u : 1u) * br + 64u) * vsc_w * 4u) : 12u) +
+        ((dt == 9u) ? (64u * (hd >> 5u) * 4u) : 256u) +
+        static_cast<std::size_t>(nblk16) * 64u * 4u + 256u;
     return dyn_b + static_b;
 }
 } // namespace
@@ -141,11 +155,8 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                   : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
                                   : (gqa >= 4u && (gqa % 4u == 0u)) ? 4u : 1u;
-            const uint32_t q_per_blk = 128u / g_pack;
             const uint32_t g_grps = (g_pack == 1u) ? gqa : (gqa / g_pack);
-            const uint32_t q_blks = (p.seq_q + q_per_blk - 1u) / q_per_blk;
             const uint32_t h_blks = p.n_kv_heads * g_grps;
-            const uint32_t base_blks = q_blks * h_blks;
             const uint32_t max_kv_all = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
             const uint32_t q0_max = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
             const uint32_t min_kv_all = (p.sliding_window > 0u && q0_max > p.sliding_window)
@@ -158,6 +169,15 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             const bool want_sm120_fp4_sk = has_fp4_mma_ && (kv_dt == 9u || kv_dt == 5u) &&
                 (fp4_mode == 1 || fp4_mode == 2 || auto_sm120_fp4_sk) &&
                 (sm120_fp4_total_smem(p.head_dim, kv_dt, false) <= max_optin_smem_);
+            static const bool env_hi_q_sk0 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
+            static const bool env_lo_q_sk0 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
+            const bool use_hi_q_fp4_sk0 = !env_lo_q_sk0 &&
+                (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
+                (env_hi_q_sk0 || (scale > 0.25f));
+            const uint32_t sk_br = want_sm120_fp4_sk ? sm120_fp4_br(p.head_dim, kv_dt, use_hi_q_fp4_sk0) : 128u;
+            const uint32_t q_per_blk = sk_br / g_pack;
+            const uint32_t q_blks = (p.seq_q + q_per_blk - 1u) / q_per_blk;
+            const uint32_t base_blks = q_blks * h_blks;
             const uint32_t n_tiles_kv = want_sm120_fp4_sk ? ((eff_span + 63u) >> 6u) : ((eff_span + 31u) >> 5u);
             const uint32_t target_splits = std::min<uint32_t>(
                 32u, std::max<uint32_t>(1u, (std::max<uint32_t>(16u, num_sms_) + base_blks - 1u) / base_blks));
@@ -342,7 +362,45 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
                 else if (kv_dt == 1u) launch_gqa.template operator()<HD_V, 1u>();
                 else                  launch_gqa.template operator()<HD_V, 0u>();
             };
-            if      (p.head_dim == 512u) dispatch_dt.template operator()<512u>();
+            const bool use_hd64_direct = (p.head_dim == 64u) && (kv_dt == 9u || kv_dt == 5u) &&
+                (gqa == 1u || gqa == 2u || gqa == 4u || gqa == 8u);
+            if (use_hd64_direct) {
+                const bool hq64 = (scale > 0.25f);
+                auto go64 = [&]<uint32_t DT_V, uint32_t GN>() {
+                    if (hq64) {
+                        si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(128u), stream_->handle(),
+                            si::gpu::k_attention_splitk_hd64_direct<DT_V, GN, true>,
+                            static_cast<const float*>(q.native_handle()),
+                            static_cast<const uint32_t*>(k.native_handle()),
+                            static_cast<const uint32_t*>(v.native_handle()),
+                            static_cast<float*>(splitk_po_->native_handle()),
+                            static_cast<float*>(splitk_ml_->native_handle()),
+                            min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
+                            scale, p.logit_softcap, p.sliding_window,
+                            capturing_graph_ ? d_pos_ : nullptr);
+                    } else {
+                        si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(128u), stream_->handle(),
+                            si::gpu::k_attention_splitk_hd64_direct<DT_V, GN, false>,
+                            static_cast<const float*>(q.native_handle()),
+                            static_cast<const uint32_t*>(k.native_handle()),
+                            static_cast<const uint32_t*>(v.native_handle()),
+                            static_cast<float*>(splitk_po_->native_handle()),
+                            static_cast<float*>(splitk_ml_->native_handle()),
+                            min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
+                            scale, p.logit_softcap, p.sliding_window,
+                            capturing_graph_ ? d_pos_ : nullptr);
+                    }
+                };
+                auto go64_gqa = [&]<uint32_t DT_V>() {
+                    if      (gqa == 8u) go64.template operator()<DT_V, 8u>();
+                    else if (gqa == 4u) go64.template operator()<DT_V, 4u>();
+                    else if (gqa == 2u) go64.template operator()<DT_V, 2u>();
+                    else                go64.template operator()<DT_V, 1u>();
+                };
+                if (kv_dt == 9u) go64_gqa.template operator()<9u>();
+                else             go64_gqa.template operator()<5u>();
+            }
+            else if (p.head_dim == 512u) dispatch_dt.template operator()<512u>();
             else if (p.head_dim == 256u) dispatch_dt.template operator()<256u>();
             else if (p.head_dim == 128u) dispatch_dt.template operator()<128u>();
             else                         dispatch_dt.template operator()<64u>();
@@ -539,17 +597,23 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             const int fp4_mode = sm120_fp4_attn_mode();
             const bool auto_sm120_fp4 = (fp4_mode < 0) &&
                 ((p.head_dim == 64u && (kv_dt == 9u || (kv_dt == 5u && scale <= 0.25f))) ||
-                 (p.head_dim == 512u && kv_dt == 5u && scale <= 0.25f));
+                 (p.head_dim == 512u && (kv_dt == 9u || (kv_dt == 5u && scale <= 0.25f))));
             const bool want_sm120_fp4 = has_fp4_mma_ && (kv_dt == 9u || kv_dt == 5u) &&
                 (fp4_mode == 1 || fp4_mode == 2 || auto_sm120_fp4) &&
                 p.seq_q >= 8u && (p.n_heads % p.n_kv_heads == 0u) &&
                 (sm120_fp4_total_smem(p.head_dim, kv_dt, false) <= max_optin_smem_);
             if (want_sm120_fp4) {
+                static const bool env_hi_q_fp4 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
+                static const bool env_lo_q_fp4 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
+                const bool use_hi_q_fp4 = !env_lo_q_fp4 &&
+                    (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
+                    (env_hi_q_fp4 || (scale > 0.25f));
+                const uint32_t fp4_br = sm120_fp4_br(p.head_dim, kv_dt, use_hi_q_fp4);
                 uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                 : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
                                 : (gqa >= 4u && (gqa % 4u == 0u)) ? 4u : 1u;
                 auto ctas_for_gp = [&](uint32_t gp) -> uint32_t {
-                    const uint32_t qpb = fa2_br / gp;
+                    const uint32_t qpb = fp4_br / gp;
                     const uint32_t grps = (gp == 1u) ? gqa : (gqa / gp);
                     return ((p.seq_q + qpb - 1u) / qpb) * p.n_kv_heads * grps;
                 };
@@ -558,14 +622,9 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
                     else if (g_pack == 8u)  g_pack = 4u;
                     else                    g_pack = 1u;
                 }
-                const uint32_t q_per_blk = fa2_br / g_pack;
+                const uint32_t q_per_blk = fp4_br / g_pack;
                 const uint32_t g_grps = (g_pack == 1u) ? gqa : (gqa / g_pack);
                 dim3 grd((p.seq_q + q_per_blk - 1u) / q_per_blk, p.n_kv_heads * g_grps);
-                static const bool env_hi_q_fp4 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
-                static const bool env_lo_q_fp4 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
-                const bool use_hi_q_fp4 = !env_lo_q_fp4 &&
-                    (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
-                    (env_hi_q_fp4 || (scale > 0.25f));
                 const bool use_dual_p = (fp4_mode != 1);
                 launch_fa2_sm120_fp4(
                     stream_->handle(), grd,
@@ -721,6 +780,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             else                         launch_gqa_fa2.template operator()<64u>();
             return check_launch();
         }
+        if (p.head_dim <= 256u) {
         dim3 grd((p.seq_q + 31u) / 32u, p.n_heads);
         if (p.head_dim == 64u) {
             si::gpu::k_attention_prefill_wmma<64u><<<grd, 256u, 0, stream_->handle()>>>(
@@ -748,6 +808,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
                 p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
         }
         return check_launch();
+        }
     }
 
     if (p.seq_q >= 2u && p.head_dim <= 256u) {

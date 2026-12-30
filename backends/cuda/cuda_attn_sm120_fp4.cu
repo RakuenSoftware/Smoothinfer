@@ -249,6 +249,14 @@ __device__ __forceinline__ void fa2_transpose_p4_lanes(
 #endif
 }
 
+template <uint32_t HD, uint32_t KV_DT, bool HI_PREC_Q>
+__host__ __device__ constexpr uint32_t sm120_fp4_d_warps() {
+    if constexpr (HD == 64u)        return 1u; // kBr=128, kNTiles=8  (2 CTAs/SM)
+    else if constexpr (HD == 128u)  return 1u; // kBr=128, kNTiles=16 (2 CTAs/SM for !HQ, max KV reuse)
+    else if constexpr (HD == 256u)  return (KV_DT == 9u && HI_PREC_Q) ? 2u : 1u; // kBr=64 fits 15-bit Q in 68 KB; kBr=128 fastest for !HQ!
+    else                            return 4u; // HD=512: kBr=32, kNTiles=16 (fits 15-bit Q in 98 KB)
+}
+
 template <uint32_t HD, uint32_t KV_DT, bool SPLIT_K = false, bool HI_PREC_Q = false, bool DUAL_P = false>
 __global__ void __launch_bounds__(256, (HD <= 128u && !HI_PREC_Q) ? 2 : 1)
 k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* __restrict__ K,
@@ -263,8 +271,9 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                                   const uint32_t* __restrict__ pos_ptr = nullptr) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     static_assert(KV_DT == 9u || KV_DT == 5u, "k_attention_prefill_fa2_sm120_fp4 supports KV_DT=9 (Q8_NVFP4) and KV_DT=5 (NVFP4/NVFP4)");
-    constexpr bool     kSplitD4   = (HD == 512u);
-    constexpr uint32_t kBr        = kSplitD4 ? 32u : 128u;
+    constexpr uint32_t kDWarps    = sm120_fp4_d_warps<HD, KV_DT, HI_PREC_Q>();
+    constexpr uint32_t kRowWarps  = 8u / kDWarps;
+    constexpr uint32_t kBr        = kRowWarps * 16u;        // 128 / 64 / 32 / 32
     constexpr uint32_t kBc        = 64u;
     const uint32_t kGShift        = (g_pack == 16u) ? 4u : ((g_pack == 8u) ? 3u : ((g_pack == 4u) ? 2u : 0u));
     const uint32_t kGMask         = g_pack - 1u;
@@ -277,15 +286,15 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
     constexpr uint32_t kVScW      = (kNBlk16 + 3u) >> 2u;   // uint32 scale words per token (1/2/4/8)
     constexpr uint32_t kVDataW    = HD >> 3u;               // uint32 E2M1 words per token (8/16/32/64)
     constexpr uint32_t kFp4LdmW   = kVDataW + 1u;           // bank-conflict padded stride for FP4 Q/K
-    constexpr uint32_t kNTiles    = kSplitD4 ? 16u : (HD >> 3u); // 8 / 16 / 32 / 16(x4 warps)
-    constexpr uint32_t kBPerWarp  = kNTiles >> 1u;          // 4 / 8 / 16 / 8 16-channel V blocks per warp
+    constexpr uint32_t kNTiles    = (HD >> 3u) / kDWarps;   // 8 / 8 / 8 / 16 N-tiles per warp!
+    constexpr uint32_t kBPerWarp  = kNTiles >> 1u;          // 4 / 4 / 4 / 8 16-channel V blocks per warp
 
     const uint32_t tid   = threadIdx.x;
     const uint32_t warp  = tid >> 5u;
-    const uint32_t warp_r = kSplitD4 ? (warp >> 2u) : warp;
-    const uint32_t warp_d = kSplitD4 ? (warp & 3u) : 0u;
-    const uint32_t d_tile_base = kSplitD4 ? (warp_d * 16u) : 0u;
-    const uint32_t b_base = kSplitD4 ? (warp_d * 8u) : 0u;
+    const uint32_t warp_r = warp / kDWarps;
+    const uint32_t warp_d = warp % kDWarps;
+    const uint32_t d_tile_base = warp_d * kNTiles;
+    const uint32_t b_base = warp_d * kBPerWarp;
     const uint32_t lane  = tid & 31u;
     const uint32_t grp   = lane >> 2u;                      // 0..7
     const uint32_t tig   = lane & 3u;                       // 0..3
@@ -348,8 +357,10 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
     constexpr std::size_t kKBytes = (KV_DT == 9u)
         ? (static_cast<std::size_t>(kBc) * kLdmB)
         : (static_cast<std::size_t>(kBc) * kFp4LdmW * sizeof(uint32_t));
+    // Dead s_K smem is reused for cross-D-warp QK reduction (16384 B covers kDWarps=2/4/8 with 0 bank conflicts)
+    constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
     // Align s_VT_fp4 to 16 bytes
-    constexpr std::size_t kVtOff = (kQBytes + kKBytes + 15u) & ~std::size_t{15u};
+    constexpr std::size_t kVtOff = (kQBytes + kKRegionBytes + 15u) & ~std::size_t{15u};
 
     int8_t   (*s_Qi8)[kLdmB]        = reinterpret_cast<int8_t (*)[kLdmB]>(fa2_fp4_smem);
     int8_t   (*s_Qi8_lo)[kLdmB]     = reinterpret_cast<int8_t (*)[kLdmB]>(fa2_fp4_smem + (HI_PREC_Q ? (kBr * kLdmB) : 0u));
@@ -363,7 +374,6 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
 
     constexpr uint32_t kKScCols = (KV_DT == 9u) ? kNBlk32 : 1u;
     __shared__ float    s_qsc[kBr];
-    __shared__ float    s_qsc_lo[(KV_DT == 5u && HI_PREC_Q) ? kBr : 1u];
     __shared__ uint32_t s_Q_sf[(KV_DT == 5u) ? kBr : 1u][(KV_DT == 5u) ? kVScW : 1u];
     __shared__ uint32_t s_Q_lo_sf[(KV_DT == 5u && HI_PREC_Q) ? kBr : 1u][(KV_DT == 5u && HI_PREC_Q) ? kVScW : 1u];
     __shared__ uint32_t s_K_sf[(KV_DT == 5u) ? kBc : 1u][(KV_DT == 5u) ? kVScW : 1u];
@@ -512,40 +522,32 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                 }
 
                 if constexpr (HI_PREC_Q) {
-                    float res[16];
-                    float rbmax = 0.0f;
+                    // Micro-block-exact residual Q with shared outer scale (q_outer * 0.125):
+                    // |qv[i]*qmul - dq[i]| <= 0.50 -> s_res = sq * (2 * em) <= sq <= 448!
+                    float em = 0.0f;
+                    float e[16];
                     if (lane < kNBlk16) {
                         float d0[8], d1[8];
                         fa2_unpack8_e2m1(pk0, d0);
                         fa2_unpack8_e2m1(pk1, d1);
-                        const float eff = q_outer * sq;
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            res[i]      = fmaf(-eff, d0[i], qv[i]);
-                            res[i + 8]  = fmaf(-eff, d1[i], qv[i + 8]);
-                            rbmax = fmaxf(rbmax, fmaxf(fabsf(res[i]), fabsf(res[i + 8])));
+                            e[i]      = qv[i] * qmul - d0[i];
+                            e[i + 8]  = qv[i + 8] * qmul - d1[i];
+                            em = fmaxf(em, fmaxf(fabsf(e[i]), fabsf(e[i + 8])));
                         }
                     }
-                    float rrmax = rbmax;
-                    rrmax = fmaxf(rrmax, __shfl_xor_sync(0xFFFFFFFFu, rrmax, 16));
-                    rrmax = fmaxf(rrmax, __shfl_xor_sync(0xFFFFFFFFu, rrmax, 8));
-                    rrmax = fmaxf(rrmax, __shfl_xor_sync(0xFFFFFFFFu, rrmax, 4));
-                    rrmax = fmaxf(rrmax, __shfl_xor_sync(0xFFFFFFFFu, rrmax, 2));
-                    rrmax = fmaxf(rrmax, __shfl_xor_sync(0xFFFFFFFFu, rrmax, 1));
-                    const float q_outer_lo = rrmax * (1.0f / (448.0f * 4.0f));
-                    const float inv_row_lo = (rrmax > 0.0f) ? (448.0f * __frcp_rn(rrmax)) : 0.0f;
-                    if (lane == 0u) s_qsc_lo[r] = q_outer_lo;
                     uint32_t sbl = 0u;
                     float sql = 0.0f;
-                    fa2_pack2_ue4m3_decode(rbmax * inv_row_lo, 0.0f, sbl, dummy_b, sql, dummy_q);
-                    const float qmull = (sql > 0.0f) ? (4.0f * inv_row_lo * __frcp_rn(sql)) : 0.0f;
+                    fa2_pack2_ue4m3_decode(sq * (2.0f * em), 0.0f, sbl, dummy_b, sql, dummy_q);
+                    const float rmul = (sql > 0.0f) ? (8.0f * sq * __frcp_rn(sql)) : 0.0f;
                     if (lane < kNBlk16) {
                         s_Qfp4_lo[r][lane * 2u + 0u] = fa2_pack8_e2m1(
-                            res[0]*qmull, res[1]*qmull, res[2]*qmull, res[3]*qmull,
-                            res[4]*qmull, res[5]*qmull, res[6]*qmull, res[7]*qmull);
+                            e[0]*rmul, e[1]*rmul, e[2]*rmul, e[3]*rmul,
+                            e[4]*rmul, e[5]*rmul, e[6]*rmul, e[7]*rmul);
                         s_Qfp4_lo[r][lane * 2u + 1u] = fa2_pack8_e2m1(
-                            res[8]*qmull, res[9]*qmull, res[10]*qmull, res[11]*qmull,
-                            res[12]*qmull, res[13]*qmull, res[14]*qmull, res[15]*qmull);
+                            e[8]*rmul, e[9]*rmul, e[10]*rmul, e[11]*rmul,
+                            e[12]*rmul, e[13]*rmul, e[14]*rmul, e[15]*rmul);
                     }
                     const uint32_t l0 = sbl;
                     const uint32_t l1 = __shfl_xor_sync(0xFFFFFFFFu, sbl, 1);
@@ -556,10 +558,7 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                     }
                 }
             } else {
-                if (lane == 0u) {
-                    s_qsc[r] = 0.0f;
-                    if constexpr (HI_PREC_Q) s_qsc_lo[r] = 0.0f;
-                }
+                if (lane == 0u) s_qsc[r] = 0.0f;
                 if (lane < kNBlk16) {
                     s_Qfp4[r][lane * 2u + 0u] = 0u;
                     s_Qfp4[r][lane * 2u + 1u] = 0u;
@@ -595,8 +594,6 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
     const float    scale_eff    = use_softcap ? scale : (scale * kLog2E);
     const float    qsc0_s       = s_qsc[r0_w] * scale_eff;
     const float    qsc1_s       = s_qsc[r1_w] * scale_eff;
-    const float    qsc0_lo_s    = (KV_DT == 5u && HI_PREC_Q) ? (s_qsc_lo[r0_w] * scale_eff) : 0.0f;
-    const float    qsc1_lo_s    = (KV_DT == 5u && HI_PREC_Q) ? (s_qsc_lo[r1_w] * scale_eff) : 0.0f;
 
     const uint32_t a_ld_row     = m_base_w + (lane & 15u);
     const uint32_t a_ld_col_off = (lane >> 4u) << 4u;
@@ -705,8 +702,8 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
 
         if constexpr (KV_DT == 9u) {
             // X08 high-precision INT8 Tensor Core QK (1:1 per-32 K scale alignment!)
-            const uint32_t kk_beg = kSplitD4 ? (warp_d * 128u) : 0u;
-            constexpr uint32_t kKkStepCnt = kSplitD4 ? 4u : (HD >> 5u);
+            constexpr uint32_t kKkStepCnt = (HD >> 5u) / kDWarps;
+            const uint32_t kk_beg = warp_d * (HD / kDWarps);
             #pragma unroll
             for (uint32_t kks = 0u; kks < kKkStepCnt; ++kks) {
                 const uint32_t kk = kk_beg + (kks << 5u);
@@ -742,16 +739,8 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             }
         } else {
             // KV_DT == 5: Native SM120 FP4 Tensor Core QK (OMMA.SF.16864.UE4M3.4X — ZERO unpack!)
-            float sf_acc_lo[8][4];
-            if constexpr (HI_PREC_Q) {
-                #pragma unroll
-                for (uint32_t nt = 0u; nt < 8u; ++nt) {
-                    sf_acc_lo[nt][0] = 0.0f; sf_acc_lo[nt][1] = 0.0f;
-                    sf_acc_lo[nt][2] = 0.0f; sf_acc_lo[nt][3] = 0.0f;
-                }
-            }
-            const uint32_t kb_beg = kSplitD4 ? (warp_d * 2u) : 0u;
-            constexpr uint32_t kKbCnt = kSplitD4 ? 2u : (HD >> 6u);
+            constexpr uint32_t kKbCnt = (HD >> 6u) / kDWarps;
+            const uint32_t kb_beg = warp_d * kKbCnt;
             const uint32_t sfa_row = r0_w + ((tig & 1u) << 3u);
             #pragma unroll
             for (uint32_t kbi = 0u; kbi < kKbCnt; ++kbi) {
@@ -776,42 +765,75 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                     const uint32_t b0  = s_Kfp4[kr][kw + tig];
                     const uint32_t b1  = s_Kfp4[kr][kw + 4u + tig];
                     const uint32_t sfb = s_K_sf[kr][kb];
+                    if constexpr (HI_PREC_Q) {
+                        float rl0 = 0.0f, rl1 = 0.0f, rl2 = 0.0f, rl3 = 0.0f;
+                        fa2_mma_m16n8k64_e2m1(rl0, rl1, rl2, rl3, a0l, a1l, a2l, a3l, b0, b1, sfal, sfb);
+                        sf_acc[nt][0] = fmaf(rl0, 0.125f, sf_acc[nt][0]);
+                        sf_acc[nt][1] = fmaf(rl1, 0.125f, sf_acc[nt][1]);
+                        sf_acc[nt][2] = fmaf(rl2, 0.125f, sf_acc[nt][2]);
+                        sf_acc[nt][3] = fmaf(rl3, 0.125f, sf_acc[nt][3]);
+                    }
                     fa2_mma_m16n8k64_e2m1(sf_acc[nt][0], sf_acc[nt][1], sf_acc[nt][2], sf_acc[nt][3],
                                           a0, a1, a2, a3, b0, b1, sfa, sfb);
-                    if constexpr (HI_PREC_Q) {
-                        fa2_mma_m16n8k64_e2m1(sf_acc_lo[nt][0], sf_acc_lo[nt][1], sf_acc_lo[nt][2], sf_acc_lo[nt][3],
-                                              a0l, a1l, a2l, a3l, b0, b1, sfal, sfb);
-                    }
                 }
             }
-            // Fold Q outer scales before optional kSplitD4 reduction
+            // Fold Q outer scales before optional cross-D-warp reduction
             #pragma unroll
             for (uint32_t nt = 0u; nt < 8u; ++nt) {
-                if constexpr (HI_PREC_Q) {
-                    sf_acc[nt][0] = fmaf(sf_acc_lo[nt][0], qsc0_lo_s, sf_acc[nt][0] * qsc0_s);
-                    sf_acc[nt][1] = fmaf(sf_acc_lo[nt][1], qsc0_lo_s, sf_acc[nt][1] * qsc0_s);
-                    sf_acc[nt][2] = fmaf(sf_acc_lo[nt][2], qsc1_lo_s, sf_acc[nt][2] * qsc1_s);
-                    sf_acc[nt][3] = fmaf(sf_acc_lo[nt][3], qsc1_lo_s, sf_acc[nt][3] * qsc1_s);
-                } else {
-                    sf_acc[nt][0] *= qsc0_s;
-                    sf_acc[nt][1] *= qsc0_s;
-                    sf_acc[nt][2] *= qsc1_s;
-                    sf_acc[nt][3] *= qsc1_s;
-                }
+                sf_acc[nt][0] *= qsc0_s;
+                sf_acc[nt][1] *= qsc0_s;
+                sf_acc[nt][2] *= qsc1_s;
+                sf_acc[nt][3] *= qsc1_s;
             }
         }
 
-        // For HD=512 (kSplitD4), reduce partial QK scores across the 4 D-quarter warps reusing dead s_K smem!
-        if constexpr (kSplitD4) {
-            __syncthreads(); // s_K is dead for this tile; reuse its smem (33.8 KB for DT=9, 16.6 KB for DT=5)
-            float (*s_S)[4][32][16] = reinterpret_cast<float (*)[4][32][16]>(fa2_fp4_smem + kQBytes);
+        // Cross-D-warp QK reduction reusing dead s_K smem (innermost [32] lane dim -> ZERO bank conflicts!)
+        if constexpr (kDWarps == 2u) {
+            __syncthreads();
+            float (*s_S)[32][32] = reinterpret_cast<float (*)[32][32]>(fa2_fp4_smem + kQBytes);
+            if (warp_d == 1u) {
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 8u; ++nt) {
+                    s_S[warp_r][nt * 4u + 0u][lane] = sf_acc[nt][0];
+                    s_S[warp_r][nt * 4u + 1u][lane] = sf_acc[nt][1];
+                    s_S[warp_r][nt * 4u + 2u][lane] = sf_acc[nt][2];
+                    s_S[warp_r][nt * 4u + 3u][lane] = sf_acc[nt][3];
+                }
+            }
+            __syncthreads();
+            if (warp_d == 0u) {
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 8u; ++nt) {
+                    sf_acc[nt][0] += s_S[warp_r][nt * 4u + 0u][lane];
+                    sf_acc[nt][1] += s_S[warp_r][nt * 4u + 1u][lane];
+                    sf_acc[nt][2] += s_S[warp_r][nt * 4u + 2u][lane];
+                    sf_acc[nt][3] += s_S[warp_r][nt * 4u + 3u][lane];
+                    s_S[warp_r][nt * 4u + 0u][lane] = sf_acc[nt][0];
+                    s_S[warp_r][nt * 4u + 1u][lane] = sf_acc[nt][1];
+                    s_S[warp_r][nt * 4u + 2u][lane] = sf_acc[nt][2];
+                    s_S[warp_r][nt * 4u + 3u][lane] = sf_acc[nt][3];
+                }
+            }
+            __syncthreads();
+            if (warp_d == 1u) {
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 8u; ++nt) {
+                    sf_acc[nt][0] = s_S[warp_r][nt * 4u + 0u][lane];
+                    sf_acc[nt][1] = s_S[warp_r][nt * 4u + 1u][lane];
+                    sf_acc[nt][2] = s_S[warp_r][nt * 4u + 2u][lane];
+                    sf_acc[nt][3] = s_S[warp_r][nt * 4u + 3u][lane];
+                }
+            }
+        } else if constexpr (kDWarps > 2u) {
+            __syncthreads();
+            float (*s_S)[kDWarps][16][32] = reinterpret_cast<float (*)[kDWarps][16][32]>(fa2_fp4_smem + kQBytes);
             #pragma unroll
             for (uint32_t half_p = 0u; half_p < 2u; ++half_p) {
                 #pragma unroll
                 for (uint32_t nt = 0u; nt < 4u; ++nt) {
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
-                        s_S[warp_r][warp_d][lane][nt * 4u + j] = sf_acc[half_p * 4u + nt][j];
+                        s_S[warp_r][warp_d][nt * 4u + j][lane] = sf_acc[half_p * 4u + nt][j];
                     }
                 }
                 __syncthreads();
@@ -820,9 +842,12 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         const uint32_t idx = nt * 4u + j;
-                        sf_acc[half_p * 4u + nt][j] =
-                            s_S[warp_r][0u][lane][idx] + s_S[warp_r][1u][lane][idx] +
-                            s_S[warp_r][2u][lane][idx] + s_S[warp_r][3u][lane][idx];
+                        float sum = s_S[warp_r][0u][idx][lane];
+                        #pragma unroll
+                        for (uint32_t d = 1u; d < kDWarps; ++d) {
+                            sum += s_S[warp_r][d][idx][lane];
+                        }
+                        sf_acc[half_p * 4u + nt][j] = sum;
                     }
                 }
                 if (half_p == 0u) __syncthreads();
@@ -983,47 +1008,86 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
         const uint32_t v_lo_off = tig << 3u;
         const uint32_t v_hi_off = 32u + (tig << 3u);
 
+        // Peak-4.0 E2M1 + micro-block-exact Dual-P with shared outer scale (outer_sc * 0.125f):
+        // Since |x - dq| <= 0.50, s_res = q * (2 * e_max) <= q <= 448.0f -> ZERO 2nd row_max / outer_sc,
+        // full peak-4.0 precision per 16-token micro-block, AND shared d00..d13 accumulator (0 extra r00..r13 regs)!
         auto quant_row_x09 = [&](const float u_lo[8], const float u_hi[8],
-                                 bool is_signed,
                                  uint32_t& a_lo, uint32_t& a_hi,
-                                 uint32_t& sfa_row, float& outer_sc,
-                                 float& eff_lo, float& eff_hi) {
+                                 uint32_t& a_lo_res, uint32_t& a_hi_res,
+                                 uint32_t& sfa_row, uint32_t& sfa_row_res,
+                                 float& outer_sc) {
             float m_lo = 0.0f, m_hi = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float vl = is_signed ? fabsf(u_lo[i]) : u_lo[i];
-                const float vh = is_signed ? fabsf(u_hi[i]) : u_hi[i];
-                m_lo = fmaxf(m_lo, vl);
-                m_hi = fmaxf(m_hi, vh);
+                m_lo = fmaxf(m_lo, u_lo[i]);
+                m_hi = fmaxf(m_hi, u_hi[i]);
             }
-            // 16-token micro-block max across (tig, tig^1): {0,1} -> t=0..15 / 32..47; {2,3} -> t=16..31 / 48..63
             m_lo = fmaxf(m_lo, __shfl_xor_sync(0xFFFFFFFFu, m_lo, 1));
             m_hi = fmaxf(m_hi, __shfl_xor_sync(0xFFFFFFFFu, m_hi, 1));
-            // 64-token row outer max across (tig, tig^2)
             float row_max = fmaxf(m_lo, m_hi);
             row_max = fmaxf(row_max, __shfl_xor_sync(0xFFFFFFFFu, row_max, 2));
 
-            // Peak-4.0 E2M1 scaling: max quantization step drops from 1/6 (16.7%) to 1/8 (12.5%),
-            // cutting Dual-FP4 worst-case error by 1.78x ((1/8)^2 = 1.56% vs (1/6)^2 = 2.78%) at zero cost!
             outer_sc = row_max * (1.0f / (448.0f * 4.0f));
             const float inv_row = (row_max > 0.0f) ? (448.0f * __frcp_rn(row_max)) : 0.0f;
             uint32_t b_lo = 0u, b_hi = 0u;
             float q_lo = 0.0f, q_hi = 0.0f;
             fa2_pack2_ue4m3_decode(m_lo * inv_row, m_hi * inv_row, b_lo, b_hi, q_lo, q_hi);
-            eff_lo = outer_sc * q_lo;
-            eff_hi = outer_sc * q_hi;
 
-            const float qmul_lo = (q_lo > 0.0f) ? (4.0f * inv_row * __frcp_rn(q_lo)) : 0.0f;
-            const float qmul_hi = (q_hi > 0.0f) ? (4.0f * inv_row * __frcp_rn(q_hi)) : 0.0f;
-            a_lo = fa2_pack8_e2m1(u_lo[0]*qmul_lo, u_lo[1]*qmul_lo, u_lo[2]*qmul_lo, u_lo[3]*qmul_lo,
-                                  u_lo[4]*qmul_lo, u_lo[5]*qmul_lo, u_lo[6]*qmul_lo, u_lo[7]*qmul_lo);
-            a_hi = fa2_pack8_e2m1(u_hi[0]*qmul_hi, u_hi[1]*qmul_hi, u_hi[2]*qmul_hi, u_hi[3]*qmul_hi,
-                                  u_hi[4]*qmul_hi, u_hi[5]*qmul_hi, u_hi[6]*qmul_hi, u_hi[7]*qmul_hi);
-
-            // Pack 4xUE4M3 bytes [b(0..15), b(16..31), b(32..47), b(48..63)] across tig^2
             const uint32_t sp_me = b_lo | (b_hi << 16u);
             const uint32_t sp_ot = __shfl_xor_sync(0xFFFFFFFFu, sp_me, 2);
             sfa_row = (tig < 2u) ? (sp_me | (sp_ot << 8u)) : (sp_ot | (sp_me << 8u));
+
+            const float qmul_lo = (q_lo > 0.0f) ? (4.0f * inv_row * __frcp_rn(q_lo)) : 0.0f;
+            const float qmul_hi = (q_hi > 0.0f) ? (4.0f * inv_row * __frcp_rn(q_hi)) : 0.0f;
+            if constexpr (!DUAL_P) {
+                a_lo = fa2_pack8_e2m1(u_lo[0]*qmul_lo, u_lo[1]*qmul_lo, u_lo[2]*qmul_lo, u_lo[3]*qmul_lo,
+                                      u_lo[4]*qmul_lo, u_lo[5]*qmul_lo, u_lo[6]*qmul_lo, u_lo[7]*qmul_lo);
+                a_hi = fa2_pack8_e2m1(u_hi[0]*qmul_hi, u_hi[1]*qmul_hi, u_hi[2]*qmul_hi, u_hi[3]*qmul_hi,
+                                      u_hi[4]*qmul_hi, u_hi[5]*qmul_hi, u_hi[6]*qmul_hi, u_hi[7]*qmul_hi);
+            } else {
+                float e_lo[8], e_hi[8];
+                float em_lo = 0.0f, em_hi = 0.0f;
+                {
+                    float x[8], dq[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) x[i] = u_lo[i] * qmul_lo;
+                    a_lo = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+                    fa2_unpack8_e2m1(a_lo, dq);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        e_lo[i] = x[i] - dq[i];
+                        em_lo = fmaxf(em_lo, fabsf(e_lo[i]));
+                    }
+                }
+                {
+                    float x[8], dq[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) x[i] = u_hi[i] * qmul_hi;
+                    a_hi = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+                    fa2_unpack8_e2m1(a_hi, dq);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        e_hi[i] = x[i] - dq[i];
+                        em_hi = fmaxf(em_hi, fabsf(e_hi[i]));
+                    }
+                }
+                em_lo = fmaxf(em_lo, __shfl_xor_sync(0xFFFFFFFFu, em_lo, 1));
+                em_hi = fmaxf(em_hi, __shfl_xor_sync(0xFFFFFFFFu, em_hi, 1));
+                uint32_t br_lo = 0u, br_hi = 0u;
+                float qr_lo = 0.0f, qr_hi = 0.0f;
+                fa2_pack2_ue4m3_decode(q_lo * (2.0f * em_lo), q_hi * (2.0f * em_hi), br_lo, br_hi, qr_lo, qr_hi);
+                const float rmul_lo = (qr_lo > 0.0f) ? (8.0f * q_lo * __frcp_rn(qr_lo)) : 0.0f;
+                const float rmul_hi = (qr_hi > 0.0f) ? (8.0f * q_hi * __frcp_rn(qr_hi)) : 0.0f;
+                a_lo_res = fa2_pack8_e2m1(
+                    e_lo[0]*rmul_lo, e_lo[1]*rmul_lo, e_lo[2]*rmul_lo, e_lo[3]*rmul_lo,
+                    e_lo[4]*rmul_lo, e_lo[5]*rmul_lo, e_lo[6]*rmul_lo, e_lo[7]*rmul_lo);
+                a_hi_res = fa2_pack8_e2m1(
+                    e_hi[0]*rmul_hi, e_hi[1]*rmul_hi, e_hi[2]*rmul_hi, e_hi[3]*rmul_hi,
+                    e_hi[4]*rmul_hi, e_hi[5]*rmul_hi, e_hi[6]*rmul_hi, e_hi[7]*rmul_hi);
+                const uint32_t spr_me = br_lo | (br_hi << 16u);
+                const uint32_t spr_ot = __shfl_xor_sync(0xFFFFFFFFu, spr_me, 2);
+                sfa_row_res = (tig < 2u) ? (spr_me | (spr_ot << 8u)) : (spr_ot | (spr_me << 8u));
+            }
         };
 
         #pragma unroll
@@ -1037,48 +1101,22 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
 
             uint32_t a0, a1, a2, a3, sfa_r0, sfa_r1;
             uint32_t a0l = 0u, a1l = 0u, a2l = 0u, a3l = 0u, sfa_r0l = 0u, sfa_r1l = 0u;
-            float out_sc0, out_sc1, out_sc0l = 0.0f, out_sc1l = 0.0f;
+            float out_sc0, out_sc1;
 
-            // Register-recycled row quantization: quantize r0 (and optional residual) -> release 16 float regs -> quantize r1!
+            // Register-recycled row quantization: quantize r0 -> release 16 float regs -> quantize r1!
             {
-                float u_lo[8] = {p0_lo[0]*vl0.x, p0_lo[1]*vl0.y, p0_lo[2]*vl0.z, p0_lo[3]*vl0.w,
-                                 p0_lo[4]*vl1.x, p0_lo[5]*vl1.y, p0_lo[6]*vl1.z, p0_lo[7]*vl1.w};
-                float u_hi[8] = {p0_hi[0]*vh0.x, p0_hi[1]*vh0.y, p0_hi[2]*vh0.z, p0_hi[3]*vh0.w,
-                                 p0_hi[4]*vh1.x, p0_hi[5]*vh1.y, p0_hi[6]*vh1.z, p0_hi[7]*vh1.w};
-                float eff_lo, eff_hi;
-                quant_row_x09(u_lo, u_hi, false, a0, a2, sfa_r0, out_sc0, eff_lo, eff_hi);
-                if constexpr (DUAL_P) {
-                    float dq_lo[8], dq_hi[8];
-                    fa2_unpack8_e2m1(a0, dq_lo);
-                    fa2_unpack8_e2m1(a2, dq_hi);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        u_lo[i] = fmaf(-eff_lo, dq_lo[i], u_lo[i]);
-                        u_hi[i] = fmaf(-eff_hi, dq_hi[i], u_hi[i]);
-                    }
-                    float dm0, dm1;
-                    quant_row_x09(u_lo, u_hi, true, a0l, a2l, sfa_r0l, out_sc0l, dm0, dm1);
-                }
+                const float u_lo[8] = {p0_lo[0]*vl0.x, p0_lo[1]*vl0.y, p0_lo[2]*vl0.z, p0_lo[3]*vl0.w,
+                                       p0_lo[4]*vl1.x, p0_lo[5]*vl1.y, p0_lo[6]*vl1.z, p0_lo[7]*vl1.w};
+                const float u_hi[8] = {p0_hi[0]*vh0.x, p0_hi[1]*vh0.y, p0_hi[2]*vh0.z, p0_hi[3]*vh0.w,
+                                       p0_hi[4]*vh1.x, p0_hi[5]*vh1.y, p0_hi[6]*vh1.z, p0_hi[7]*vh1.w};
+                quant_row_x09(u_lo, u_hi, a0, a2, a0l, a2l, sfa_r0, sfa_r0l, out_sc0);
             }
             {
-                float u_lo[8] = {p1_lo[0]*vl0.x, p1_lo[1]*vl0.y, p1_lo[2]*vl0.z, p1_lo[3]*vl0.w,
-                                 p1_lo[4]*vl1.x, p1_lo[5]*vl1.y, p1_lo[6]*vl1.z, p1_lo[7]*vl1.w};
-                float u_hi[8] = {p1_hi[0]*vh0.x, p1_hi[1]*vh0.y, p1_hi[2]*vh0.z, p1_hi[3]*vh0.w,
-                                 p1_hi[4]*vh1.x, p1_hi[5]*vh1.y, p1_hi[6]*vh1.z, p1_hi[7]*vh1.w};
-                float eff_lo, eff_hi;
-                quant_row_x09(u_lo, u_hi, false, a1, a3, sfa_r1, out_sc1, eff_lo, eff_hi);
-                if constexpr (DUAL_P) {
-                    float dq_lo[8], dq_hi[8];
-                    fa2_unpack8_e2m1(a1, dq_lo);
-                    fa2_unpack8_e2m1(a3, dq_hi);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        u_lo[i] = fmaf(-eff_lo, dq_lo[i], u_lo[i]);
-                        u_hi[i] = fmaf(-eff_hi, dq_hi[i], u_hi[i]);
-                    }
-                    float dm0, dm1;
-                    quant_row_x09(u_lo, u_hi, true, a1l, a3l, sfa_r1l, out_sc1l, dm0, dm1);
-                }
+                const float u_lo[8] = {p1_lo[0]*vl0.x, p1_lo[1]*vl0.y, p1_lo[2]*vl0.z, p1_lo[3]*vl0.w,
+                                       p1_lo[4]*vl1.x, p1_lo[5]*vl1.y, p1_lo[6]*vl1.z, p1_lo[7]*vl1.w};
+                const float u_hi[8] = {p1_hi[0]*vh0.x, p1_hi[1]*vh0.y, p1_hi[2]*vh0.z, p1_hi[3]*vh0.w,
+                                       p1_hi[4]*vh1.x, p1_hi[5]*vh1.y, p1_hi[6]*vh1.z, p1_hi[7]*vh1.w};
+                quant_row_x09(u_lo, u_hi, a1, a3, a1l, a3l, sfa_r1, sfa_r1l, out_sc1);
             }
             const uint32_t sfa = (tig & 1u) ? sfa_r1 : sfa_r0;
 
@@ -1092,8 +1130,17 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             const uint32_t b10 = s_VT_fp4[dc1][tig];
             const uint32_t b11 = s_VT_fp4[dc1][4u + tig];
 
+            // Accumulate residual pass FIRST (d = 0.125 * P_res*V), then primary pass (d += P_hi*V):
+            // saves 8 accumulator registers AND 8 FMA instructions!
             float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
             float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+            if constexpr (DUAL_P) {
+                const uint32_t sfa_res = (tig & 1u) ? sfa_r1l : sfa_r0l;
+                fa2_mma_m16n8k64_e2m1(d00, d01, d02, d03, a0l, a1l, a2l, a3l, b00, b01, sfa_res, kUnitSfb);
+                fa2_mma_m16n8k64_e2m1(d10, d11, d12, d13, a0l, a1l, a2l, a3l, b10, b11, sfa_res, kUnitSfb);
+                d00 *= 0.125f; d01 *= 0.125f; d02 *= 0.125f; d03 *= 0.125f;
+                d10 *= 0.125f; d11 *= 0.125f; d12 *= 0.125f; d13 *= 0.125f;
+            }
             fa2_mma_m16n8k64_e2m1(d00, d01, d02, d03, a0, a1, a2, a3, b00, b01, sfa, kUnitSfb);
             fa2_mma_m16n8k64_e2m1(d10, d11, d12, d13, a0, a1, a2, a3, b10, b11, sfa, kUnitSfb);
 
@@ -1106,24 +1153,6 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             o_acc[nt1][1] = fmaf(d11, out_sc0, o_acc[nt1][1]);
             o_acc[nt1][2] = fmaf(d12, out_sc1, o_acc[nt1][2]);
             o_acc[nt1][3] = fmaf(d13, out_sc1, o_acc[nt1][3]);
-
-            if constexpr (DUAL_P) {
-                const uint32_t sfal = (tig & 1u) ? sfa_r1l : sfa_r0l;
-                float r00 = 0.0f, r01 = 0.0f, r02 = 0.0f, r03 = 0.0f;
-                float r10 = 0.0f, r11 = 0.0f, r12 = 0.0f, r13 = 0.0f;
-                fa2_mma_m16n8k64_e2m1(r00, r01, r02, r03, a0l, a1l, a2l, a3l, b00, b01, sfal, kUnitSfb);
-                fa2_mma_m16n8k64_e2m1(r10, r11, r12, r13, a0l, a1l, a2l, a3l, b10, b11, sfal, kUnitSfb);
-
-                o_acc[nt0][0] = fmaf(r00, out_sc0l, o_acc[nt0][0]);
-                o_acc[nt0][1] = fmaf(r01, out_sc0l, o_acc[nt0][1]);
-                o_acc[nt0][2] = fmaf(r02, out_sc1l, o_acc[nt0][2]);
-                o_acc[nt0][3] = fmaf(r03, out_sc1l, o_acc[nt0][3]);
-
-                o_acc[nt1][0] = fmaf(r10, out_sc0l, o_acc[nt1][0]);
-                o_acc[nt1][1] = fmaf(r11, out_sc0l, o_acc[nt1][1]);
-                o_acc[nt1][2] = fmaf(r12, out_sc1l, o_acc[nt1][2]);
-                o_acc[nt1][3] = fmaf(r13, out_sc1l, o_acc[nt1][3]);
-            }
         }
         __syncthreads();
     }
@@ -1197,7 +1226,8 @@ namespace si::cuda {
 namespace {
 template <uint32_t HD_V, uint32_t DT_V, bool HQ>
 constexpr std::size_t sm120_fp4_dyn_smem() {
-    constexpr uint32_t kBr = (HD_V == 512u) ? 32u : 128u;
+    constexpr uint32_t kDWarps = si::gpu::sm120_fp4_d_warps<HD_V, DT_V, HQ>();
+    constexpr uint32_t kBr = (8u / kDWarps) * 16u;
     constexpr uint32_t kQPlanes = HQ ? 2u : 1u;
     constexpr std::size_t kQBytes = (DT_V == 9u)
         ? (static_cast<std::size_t>(kQPlanes) * kBr * (HD_V + 16u))
@@ -1205,7 +1235,8 @@ constexpr std::size_t sm120_fp4_dyn_smem() {
     constexpr std::size_t kKBytes = (DT_V == 9u)
         ? (static_cast<std::size_t>(64u) * (HD_V + 16u))
         : (static_cast<std::size_t>(64u) * ((HD_V >> 3u) + 1u) * sizeof(uint32_t));
-    constexpr std::size_t kVtOff = (kQBytes + kKBytes + 15u) & ~std::size_t{15u};
+    constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
+    constexpr std::size_t kVtOff = (kQBytes + kKRegionBytes + 15u) & ~std::size_t{15u};
     return kVtOff + static_cast<std::size_t>(HD_V) * 9u * sizeof(uint32_t);
 }
 } // namespace
@@ -1241,12 +1272,8 @@ void launch_fa2_sm120_fp4(
     };
 
     auto disp_hq = [&]<uint32_t HD_V, uint32_t DT_V, bool SK>() {
-        if constexpr (HD_V == 256u && DT_V == 9u) {
-            disp_dp.template operator()<HD_V, DT_V, SK, false>();
-        } else {
-            if (hi_prec_q) disp_dp.template operator()<HD_V, DT_V, SK, true>();
-            else           disp_dp.template operator()<HD_V, DT_V, SK, false>();
-        }
+        if (hi_prec_q) disp_dp.template operator()<HD_V, DT_V, SK, true>();
+        else           disp_dp.template operator()<HD_V, DT_V, SK, false>();
     };
 
     auto disp_sk = [&]<uint32_t HD_V, uint32_t DT_V>() {

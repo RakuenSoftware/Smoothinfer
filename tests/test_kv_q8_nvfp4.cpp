@@ -453,6 +453,7 @@ int main() {
             {12u, 1.0f / std::sqrt(static_cast<float>(hd)), "mq12"},
             {65u, 1.0f / std::sqrt(static_cast<float>(hd)), "pre65"},
             {16u, 1.0f, "unscaled"},
+            {65u, 1.0f, "pre65_unscaled"},
         };
 
         for (const auto& cs : cases) {
