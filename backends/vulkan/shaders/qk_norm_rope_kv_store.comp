@@ -104,7 +104,8 @@ void main() {
     bool is_v = (hh >= pc.n_q_heads + pc.n_kv_heads);
     uint kvh  = is_v ? (hh - pc.n_q_heads - pc.n_kv_heads) : (hh - pc.n_q_heads);
     uint src_base = (tok * pc.n_kv_heads + kvh) * pc.head_dim;
-    uint h_words  = kv_head_words(pc.kv_dtype, pc.head_dim);
+    uint eff_dt   = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : pc.kv_dtype;
+    uint h_words  = kv_head_words(eff_dt, pc.head_dim);
     uint dst_base = (dst_pos * pc.n_kv_heads + kvh) * h_words;
 
     if (!is_v) {

@@ -1,0 +1,222 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Native SmoothQuant W8A8 DP4A GEMM (VK_KHR_shader_integer_dot_product):
+// - Planar S8[N, K] weights + F32[N] companion row scales + prequantized S8[M, K] activations + F32[M] scales.
+// - Pure int32 inner K-loop (zero per-block scale loads, zero inner-loop float FMAs).
+// - SPEC_COLS = 4 (4 output columns per subgroup, 4x activation reuse across B) for prefill/multi-row,
+//   or SPEC_COLS = 2 for M=1 decode; supports Intel Gen12/Xe SIMD8 SLM-cached tiling & Wave32/64.
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_M = 8u;
+layout(constant_id = 2) const uint SPEC_COLS = 4u;
+
+layout(set = 0, binding = 0) readonly buffer BufAq { uint Aq[]; };
+layout(set = 0, binding = 1) readonly buffer BufAs { float As[]; };
+layout(set = 0, binding = 2) readonly buffer BufB  { uint B[]; };
+layout(set = 0, binding = 3) readonly buffer BufBs { float Bs[]; };
+layout(set = 0, binding = 4) buffer BufC           { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint ldc;
+    uint c_col_offset;
+    float alpha;
+    float beta;
+} pc;
+
+// Cooperative 256-int8 (64-word) SLM activation tile for SIMD8 multi-row prefill (4 KB at SPEC_M=16).
+shared uint sAq[SPEC_M * 64u];
+
+void main() {
+    uint lane   = gl_LocalInvocationID.x;
+    uint ly     = gl_LocalInvocationID.y;
+    uint m_base = gl_WorkGroupID.x * SPEC_M;
+    uint col0   = (gl_WorkGroupID.y * gl_WorkGroupSize.y + ly) * SPEC_COLS;
+    if (m_base >= pc.M) return;
+
+    bool col_ok = (col0 < pc.N);
+    bool has1   = (col0 + 1u < pc.N);
+    bool has2   = (SPEC_COLS >= 4u) && (col0 + 2u < pc.N);
+    bool has3   = (SPEC_COLS >= 4u) && (col0 + 3u < pc.N);
+    const bool use_slm = (gl_WorkGroupSize.x == 8u && SPEC_M >= 4u);
+    if (!use_slm && !col_ok) return;
+
+    uint k_u32  = pc.K >> 2u;
+    uint col0_s = col_ok ? col0 : (pc.N - 1u);
+    uint base0  = col0_s * k_u32;
+    uint base1  = has1 ? (base0 + k_u32) : base0;
+    uint base2  = has2 ? (base0 + 2u * k_u32) : base0;
+    uint base3  = has3 ? (base0 + 3u * k_u32) : base0;
+    uint tid    = ly * gl_WorkGroupSize.x + lane;
+    uint wg_n   = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+
+    int acc0[SPEC_M];
+    int acc1[SPEC_M];
+    int acc2[SPEC_M];
+    int acc3[SPEC_M];
+    for (uint m = 0u; m < SPEC_M; ++m) {
+        acc0[m] = 0;
+        acc1[m] = 0;
+        acc2[m] = 0;
+        acc3[m] = 0;
+    }
+
+    if (use_slm) {
+        for (uint k0 = 0u; k0 < k_u32; k0 += 64u) {
+            uint nw = min(64u, k_u32 - k0);
+            for (uint idx = tid; idx < SPEC_M * 64u; idx += wg_n) {
+                uint mm = idx >> 6u;
+                uint lo = idx & 63u;
+                if (lo < nw) {
+                    uint mr = min(m_base + mm, pc.M - 1u);
+                    sAq[idx] = Aq[mr * k_u32 + k0 + lo];
+                }
+            }
+            barrier();
+            if (SPEC_COLS >= 4u) {
+                uint kw = lane;
+                for (; kw + 8u < nw; kw += 16u) {
+                    uint gka = k0 + kw;
+                    uint gkb = gka + 8u;
+                    int w0a = int(B[base0 + gka]), w0b = int(B[base0 + gkb]);
+                    int w1a = int(B[base1 + gka]), w1b = int(B[base1 + gkb]);
+                    int w2a = int(B[base2 + gka]), w2b = int(B[base2 + gkb]);
+                    int w3a = int(B[base3 + gka]), w3b = int(B[base3 + gkb]);
+                    for (uint m = 0u; m < SPEC_M; ++m) {
+                        uint sa_off = (m << 6u) + kw;
+                        int aaa = int(sAq[sa_off]);
+                        int aab = int(sAq[sa_off + 8u]);
+                        acc0[m] += dotPacked4x8EXT(w0a, aaa) + dotPacked4x8EXT(w0b, aab);
+                        acc1[m] += dotPacked4x8EXT(w1a, aaa) + dotPacked4x8EXT(w1b, aab);
+                        acc2[m] += dotPacked4x8EXT(w2a, aaa) + dotPacked4x8EXT(w2b, aab);
+                        acc3[m] += dotPacked4x8EXT(w3a, aaa) + dotPacked4x8EXT(w3b, aab);
+                    }
+                }
+                for (; kw < nw; kw += 8u) {
+                    uint gk = k0 + kw;
+                    int w0 = int(B[base0 + gk]);
+                    int w1 = int(B[base1 + gk]);
+                    int w2 = int(B[base2 + gk]);
+                    int w3 = int(B[base3 + gk]);
+                    for (uint m = 0u; m < SPEC_M; ++m) {
+                        int aa = int(sAq[(m << 6u) + kw]);
+                        acc0[m] += dotPacked4x8EXT(w0, aa);
+                        acc1[m] += dotPacked4x8EXT(w1, aa);
+                        acc2[m] += dotPacked4x8EXT(w2, aa);
+                        acc3[m] += dotPacked4x8EXT(w3, aa);
+                    }
+                }
+            } else {
+                for (uint kw = lane; kw < nw; kw += 8u) {
+                    int w0 = int(B[base0 + k0 + kw]);
+                    int w1 = int(B[base1 + k0 + kw]);
+                    for (uint m = 0u; m < SPEC_M; ++m) {
+                        int aa = int(sAq[(m << 6u) + kw]);
+                        acc0[m] += dotPacked4x8EXT(w0, aa);
+                        acc1[m] += dotPacked4x8EXT(w1, aa);
+                    }
+                }
+            }
+            if (k0 + 64u < k_u32) barrier();
+        }
+    } else {
+        uint sg_x = gl_WorkGroupSize.x;
+        if (SPEC_COLS >= 4u) {
+            uint kw = lane;
+            for (; kw + sg_x < k_u32; kw += 2u * sg_x) {
+                uint kw2 = kw + sg_x;
+                int w0a = int(B[base0 + kw]), w0b = int(B[base0 + kw2]);
+                int w1a = int(B[base1 + kw]), w1b = int(B[base1 + kw2]);
+                int w2a = int(B[base2 + kw]), w2b = int(B[base2 + kw2]);
+                int w3a = int(B[base3 + kw]), w3b = int(B[base3 + kw2]);
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    uint mr = min(m_base + m, pc.M - 1u);
+                    uint arow = mr * k_u32;
+                    int aaa = int(Aq[arow + kw]);
+                    int aab = int(Aq[arow + kw2]);
+                    acc0[m] += dotPacked4x8EXT(w0a, aaa) + dotPacked4x8EXT(w0b, aab);
+                    acc1[m] += dotPacked4x8EXT(w1a, aaa) + dotPacked4x8EXT(w1b, aab);
+                    acc2[m] += dotPacked4x8EXT(w2a, aaa) + dotPacked4x8EXT(w2b, aab);
+                    acc3[m] += dotPacked4x8EXT(w3a, aaa) + dotPacked4x8EXT(w3b, aab);
+                }
+            }
+            for (; kw < k_u32; kw += sg_x) {
+                int w0 = int(B[base0 + kw]);
+                int w1 = int(B[base1 + kw]);
+                int w2 = int(B[base2 + kw]);
+                int w3 = int(B[base3 + kw]);
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    uint mr = min(m_base + m, pc.M - 1u);
+                    int aa = int(Aq[mr * k_u32 + kw]);
+                    acc0[m] += dotPacked4x8EXT(w0, aa);
+                    acc1[m] += dotPacked4x8EXT(w1, aa);
+                    acc2[m] += dotPacked4x8EXT(w2, aa);
+                    acc3[m] += dotPacked4x8EXT(w3, aa);
+                }
+            }
+        } else {
+            uint kw = lane;
+            for (; kw + sg_x < k_u32; kw += 2u * sg_x) {
+                uint kw2 = kw + sg_x;
+                int w0a = int(B[base0 + kw]), w0b = int(B[base0 + kw2]);
+                int w1a = int(B[base1 + kw]), w1b = int(B[base1 + kw2]);
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    uint mr = min(m_base + m, pc.M - 1u);
+                    uint arow = mr * k_u32;
+                    int aaa = int(Aq[arow + kw]);
+                    int aab = int(Aq[arow + kw2]);
+                    acc0[m] += dotPacked4x8EXT(w0a, aaa) + dotPacked4x8EXT(w0b, aab);
+                    acc1[m] += dotPacked4x8EXT(w1a, aaa) + dotPacked4x8EXT(w1b, aab);
+                }
+            }
+            for (; kw < k_u32; kw += sg_x) {
+                int w0 = int(B[base0 + kw]);
+                int w1 = int(B[base1 + kw]);
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    uint mr = min(m_base + m, pc.M - 1u);
+                    int aa = int(Aq[mr * k_u32 + kw]);
+                    acc0[m] += dotPacked4x8EXT(w0, aa);
+                    acc1[m] += dotPacked4x8EXT(w1, aa);
+                }
+            }
+        }
+    }
+
+    if (col_ok) {
+        float bs0 = Bs[col0];
+        float bs1 = has1 ? Bs[col0 + 1u] : 0.0;
+        float bs2 = has2 ? Bs[col0 + 2u] : 0.0;
+        float bs3 = has3 ? Bs[col0 + 3u] : 0.0;
+        uint stride = (pc.ldc > 0u) ? pc.ldc : pc.N;
+        for (uint m = 0u; m < SPEC_M; ++m) {
+            uint mr = m_base + m;
+            if (mr >= pc.M) break;
+            int s0 = subgroupAdd(acc0[m]);
+            int s1 = subgroupAdd(acc1[m]);
+            int s2 = (SPEC_COLS >= 4u) ? subgroupAdd(acc2[m]) : 0;
+            int s3 = (SPEC_COLS >= 4u) ? subgroupAdd(acc3[m]) : 0;
+            if (lane == 0u) {
+                float sc = As[mr] * pc.alpha;
+                uint dst0 = mr * stride + pc.c_col_offset + col0;
+                float v0 = sc * bs0 * float(s0);
+                C[dst0] = (pc.beta == 0.0) ? v0 : (v0 + pc.beta * C[dst0]);
+                if (has1) {
+                    float v1 = sc * bs1 * float(s1);
+                    C[dst0 + 1u] = (pc.beta == 0.0) ? v1 : (v1 + pc.beta * C[dst0 + 1u]);
+                }
+                if (has2) {
+                    float v2 = sc * bs2 * float(s2);
+                    C[dst0 + 2u] = (pc.beta == 0.0) ? v2 : (v2 + pc.beta * C[dst0 + 2u]);
+                }
+                if (has3) {
+                    float v3 = sc * bs3 * float(s3);
+                    C[dst0 + 3u] = (pc.beta == 0.0) ? v3 : (v3 + pc.beta * C[dst0 + 3u]);
+                }
+            }
+        }
+    }
+}

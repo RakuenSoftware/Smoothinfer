@@ -372,7 +372,9 @@ struct DenseFfnRunner {
         const bool is_std_act = (cfg.effective_ffn_act() == ModelConfig::FfnActKind::SwiGLU ||
                                  cfg.effective_ffn_act() == ModelConfig::FfnActKind::GeGLU);
         if (is_std_act && !cfg.ffn_gelu_exact && !lw.b_ffn_gate.buf && !lw.b_ffn_up.buf && self.active_task_id_ < 0 &&
-            !use_npu_ffn && seq_q <= 8u && lw.ffn_gate.tensor_scale == 1.0f && lw.ffn_up.tensor_scale == 1.0f) {
+            !use_npu_ffn && seq_q <= 8u &&
+            lw.ffn_gate.w8a8_act_mode == W8A8ActMode::None && lw.ffn_up.w8a8_act_mode == W8A8ActMode::None &&
+            lw.ffn_gate.tensor_scale == 1.0f && lw.ffn_up.tensor_scale == 1.0f) {
             auto act_buf_or = self.ensure_scratch(fdev, fsc.act, ff_bytes);
             if (!act_buf_or) return Status::out_of_memory("FFN scratch allocation failed");
             act_buf_ptr = *act_buf_or;
@@ -387,6 +389,33 @@ struct DenseFfnRunner {
                 fused_ffn_done = fdev.op_fused_gate_up_silu(
                     fs, ffn_norm_out, *lw.ffn_gate.buf, *lw.ffn_up.buf, *act_buf_ptr,
                     seq_q, FF, H, lw.ffn_gate.dtype, lw.ffn_up.dtype, cfg.use_gelu).is_ok();
+            }
+            if (fused_ffn_done) {
+                self.record_gemm_telemetry(fdev, lw.ffn_gate, seq_q);
+                self.record_gemm_telemetry(fdev, lw.ffn_up, seq_q);
+            }
+        }
+        if (!fused_ffn_done && lw.ffn_gate_up_cat && is_std_act && !cfg.ffn_gelu_exact &&
+            !lw.b_ffn_gate.buf && !lw.b_ffn_up.buf && !lw.b_ffn_down.buf &&
+            !use_npu_ffn && !self.active_lora_ && self.active_task_id_ < 0 && !want_ffn_coh &&
+            seq_q >= 32u && lw.ffn_down.dtype == DType::NVFP4 &&
+            lw.ffn_down.w8a8_act_mode == W8A8ActMode::None) {
+            const uint32_t m_pad = (seq_q + 15u) & ~15u;
+            const bool f16_gu = !std::getenv("SI_CUDA_NVFP4_FFN_F16") || std::getenv("SI_CUDA_NVFP4_FFN_F16")[0] != '0';
+            const std::size_t gu_cat_b = static_cast<std::size_t>(m_pad) * (2u * FF) * (f16_gu ? 2u : 4u);
+            auto gu_or = self.ensure_scratch(fdev, fsc.gate, gu_cat_b);
+            if (gu_or) {
+                Status f_st = fdev.op_fused_ffn_nvfp4(
+                    fs, ffn_norm_out, *lw.ffn_gate_up_cat, *lw.ffn_down.buf,
+                    **gu_or, *down_buf, seq_q, FF, H,
+                    lw.ffn_gu_rel[0], lw.ffn_gu_rel[1], lw.ffn_down.tensor_scale, cfg.use_gelu);
+                if (f_st.is_ok()) {
+                    self.record_gemm_telemetry(fdev, lw.ffn_gate, seq_q);
+                    self.record_gemm_telemetry(fdev, lw.ffn_up, seq_q);
+                    self.record_gemm_telemetry(fdev, lw.ffn_down, seq_q);
+                    fused_ffn_done = true;
+                    fused_down_done = true;
+                }
             }
         }
         if (!fused_ffn_done) {
@@ -434,7 +463,7 @@ struct DenseFfnRunner {
                 if (lw.b_ffn_up.buf   && !(st = fdev.op_bias_add(fs, *lw.b_ffn_up.buf,   **up_buf_or,   {.rows = seq_q, .cols = FF}))) return st;
             }
             if (!use_npu_ffn && !self.active_lora_ && self.active_task_id_ < 0 && !cfg.ffn_gelu_exact && !lw.b_ffn_down.buf &&
-                seq_q >= 3u) {
+                lw.ffn_down.w8a8_act_mode == W8A8ActMode::None && seq_q >= 3u) {
                 fused_down_done = fdev.op_silu_mul_gemm(fs, **gate_buf_or, **up_buf_or, *lw.ffn_down.buf, *down_buf,
                                                         seq_q, H, FF, lw.ffn_down.dtype,
                                                         lw.ffn_down.tensor_scale, cfg.use_gelu).is_ok();

@@ -205,6 +205,85 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
     }
 }
 
+StatusOr<WeightBuf> upload_w8a8_slice(Device& dev, const void* src_data,
+                                      const float* row_scales, uint64_t rows, uint64_t cols,
+                                      float tensor_scale, float act_scale,
+                                      W8A8ActMode act_mode, uint32_t policy_id,
+                                      bool force_f32,
+                                      MemDomain pref_domain = MemDomain::DeviceLocal) {
+    const auto* src_i8 = static_cast<const int8_t*>(src_data);
+    const std::size_t numel = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+
+    if (!force_f32 && (dev.info().supported_quants & QuantBit::W8A8_NATIVE) != 0u) {
+        auto wbuf_or = dev.allocate(numel, pref_domain);
+        if (!wbuf_or) return wbuf_or.status();
+        Status st = dev.copy_to_device(**wbuf_or, 0, src_data, numel);
+        if (!st) return st;
+
+        const std::size_t sc_bytes = static_cast<std::size_t>(rows) * sizeof(float);
+        auto sc_or = dev.allocate(sc_bytes, pref_domain);
+        if (!sc_or) return sc_or.status();
+        st = dev.copy_to_device(**sc_or, 0, row_scales, sc_bytes);
+        if (!st) return st;
+
+        WeightBuf wb{};
+        wb.device = &dev;
+        wb.buf = std::move(*wbuf_or);
+        wb.dtype = DType::I8;
+        wb.tensor_scale = tensor_scale;
+        wb.w8_row_scales = std::move(*sc_or);
+        wb.a_static_scale = act_scale;
+        wb.w8a8_act_mode = act_mode;
+        wb.a_scale_policy_id = policy_id;
+        wb.f16_compat_fallback = false;
+        return wb;
+    }
+
+    // Explicit F16 (or F32) compatibility fallback when force_f32 is requested or backend lacks W8A8_NATIVE.
+    const bool use_f16 = !force_f32 && ((dev.info().supported_quants & QuantBit::F16) != 0u);
+    if (use_f16) {
+        std::vector<uint16_t> out_f16(numel);
+        for (uint64_t r = 0; r < rows; ++r) {
+            const float rs = row_scales[r];
+            for (uint64_t c = 0; c < cols; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
+                out_f16[idx] = f32_to_f16(static_cast<float>(src_i8[idx]) * rs);
+            }
+        }
+        auto buf_or = dev.allocate(out_f16.size() * sizeof(uint16_t), MemDomain::DeviceLocal);
+        if (!buf_or) return buf_or.status();
+        Status st = dev.copy_to_device(**buf_or, 0, out_f16.data(), out_f16.size() * sizeof(uint16_t));
+        if (!st) return st;
+        WeightBuf wb{};
+        wb.device = &dev;
+        wb.buf = std::move(*buf_or);
+        wb.dtype = DType::F16;
+        wb.tensor_scale = tensor_scale;
+        wb.f16_compat_fallback = true;
+        return wb;
+    }
+
+    std::vector<float> out_f32(numel);
+    for (uint64_t r = 0; r < rows; ++r) {
+        const float rs = row_scales[r];
+        for (uint64_t c = 0; c < cols; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
+            out_f32[idx] = static_cast<float>(src_i8[idx]) * rs;
+        }
+    }
+    auto buf_or = dev.allocate(out_f32.size() * sizeof(float), MemDomain::DeviceLocal);
+    if (!buf_or) return buf_or.status();
+    Status st = dev.copy_to_device(**buf_or, 0, out_f32.data(), out_f32.size() * sizeof(float));
+    if (!st) return st;
+    WeightBuf wb{};
+    wb.device = &dev;
+    wb.buf = std::move(*buf_or);
+    wb.dtype = DType::F32;
+    wb.tensor_scale = tensor_scale;
+    wb.f16_compat_fallback = !force_f32;
+    return wb;
+}
+
 StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32,
                                   MemDomain pref_domain = MemDomain::DeviceLocal,
                                   bool quant_bf16_to_q8 = false) {
@@ -220,6 +299,12 @@ StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool forc
             rows *= static_cast<uint64_t>(wt.shape[i]);
         }
     }
+    if (wt.dtype == DType::I8 && wt.w8a8_act_mode != W8A8ActMode::None &&
+        wt.row_scales != nullptr && wt.row_scale_count >= rows) {
+        return upload_w8a8_slice(dev, wt.data, wt.row_scales, rows, cols,
+                                 wt.tensor_scale, wt.act_scale, wt.w8a8_act_mode,
+                                 wt.a_scale_policy_id, force_f32, pref_domain);
+    }
     auto up = upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32, pref_domain, quant_bf16_to_q8);
     if (up) up->tensor_scale *= wt.tensor_scale;
     return up;
@@ -231,6 +316,12 @@ StatusOr<WeightBuf> upload_row_slice(Device& dev, const WeightTensor& wt,
     const uint64_t cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape.back()) : 1;
     const std::size_t row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
     const auto* base = static_cast<const uint8_t*>(wt.data) + row_start * row_bytes;
+    if (wt.dtype == DType::I8 && wt.w8a8_act_mode != W8A8ActMode::None &&
+        wt.row_scales != nullptr && row_start + row_count <= wt.row_scale_count) {
+        return upload_w8a8_slice(dev, base, wt.row_scales + row_start, row_count, cols,
+                                 wt.tensor_scale, wt.act_scale, wt.w8a8_act_mode,
+                                 wt.a_scale_policy_id, force_f32);
+    }
     auto up = upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
     if (up) up->tensor_scale = wt.tensor_scale;
     return up;
@@ -271,6 +362,13 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
                             src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
             }
         }
+        if (wt.dtype == DType::I8 && wt.w8a8_act_mode != W8A8ActMode::None &&
+            wt.row_scales != nullptr && wt.row_scale_count >= rows) {
+            // Column-sharded TP weights (o_proj, down_proj) retain the FULL row_scales[0..N) on every rank!
+            return upload_w8a8_slice(dev, packed.data(), wt.row_scales, rows, col_count,
+                                     wt.tensor_scale, wt.act_scale, wt.w8a8_act_mode,
+                                     wt.a_scale_policy_id, false);
+        }
         auto up = upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
         if (up) up->tensor_scale = wt.tensor_scale;
         return up;
@@ -298,7 +396,7 @@ StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_d
                                                   const WeightTensor& wt,
                                                   uint64_t& shared_counter,
                                                   bool prefer_cached_shared = false) {
-    if (!npu_dev || npu_dev == &gpu_dev) {
+    if (!npu_dev || npu_dev == &gpu_dev || wt.w8a8_act_mode != W8A8ActMode::None) {
         return upload_tensor(gpu_dev, wt, false,
                              prefer_cached_shared ? MemDomain::UnifiedShared : MemDomain::DeviceLocal);
     }
@@ -632,9 +730,14 @@ struct ModelLoader {
                 }
             }
         }
-        dst.lora_target = LoraAdapter::canonical_target_name(wt->name);
-        if (wt->name.size() > 7 && wt->name.ends_with(".weight")) {
-            const std::string stem = wt->name.substr(0, wt->name.size() - 7);
+        attach_linear_metadata(*wt, dst);
+        return Status::ok();
+    }
+
+    void attach_linear_metadata(const WeightTensor& wt, WeightBuf& dst) {
+        dst.lora_target = LoraAdapter::canonical_target_name(wt.name);
+        if (wt.name.size() > 7 && wt.name.ends_with(".weight")) {
+            const std::string stem = wt.name.substr(0, wt.name.size() - 7);
             const WeightTensor* ta = archive.find_tensor(stem + ".lora_A");
             const WeightTensor* tb = archive.find_tensor(stem + ".lora_B");
             if (ta && tb && ta->shape.size() == 3 && tb->shape.size() == 3 &&
@@ -653,7 +756,49 @@ struct ModelLoader {
                 }
             }
         }
-        return Status::ok();
+    }
+
+    // Direct zero-temporary-GPU-allocation upload of 2..4 N%128==0 NVFP4 linear projections into one concatenated buffer.
+    bool try_load_concat_nvfp4_linear(const LayerPlacement& lp, Device& dev, Device* npu_dev,
+                                      const WeightTensor* const* wts, WeightBuf* const* dsts,
+                                      uint32_t count, uint64_t expected_cols,
+                                      BufferPtr& out_cat, float* out_rel, uint32_t* out_count = nullptr) {
+        if (npu_dev != nullptr || lp.co_prefill_device != nullptr || count < 2u || count > 4u ||
+            expected_cols == 0u || (expected_cols & 63u) != 0u) {
+            return false;
+        }
+        const void* srcs[4]{};
+        uint64_t rows[4]{};
+        for (uint32_t i = 0u; i < count; ++i) {
+            const WeightTensor* wt = wts[i];
+            if (!wt || !wt->data || wt->dtype != DType::NVFP4 || wt->tensor_scale != 1.0f ||
+                wt->shape.size() != 2u || static_cast<uint64_t>(wt->shape[1]) != expected_cols ||
+                wt->shape[0] <= 0 || (static_cast<uint64_t>(wt->shape[0]) & 127u) != 0u) {
+                return false;
+            }
+            srcs[i] = wt->data;
+            rows[i] = static_cast<uint64_t>(wt->shape[0]);
+        }
+        std::vector<BufferPtr> views;
+        std::vector<float> rel;
+        auto cat_or = dev.upload_concat_nvfp4_weights(srcs, rows, count, expected_cols,
+                                                      MemDomain::DeviceLocal, views, rel);
+        if (!cat_or.is_ok() || views.size() != count || rel.size() != count) {
+            return false;
+        }
+        out_cat = std::move(*cat_or);
+        for (uint32_t i = 0u; i < count; ++i) {
+            WeightBuf& d = *dsts[i];
+            d = WeightBuf{};
+            d.device = &dev;
+            d.buf = std::move(views[i]);
+            d.dtype = DType::NVFP4;
+            d.tensor_scale = 1.0f;
+            attach_linear_metadata(*wts[i], d);
+            out_rel[i] = rel[i];
+        }
+        if (out_count) *out_count = count;
+        return true;
     }
 
     Status init_model_and_kv() {
@@ -1290,20 +1435,42 @@ struct ModelLoader {
                 lw.attn_has_output_gate = true;
             }
         }
-        if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, lw.wq))) return st;
-        if (find_any(archive, {h_pre + "self_attn.gate_proj.weight"})) {
-            if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {h_pre + "self_attn.gate_proj.weight"}, lw.attn_gate))) return st;
-        }
+        const WeightTensor* wq_wt   = find_any(archive, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"});
+        const WeightTensor* gate_wt = find_any(archive, {h_pre + "self_attn.gate_proj.weight"});
+        const WeightTensor* wk_wt   = find_any(archive, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"});
+        const WeightTensor* wv_wt   = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
         lw.has_own_kv = cfg.layer_has_kv(l);
-        if (lw.has_own_kv) {
-            if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
-            const WeightTensor* wv_wt = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
-            if (wv_wt) {
-                if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
-            } else if (cfg.attn_k_eq_v) {
-                lw.attn_k_eq_v = true;
+
+        bool loaded_qkvg_cat = false;
+        if (lw.has_own_kv && !lw.attn_has_output_gate && wq_wt && wk_wt && wv_wt) {
+            if (gate_wt) {
+                const WeightTensor* wts4[4] = {wq_wt, gate_wt, wk_wt, wv_wt};
+                WeightBuf* dsts4[4] = {&lw.wq, &lw.attn_gate, &lw.wk, &lw.wv};
+                loaded_qkvg_cat = try_load_concat_nvfp4_linear(lp, *lw.attn_dev, lw.prefill_npu_dev,
+                                                               wts4, dsts4, 4u, cfg.hidden_size,
+                                                               lw.attn_qkvg_cat, lw.attn_qkvg_rel, &lw.attn_qkvg_count);
             } else {
-                return Status::not_found("Missing attn_v weight for layer " + std::to_string(l));
+                const WeightTensor* wts3[3] = {wq_wt, wk_wt, wv_wt};
+                WeightBuf* dsts3[3] = {&lw.wq, &lw.wk, &lw.wv};
+                loaded_qkvg_cat = try_load_concat_nvfp4_linear(lp, *lw.attn_dev, lw.prefill_npu_dev,
+                                                               wts3, dsts3, 3u, cfg.hidden_size,
+                                                               lw.attn_qkvg_cat, lw.attn_qkvg_rel, &lw.attn_qkvg_count);
+            }
+        }
+        if (!loaded_qkvg_cat) {
+            if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, lw.wq))) return st;
+            if (gate_wt) {
+                if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {h_pre + "self_attn.gate_proj.weight"}, lw.attn_gate))) return st;
+            }
+            if (lw.has_own_kv) {
+                if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
+                if (wv_wt) {
+                    if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
+                } else if (cfg.attn_k_eq_v) {
+                    lw.attn_k_eq_v = true;
+                } else {
+                    return Status::not_found("Missing attn_v weight for layer " + std::to_string(l));
+                }
             }
         }
         if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, lw.wo))) return st;
@@ -1362,10 +1529,22 @@ struct ModelLoader {
         }
 
         if (!lw.is_moe_layer) {
-            if (find_any(archive, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"})) {
-                if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"}, lw.ffn_gate))) return st;
+            const WeightTensor* gate_wt = find_any(archive, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"});
+            const WeightTensor* up_wt   = find_any(archive, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"});
+            bool loaded_gu_cat = false;
+            if (gate_wt && up_wt) {
+                const WeightTensor* wts2[2] = {gate_wt, up_wt};
+                WeightBuf* dsts2[2] = {&lw.ffn_gate, &lw.ffn_up};
+                loaded_gu_cat = try_load_concat_nvfp4_linear(lp, *lw.ffn_dev, lw.prefill_npu_dev,
+                                                             wts2, dsts2, 2u, cfg.hidden_size,
+                                                             lw.ffn_gate_up_cat, lw.ffn_gu_rel);
             }
-            if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"}, lw.ffn_up))) return st;
+            if (!loaded_gu_cat) {
+                if (gate_wt) {
+                    if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"}, lw.ffn_gate))) return st;
+                }
+                if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"}, lw.ffn_up))) return st;
+            }
             if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"}, lw.ffn_down))) return st;
             if (!(st = load_opt(*lw.ffn_dev, {g_pre + "ffn_gate.bias", h_pre + "mlp.gate_proj.bias"}, true, lw.b_ffn_gate))) return st;
             if (!(st = load_opt(*lw.ffn_dev, {g_pre + "ffn_up.bias", h_pre + "mlp.up_proj.bias"}, true, lw.b_ffn_up))) return st;

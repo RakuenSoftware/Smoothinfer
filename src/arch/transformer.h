@@ -60,7 +60,38 @@ struct WeightBuf {
     std::vector<uint8_t> co_tail_host = {};
     uint32_t co_tail_row_start = 0;
     std::shared_ptr<TaskLoraWeights> task_lora = {}; // Jina Embeddings v3 inline multi-task LoRA
+    // Native W8A8 SmoothQuant companion scales & activation policy (HAL ABI v7)
+    BufferPtr w8_row_scales = {};
+    float a_static_scale = 0.0f;
+    W8A8ActMode w8a8_act_mode = W8A8ActMode::None;
+    uint32_t a_scale_policy_id = 0u;
+    bool f16_compat_fallback = false;
 };
+
+inline GemmParams make_gemm_params(const WeightBuf& w, uint32_t M, uint32_t N, uint32_t K,
+                                   bool reuse_a_preq = false, float beta = 0.0f,
+                                   uint32_t ldc = 0u, uint32_t c_col_offset = 0u,
+                                   uint32_t max_threads = 0u,
+                                   float extra_alpha = 1.0f) noexcept {
+    GemmParams p{};
+    p.M = M;
+    p.N = N;
+    p.K = K;
+    p.trans_b = true;
+    p.alpha = w.tensor_scale * extra_alpha;
+    p.beta = beta;
+    p.dtype = DType::F32;
+    p.b_dtype = w.dtype;
+    p.reuse_a_preq = reuse_a_preq;
+    p.ldc = ldc;
+    p.c_col_offset = c_col_offset;
+    p.max_threads = max_threads;
+    p.b_row_scales = w.w8_row_scales.get();
+    p.a_static_scale = w.a_static_scale;
+    p.w8a8_act_mode = w.w8a8_act_mode;
+    p.a_scale_policy_id = w.a_scale_policy_id;
+    return p;
+}
 
 struct ExecStats {
     uint64_t cross_device_transfers = 0;
@@ -82,6 +113,12 @@ struct ExecStats {
     uint64_t mtp_drafted_tokens = 0;
     uint64_t mtp_accepted_tokens = 0;
     uint64_t mtp_verify_steps = 0;
+    // Stage 0 execution telemetry: distinguish native kernel precision vs F16 compat fallback.
+    uint64_t gemm_native_nvfp4_w4a4 = 0;
+    uint64_t gemm_native_nvfp4_w4a8 = 0;
+    uint64_t gemm_native_nvfp4_w4a16 = 0;
+    uint64_t gemm_native_w8a8 = 0;
+    uint64_t gemm_f16_compat_fallback = 0;
 };
 
 // Host-side snapshot of all recurrent layer states (GDN/GDP conv+ssm & Qwen4 PLE rolling history)
@@ -133,6 +170,8 @@ public:
     StatusOr<int32_t> forward_decode_greedy_fast(int32_t token, uint32_t pos_offset);
 
     void reset_kv() noexcept;
+    // Re-initialize only the KV cache to a different KVDType without reloading model weights.
+    Status reinit_kv_cache(KVDType new_kv_dtype);
     void reset_recurrent_state() noexcept;
     void truncate_kv(uint32_t new_len) noexcept;
 
@@ -523,6 +562,11 @@ private:
         WeightBuf b_ffn_gate, b_ffn_up, b_ffn_down;
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;
+        BufferPtr ffn_gate_up_cat;
+        float ffn_gu_rel[2] = {1.0f, 1.0f};
+        BufferPtr attn_qkvg_cat;
+        float attn_qkvg_rel[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        uint32_t attn_qkvg_count = 0u;
         // Optional pinned-RAM async-streamed planar NVFP4 FFN (for 16GB VRAM + DFlash2 headroom)
         struct StreamedFfn {
             bool active = false;
@@ -563,6 +607,25 @@ private:
                            std::size_t bytes);
 
     // Runs linear projection C = A @ W^T, dispatching to NPU when M >= thresh and NPU weight is bound.
+    void record_gemm_telemetry(const Device& dev, const WeightBuf& w, uint32_t M) noexcept {
+        if (w.w8a8_act_mode != W8A8ActMode::None && w.dtype == DType::I8 && w.w8_row_scales) {
+            ++stats_.gemm_native_w8a8;
+        } else if (w.f16_compat_fallback) {
+            ++stats_.gemm_f16_compat_fallback;
+        } else if (w.dtype == DType::NVFP4 || w.dtype == DType::NVFP4_SPLIT) {
+            const bool is_cuda_bw = (dev.info().backend_name == "cuda" &&
+                                     (dev.info().arch.find("sm_12") != std::string::npos ||
+                                      dev.info().arch.find("sm_10") != std::string::npos));
+            if (is_cuda_bw && M >= 3u) {
+                ++stats_.gemm_native_nvfp4_w4a4;
+            } else if (dev.info().kind == DeviceKind::Cpu && M >= 2u) {
+                ++stats_.gemm_native_nvfp4_w4a8;
+            } else {
+                ++stats_.gemm_native_nvfp4_w4a16;
+            }
+        }
+    }
+
     Status run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
                       const Buffer& a, const WeightBuf& w, Buffer& c,
                       uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq = false);
@@ -884,7 +947,7 @@ private:
         BufferPtr norm, proj_out, post_norm;
         BufferPtr qg, q, q_gate, k, v, attn_out;
         BufferPtr gate, up, act, down, co_norm, co_up;
-        BufferPtr ids, lm_h, lm_norm, logits;
+        BufferPtr ids, emb_pin, lm_h, lm_norm, logits;
         BufferPtr rr_seg_q, rr_seg_k_tail, rr_seg_k, rr_seg_v, rr_seg_o;
         BufferPtr npu_a, npu_c;
         BufferPtr npu_a_gpu, npu_c_gpu;

@@ -26,13 +26,17 @@
 #include "attention_prefill_spv.hpp"
 #include "attention_prefill_wmma_spv.hpp"
 #include "attention_prefill_wmma_hd512_spv.hpp"
+#include "attention_prefill_wmma_i8_spv.hpp"
+#include "attention_prefill_wmma_i8_hi_spv.hpp"
 #include "attention_reduce_spv.hpp"
 #include "attention_splitk_gqa_spv.hpp"
+#include "attention_splitk_gqa_dp4a_spv.hpp"
 #include "attention_splitk_spv.hpp"
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
 #include "f32_to_f16_spv.hpp"
 #include "f32_to_q8_1_spv.hpp"
+#include "f32_to_w8a8_i8_spv.hpp"
 #include "gemm_quant_wmma_m16_spv.hpp"
 #include "gemm_quant_q4_k_spv.hpp"
 #include "gemm_quant_q5_k_spv.hpp"
@@ -50,12 +54,15 @@
 #include "gemm_quant_q5_k_mrow_spv.hpp"
 #include "gemm_quant_q8_0_mrow_spv.hpp"
 #include "gemm_quant_q8_0_dp4a_spv.hpp"
+#include "gemm_w8a8_dp4a_spv.hpp"
+#include "gemm_w8a8_wmma_spv.hpp"
 #include "gemm_quant_k_dp4a_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_qkv_q4_k_spv.hpp"
 #include "gemm_quant_qkv_q8_0_spv.hpp"
 #include "gemm_quant_spv.hpp"
 #include "gemm_quant_wmma_spv.hpp"
+#include "gemm_quant_nvfp4_wmma_spv.hpp"
 #include "gemm_dense_gemv_spv.hpp"
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
@@ -79,6 +86,8 @@
 #include "moe_group_experts_spv.hpp"
 #include "moe_gate_up_grouped_dp4a_spv.hpp"
 #include "moe_down_grouped_dp4a_spv.hpp"
+#include "moe_gate_up_grouped_nvfp4_wmma_spv.hpp"
+#include "moe_down_grouped_nvfp4_wmma_spv.hpp"
 #include "moe_reduce_slots_spv.hpp"
 #include "silu_mul_f16_spv.hpp"
 #include "silu_mul_spv.hpp"
@@ -170,6 +179,7 @@ void VulkanDevice::reset_scratch_buffers() noexcept {
     moe_top_ids_.reset();
     moe_top_w_.reset();
     moe_act_.reset();
+    moe_act_f16_.reset();
     moe_act_q8_.reset();
     moe_act_d_.reset();
     moe_slot_list_.reset();
@@ -202,6 +212,8 @@ VulkanDevice::~VulkanDevice() {
         moe_dn_dp4a_pipes_.clear();
         moe_gu_grp_dp4a_pipes_.clear();
         moe_dn_grp_dp4a_pipes_.clear();
+        attn_dp4a_pipes_.clear();
+        attn_wmma_i8_pipes_.clear();
         if (pipe_cache_ != VK_NULL_HANDLE) vkDestroyPipelineCache(device_, pipe_cache_, nullptr);
         if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
         if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
@@ -331,6 +343,8 @@ void VulkanDevice::probe_capabilities_and_extensions(const VkPhysicalDevicePrope
     has_attn_prefill_ = (caps.max_smem_bytes >= 24576u);
 
     bool enable_coop = false;
+    bool enable_coop_s8 = false;
+    bool enable_coop_u8 = false;
     if (has_coop_ext && coop_feat_q.cooperativeMatrix == VK_TRUE &&
         caps.vk12_q.shaderFloat16 == VK_TRUE && caps.vk11_q.storageBuffer16BitAccess == VK_TRUE &&
         caps.vk12_q.vulkanMemoryModel == VK_TRUE && has_subgroup_size_32_ && caps.max_smem_bytes >= 32768u) {
@@ -344,13 +358,25 @@ void VulkanDevice::probe_capabilities_and_extensions(const VkPhysicalDevicePrope
                 if (get_cm_props(phys_, &cm_cnt, cm_props.data()) == VK_SUCCESS) {
                     for (const auto& p : cm_props) {
                         if (p.MSize == 16u && p.NSize == 16u && p.KSize == 16u &&
-                            p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                            p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                            p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                            p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                             p.scope == VK_SCOPE_SUBGROUP_KHR) {
-                            enable_coop = true;
-                            break;
+                            if (p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                                enable_coop = true;
+                            }
+                            if (p.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                                p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+                                enable_coop_s8 = true;
+                            }
+                            if (p.AType == VK_COMPONENT_TYPE_UINT8_KHR &&
+                                p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                                p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+                                enable_coop_u8 = true;
+                            }
                         }
                     }
                 }
@@ -359,12 +385,15 @@ void VulkanDevice::probe_capabilities_and_extensions(const VkPhysicalDevicePrope
     }
     if (env_flag_enabled("SI_VK_DISABLE_WMMA")) {
         enable_coop = false;
+        enable_coop_s8 = false;
+        enable_coop_u8 = false;
     }
-    if (enable_coop) {
+    if (enable_coop || (enable_coop_s8 && enable_coop_u8)) {
         caps.enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     }
-    caps.enable_coop = enable_coop;
+    caps.enable_coop = enable_coop || (enable_coop_s8 && enable_coop_u8);
     has_wmma_f16_ = enable_coop;
+    has_wmma_i8_  = enable_coop_s8 && enable_coop_u8 && (caps.vk12_q.shaderInt8 == VK_TRUE);
     has_fp16_storage_ = (caps.vk12_q.shaderFloat16 == VK_TRUE) && (caps.vk11_q.storageBuffer16BitAccess == VK_TRUE);
     has_fp16_mrow_ = has_fast_sg_gemv_ && has_fp16_storage_;
     caps.has_sg_shuffle = ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
@@ -394,6 +423,8 @@ Status VulkanDevice::create_logical_device_and_pools(const InitCaps& caps) {
     VkPhysicalDeviceVulkan12Features vk12_en{};
     vk12_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     vk12_en.shaderFloat16 = caps.vk12_q.shaderFloat16;
+    vk12_en.shaderInt8 = caps.vk12_q.shaderInt8;
+    vk12_en.storageBuffer8BitAccess = caps.vk12_q.storageBuffer8BitAccess;
     vk12_en.vulkanMemoryModel = caps.vk12_q.vulkanMemoryModel;
     vk12_en.vulkanMemoryModelDeviceScope = caps.vk12_q.vulkanMemoryModelDeviceScope;
     vk12_en.pNext = caps.dev_vk13 ? static_cast<void*>(&vk13_en) : nullptr;
@@ -570,6 +601,9 @@ void VulkanDevice::populate_device_info(const VkPhysicalDeviceProperties& props,
     info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                              QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
                              QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
+    if (has_dp4a_q8_ && pipe_gemm_w8a8_dp4a_[0].pipeline != VK_NULL_HANDLE) {
+        info_.supported_quants |= QuantBit::W8A8_NATIVE;
+    }
 
     char extra[640];
     std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s fp16_mrow=%s fast_sg=%s wave32=%s sg=%u/%u smem=%uKB",
@@ -1503,7 +1537,8 @@ Status VulkanDevice::init_gemm_pipelines(uint32_t w32, bool is_intel_gpu) {
         if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_split_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
         if (has_dp4a_q8_) {
@@ -1527,6 +1562,33 @@ Status VulkanDevice::init_gemm_pipelines(uint32_t w32, bool is_intel_gpu) {
                 init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q4_k_dp4a_, 5u);
                 init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q5_k_dp4a_, 9u);
                 init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q6_k_dp4a_, 6u);
+
+                // Stage 3: Native SmoothQuant W8A8 DP4A pipelines (pure int32 K-loop + F32[N] row scales).
+                bool w8a8_ok = create_pipeline(spirv::f32_to_w8a8_i8_spv, spirv::f32_to_w8a8_i8_spv_words,
+                                               3, 16, pipe_f32_to_w8a8_i8_).is_ok();
+                for (uint32_t di = 0u; di < 8u && w8a8_ok; ++di) {
+                    const uint32_t cols_sg = (di == 0u) ? 2u : 4u;
+                    w8a8_ok = create_pipeline(spirv::gemm_w8a8_dp4a_spv, spirv::gemm_w8a8_dp4a_spv_words,
+                                              5, 28, pipe_gemm_w8a8_dp4a_[di], mrow_sg_,
+                                              {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, cols_sg}, {4u, wg_y}}).is_ok();
+                }
+                if (w8a8_ok && has_wmma_i8_) {
+                    const bool ok64 = create_pipeline(spirv::gemm_w8a8_wmma_spv, spirv::gemm_w8a8_wmma_spv_words,
+                                                      5, 28, pipe_gemm_w8a8_wmma_[0], 32u, {{0u, 64u}}).is_ok();
+                    const bool ok128 = create_pipeline(spirv::gemm_w8a8_wmma_spv, spirv::gemm_w8a8_wmma_spv_words,
+                                                       5, 28, pipe_gemm_w8a8_wmma_[1], 32u, {{0u, 128u}}).is_ok();
+                    if (!ok64 || !ok128) {
+                        destroy_pipeline(pipe_gemm_w8a8_wmma_[0]);
+                        destroy_pipeline(pipe_gemm_w8a8_wmma_[1]);
+                    }
+                }
+                if (w8a8_ok) {
+                    info_.supported_quants |= QuantBit::W8A8_NATIVE;
+                } else {
+                    destroy_pipeline(pipe_f32_to_w8a8_i8_);
+                    for (auto& pb : pipe_gemm_w8a8_dp4a_) destroy_pipeline(pb);
+    for (auto& pb : pipe_gemm_w8a8_wmma_) destroy_pipeline(pb);
+                }
             }
         }
         if (has_fp16_mrow_) {
@@ -1542,7 +1604,16 @@ Status VulkanDevice::init_gemm_pipelines(uint32_t w32, bool is_intel_gpu) {
             init_mrow_family(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, pipe_gemm_quant_q4_k_mrow_);
             init_mrow_family(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, pipe_gemm_quant_q5_k_mrow_);
             init_mrow_family(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, pipe_gemm_quant_q6_k_mrow_);
-            init_mrow_family(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, pipe_gemm_quant_nvfp4_mrow_);
+            for (uint32_t m_spec = 2u; m_spec <= 8u && has_fp16_mrow_; ++m_spec) {
+                if (!create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words,
+                                     3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 2u], mrow_sg_,
+                                     {{0u, m_spec}, {1u, mrow_sg_}, {2u, 0u}}) ||
+                    !create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words,
+                                     3, 24, pipe_gemm_quant_nvfp4_split_mrow_[m_spec - 2u], mrow_sg_,
+                                     {{0u, m_spec}, {1u, mrow_sg_}, {2u, 1u}})) {
+                    has_fp16_mrow_ = false;
+                }
+            }
         }
         if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, {{0u, 0u}, {1u, mrow_sg_}}))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, {{0u, 1u}, {1u, mrow_sg_}}))) return st;
@@ -1560,6 +1631,14 @@ Status VulkanDevice::init_gemm_pipelines(uint32_t w32, bool is_intel_gpu) {
                                  3, 28, pipe_gemm_quant_wmma_m16_[dt], 32u, {{0u, dt}})) {
                 has_wmma_f16_ = false;
                 break;
+            }
+        }
+        if (has_wmma_f16_) {
+            for (uint32_t sp = 0u; sp < 2u; ++sp) {
+                if (!create_pipeline(spirv::gemm_quant_nvfp4_wmma_spv, spirv::gemm_quant_nvfp4_wmma_spv_words,
+                                     3, 28, pipe_gemm_quant_nvfp4_wmma_[sp], 32u, {{0u, sp}})) {
+                    pipe_gemm_quant_nvfp4_wmma_[sp] = {};
+                }
             }
         }
     }
@@ -1580,6 +1659,15 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
         has_attn_wmma_512_ = has_attn_wmma_ && max_smem_bytes >= 65536u &&
                          create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
                                          4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
+    }
+    max_smem_bytes_ = max_smem_bytes;
+    if (has_wmma_i8_) {
+        static constexpr uint32_t kMinSmemStd[4] = {20480u, 32768u, 57344u, 57344u};
+        static constexpr uint32_t kMinSmemHi[4]  = {24576u, 32768u, 49152u, 65536u};
+        for (uint32_t hi = 0u; hi < 4u; ++hi) {
+            has_attn_wmma_i8_[hi][0] = (max_smem_bytes >= kMinSmemStd[hi]);
+            has_attn_wmma_i8_[hi][1] = (max_smem_bytes >= kMinSmemHi[hi]);
+        }
     }
     // Cap MAX_STEPS <= 16 (q_reg[16] + o_acc[16] = 32 floats) by widening local_size_x to >= 32
     // for head_dim <= 512 (and >= 16 for head_dim <= 256): eliminates 200+ Gen12 SIMD16 GRF spills
@@ -1625,6 +1713,9 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
                             5, 36, pipe_attention_splitk_gqa_512_g2_, 32u, {{0u, 2u}, {1u, 16u}}).is_ok() &&
             create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
                             5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, {{0u, 4u}, {1u, 16u}}).is_ok();
+    }
+    if (has_dp4a_q8_ && has_subgroup_size_32_) {
+        has_splitk_gqa_dp4a_ = true;
     }
     if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
     if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
@@ -1706,14 +1797,22 @@ Status VulkanDevice::init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, b
             create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
                             5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok() &&
             create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
-                            5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok();
+                            5, 20, pipe_moe_down_reduce_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok();
     }
-    has_moe_quant_ = has_moe_topk && has_fast_sg_gemv_;
-    has_moe_grouped_ = has_moe_quant_ && has_dp4a_q8_ &&
-        create_pipeline(spirv::moe_group_experts_spv, spirv::moe_group_experts_spv_words,
-                        4, 20, pipe_moe_group_experts_).is_ok() &&
+    const bool has_moe_reduce_slots = has_moe_topk &&
         create_pipeline(spirv::moe_reduce_slots_spv, spirv::moe_reduce_slots_spv_words,
                         3, 16, pipe_moe_reduce_slots_).is_ok();
+    has_moe_quant_ = has_moe_topk && has_fast_sg_gemv_;
+    has_moe_grouped_ = has_moe_quant_ && has_dp4a_q8_ && has_moe_reduce_slots &&
+        create_pipeline(spirv::moe_group_experts_spv, spirv::moe_group_experts_spv_words,
+                        4, 20, pipe_moe_group_experts_, 0u, {{0u, 8u}}).is_ok();
+    has_moe_nvfp4_wmma_ = has_moe_nvfp4_ && has_wmma_f16_ && has_moe_reduce_slots &&
+        create_pipeline(spirv::moe_group_experts_spv, spirv::moe_group_experts_spv_words,
+                        4, 20, pipe_moe_group_experts_32_, 0u, {{0u, 32u}}).is_ok() &&
+        create_pipeline(spirv::moe_gate_up_grouped_nvfp4_wmma_spv, spirv::moe_gate_up_grouped_nvfp4_wmma_spv_words,
+                        6, 16, pipe_moe_gu_grp_nvfp4_wmma_, 32u).is_ok() &&
+        create_pipeline(spirv::moe_down_grouped_nvfp4_wmma_spv, spirv::moe_down_grouped_nvfp4_wmma_spv_words,
+                        6, 16, pipe_moe_dn_grp_nvfp4_wmma_, 32u).is_ok();
 
     return Status::ok();
 }
@@ -1755,6 +1854,39 @@ StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_moe_dn_grp_dp4a_pipe
     return get_or_create_cached_pipe(
         moe_dn_grp_dp4a_pipes_, d_dt, spirv::moe_down_grouped_dp4a_spv, spirv::moe_down_grouped_dp4a_spv_words,
         7, 16, {{1u, gemv_sg_}, {2u, d_dt}, {4u, moe_quant_wg_y()}});
+}
+
+StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_attn_dp4a_pipe(uint32_t hd, uint32_t kv_dt, bool gt8) {
+    const uint64_t key = (static_cast<uint64_t>(hd) << 16u) | (static_cast<uint64_t>(kv_dt) << 1u) | (gt8 ? 1u : 0u);
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (auto it = attn_dp4a_pipes_.find(key); it != attn_dp4a_pipes_.end()) return &it->second;
+    auto [it, _] = attn_dp4a_pipes_.emplace(key, PipelineBundle{});
+    Status st = create_pipeline(spirv::attention_splitk_gqa_dp4a_spv, spirv::attention_splitk_gqa_dp4a_spv_words,
+                                5, 48, it->second, 32u, {{0u, hd}, {1u, kv_dt}, {2u, gt8 ? 1u : 0u}});
+    if (!st) {
+        attn_dp4a_pipes_.erase(it);
+        return st;
+    }
+    return &it->second;
+}
+
+StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_attn_wmma_i8_pipe(uint32_t hd, uint32_t kv_dt, bool hi_prec, uint32_t g_pack) {
+    const uint32_t br   = (hd <= 128u) ? 64u : ((hd == 256u && !hi_prec) ? 64u : 32u);
+    const uint32_t wg_y = ((hd == 256u || hd == 512u) && !hi_prec) ? 8u : 4u;
+    const uint64_t key  = (static_cast<uint64_t>(hd) << 20u) | (static_cast<uint64_t>(g_pack) << 12u) |
+                          (static_cast<uint64_t>(kv_dt) << 1u) | (hi_prec ? 1u : 0u);
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (auto it = attn_wmma_i8_pipes_.find(key); it != attn_wmma_i8_pipes_.end()) return &it->second;
+    auto [it, _] = attn_wmma_i8_pipes_.emplace(key, PipelineBundle{});
+    const uint32_t* spv = hi_prec ? spirv::attention_prefill_wmma_i8_hi_spv : spirv::attention_prefill_wmma_i8_spv;
+    const std::size_t words = hi_prec ? spirv::attention_prefill_wmma_i8_hi_spv_words : spirv::attention_prefill_wmma_i8_spv_words;
+    Status st = create_pipeline(spv, words, 4, 44, it->second, 32u,
+                                {{0u, hd}, {1u, br}, {2u, kv_dt}, {3u, wg_y}, {4u, g_pack}});
+    if (!st) {
+        attn_wmma_i8_pipes_.erase(it);
+        return st;
+    }
+    return &it->second;
 }
 
 VulkanBuffer::~VulkanBuffer() {

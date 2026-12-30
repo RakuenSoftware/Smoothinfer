@@ -108,7 +108,7 @@ void print_usage() {
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
-        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, nvfp4 (default: f32)\n"
+        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4 (default: f32)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
@@ -116,7 +116,10 @@ void print_usage() {
         << "  --image <path>        Image file (PNG/JPEG/BMP/PPM) to encode and splice into prompt (repeatable)\n"
         << "  --audio <path>        Audio file (WAV PCM/float) to encode and splice into prompt (repeatable)\n"
         << "  --video-frame <path>  Video frame image (repeatable to form a multi-frame video sequence)\n"
-        << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend\n"
+        << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend/model\n"
+        << "  --ref-model <path>    Optional second reference checkpoint for --kld comparison\n"
+        << "  --kld-mode <mode>     KLD mode: prefill, decode, or both (default: both)\n"
+        << "  --kld-prefix <N>      Prefix tokens before M=1 forced-decode steps (0 = auto)\n"
         << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
         << "  --ref-kv-dtype <fmt>  Reference KV cache dtype for --kld (default: f32)\n"
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
@@ -413,6 +416,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> audio_paths;
     std::vector<std::string> video_frame_paths;
     bool run_kld = false;
+    std::string ref_model_path;
+    si::KldEvalOptions kld_opts{};
     std::string ref_devices_csv = "cpu:0";
     si::KVDType ref_kv_dtype = si::KVDType::F32;
     si::SamplerConfig sampler_cfg{};
@@ -541,7 +546,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
-                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, or i4r)\n";
+                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, or q8-nvfp4)\n";
                 return 2;
             }
         } else if (arg == "--lora" && i + 1 < argc) {
@@ -560,12 +565,25 @@ int main(int argc, char** argv) {
             video_frame_paths.push_back(argv[++i]);
         } else if (arg == "--kld") {
             run_kld = true;
+        } else if (arg == "--ref-model" && i + 1 < argc) {
+            ref_model_path = argv[++i];
+        } else if (arg == "--kld-mode" && i + 1 < argc) {
+            const std::string ms = argv[++i];
+            if (ms == "prefill") kld_opts.mode = si::KldEvalOptions::Mode::PrefillBatch;
+            else if (ms == "decode") kld_opts.mode = si::KldEvalOptions::Mode::ForcedDecode;
+            else if (ms == "both") kld_opts.mode = si::KldEvalOptions::Mode::Both;
+            else {
+                std::cerr << "Invalid --kld-mode '" << ms << "' (expected prefill, decode, or both)\n";
+                return 2;
+            }
+        } else if (arg == "--kld-prefix" && i + 1 < argc) {
+            kld_opts.decode_prefix_len = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--ref-devices" && i + 1 < argc) {
             ref_devices_csv = argv[++i];
         } else if (arg == "--ref-kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, ref_kv_dtype)) {
-                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, or i4r)\n";
+                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, or q8-nvfp4)\n";
                 return 2;
             }
         } else if (arg == "--temp" && i + 1 < argc) {
@@ -1114,27 +1132,76 @@ int main(int argc, char** argv) {
     }
 
     if (run_kld) {
+        if (ref_model_path.empty() && !devices_use_csv.empty() && ref_devices_csv == devices_use_csv) {
+            auto kld_or = si::evaluate_model_kv_kld(model, ref_kv_dtype, kv_dtype, prompt_ids, kld_opts);
+            if (!kld_or) {
+                std::cerr << "Isolated KV KLD evaluation failed: " << kld_or.status().to_string() << "\n";
+                return 1;
+            }
+            std::cout << "[Isolated Single-Model KV KLD] devices=" << devices_use_csv
+                      << " ref_kv=" << si::kv_dtype_name(ref_kv_dtype)
+                      << " cand_kv=" << si::kv_dtype_name(kv_dtype) << "\n";
+            std::cout << kld_or->format_table();
+            const auto& cs = model.stats();
+            std::cout << "Execution Telemetry (GEMM dispatches):\n"
+                      << "  cand: nvfp4_w4a4=" << cs.gemm_native_nvfp4_w4a4
+                      << " nvfp4_w4a8=" << cs.gemm_native_nvfp4_w4a8
+                      << " nvfp4_w4a16=" << cs.gemm_native_nvfp4_w4a16
+                      << " native_w8a8=" << cs.gemm_native_w8a8
+                      << " f16_compat=" << cs.gemm_f16_compat_fallback << "\n";
+            return 0;
+        }
         std::vector<si::Device*> ref_cands;
         si::PlacementOptions ref_popts{};
         if (!resolve_candidates_and_opts(ref_devices_csv, "", ref_cands, ref_popts)) return 1;
         ref_popts.enable_hetero_tp = false;
         ref_popts.auto_parallel_mode = false;
-        auto ref_plan_or = si::PlacementPlanner::plan(mc, ref_cands, ref_popts);
+
+        std::unique_ptr<si::ModelArchive> ref_ar_owned;
+        const si::ModelArchive* ref_ar_ptr = &ar;
+        if (!ref_model_path.empty()) {
+            auto rar_or = si::load_model_archive(ref_model_path);
+            if (!rar_or) {
+                std::cerr << "Reference model archive load failed: " << rar_or.status().to_string() << "\n";
+                return 1;
+            }
+            if ((*rar_or)->config.vocab_size != mc.vocab_size) {
+                std::cerr << "Reference model vocab_size (" << (*rar_or)->config.vocab_size
+                          << ") != candidate vocab_size (" << mc.vocab_size << ")\n";
+                return 1;
+            }
+            ref_ar_owned = std::move(*rar_or);
+            ref_ar_ptr = ref_ar_owned.get();
+        }
+        auto ref_plan_or = si::PlacementPlanner::plan(ref_ar_ptr->config, ref_cands, ref_popts);
         if (!ref_plan_or) {
             std::cerr << "Reference placement failed: " << ref_plan_or.status().to_string() << "\n";
             return 1;
         }
-        auto ref_model_or = si::TransformerModel::load(ar, *ref_plan_or, max_seq_len, ref_kv_dtype);
+        auto ref_model_or = si::TransformerModel::load(*ref_ar_ptr, *ref_plan_or, max_seq_len, ref_kv_dtype);
         if (!ref_model_or) {
             std::cerr << "Reference model load failed: " << ref_model_or.status().to_string() << "\n";
             return 1;
         }
-        auto kld_or = si::evaluate_model_kld(**ref_model_or, model, prompt_ids);
+        auto kld_or = si::evaluate_model_kld(**ref_model_or, model, prompt_ids, kld_opts);
         if (!kld_or) {
             std::cerr << "KLD evaluation failed: " << kld_or.status().to_string() << "\n";
             return 1;
         }
         std::cout << kld_or->format_table();
+        const auto& cs = model.stats();
+        const auto& rs = (*ref_model_or)->stats();
+        std::cout << "Execution Telemetry (GEMM dispatches):\n"
+                  << "  cand: nvfp4_w4a4=" << cs.gemm_native_nvfp4_w4a4
+                  << " nvfp4_w4a8=" << cs.gemm_native_nvfp4_w4a8
+                  << " nvfp4_w4a16=" << cs.gemm_native_nvfp4_w4a16
+                  << " native_w8a8=" << cs.gemm_native_w8a8
+                  << " f16_compat=" << cs.gemm_f16_compat_fallback << "\n"
+                  << "  ref : nvfp4_w4a4=" << rs.gemm_native_nvfp4_w4a4
+                  << " nvfp4_w4a8=" << rs.gemm_native_nvfp4_w4a8
+                  << " nvfp4_w4a16=" << rs.gemm_native_nvfp4_w4a16
+                  << " native_w8a8=" << rs.gemm_native_w8a8
+                  << " f16_compat=" << rs.gemm_f16_compat_fallback << "\n";
         return 0;
     }
 

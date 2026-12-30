@@ -5,14 +5,16 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// High-Bandwidth Coalesced Wave32 NVFP4 Decode GEMV (4 lanes/block, 2 cols/wave, 8 cols/WG):
-// - 64-bit uvec2 B2[] loads (BlockNVFP4 = 40 B = 5 x uvec2, 8-byte aligned!).
-// - sb==0 fetches BOTH d and sp in ONE 64-bit load and broadcasts via subgroupShuffle (8x fewer header loads!).
-// - 1 KB shared sNvfp4Pair[256] exact IEEE-754 f16x2 pair table -> 1 LDS load per pair, FP32 accumulation!
+// High-Bandwidth Coalesced Wave32 NVFP4 & NVFP4_SPLIT Decode GEMV (4 lanes/block, 2 cols/wave, 8 cols/WG):
+// - Zero-LDS bit-exact s14 register unpack (0 shared memory, 0 startup barriers, 0 bank conflicts!).
+// - IS_SPLIT == 0: BlockNVFP4 (40 B / 64 elems = 5 x uvec2, 8B-aligned).
+// - IS_SPLIT == 1: NVFP4_SPLIT ([K/2] nibs + [K/16] E4M3 scales per row, 4B-aligned).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
+layout(constant_id = 2) const uint IS_SPLIT = 0u;
+
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
-layout(set = 0, binding = 1) readonly buffer BufB { uvec2 B2[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
 layout(set = 0, binding = 2) buffer BufC { float C[]; };
 
 layout(push_constant) uniform Push {
@@ -29,11 +31,6 @@ layout(push_constant) uniform Push {
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    uint tid  = ly * gl_WorkGroupSize.x + lane;
-    for (uint li = tid; li < 256u; li += gl_WorkGroupSize.x * 4u) {
-        sNvfp4Pair[li] = make_nvfp4_pair(li);
-    }
-    barrier();
 
     uint row  = gl_WorkGroupID.y;
     if (row >= pc.M) return;
@@ -43,38 +40,71 @@ void main() {
     bool has1 = (col0 + 1u < pc.N);
 
     uint nb64   = pc.K >> 6u;
-    uint row_v2 = nb64 * 5u;
-    uint base0  = col0 * row_v2;
-    uint base1  = has1 ? (base0 + row_v2) : base0;
     uint a4_row = (row * pc.K) >> 2u;
+    uint sb     = lane & 3u;
+    uint grp0   = lane & ~3u;
+    float acc0  = 0.0;
+    float acc1  = 0.0;
 
-    uint sb   = lane & 3u;
-    uint grp0 = lane & ~3u;
-    float acc0 = 0.0;
-    float acc1 = 0.0;
+    if (IS_SPLIT == 0u) {
+        uint row_u32 = nb64 * 10u;
+        uint base0   = col0 * row_u32;
+        uint base1   = has1 ? (base0 + row_u32) : base0;
+        for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
+            uint b0 = base0 + blk * 10u;
+            uint b1 = base1 + blk * 10u;
 
-    for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
-        uint b0 = base0 + blk * 5u;
-        uint b1 = base1 + blk * 5u;
+            uint h0x = (sb == 0u) ? B[b0 + 0u] : 0u;
+            uint h0y = (sb == 0u) ? B[b0 + 1u] : 0u;
+            uint h1x = (has1 && sb == 0u) ? B[b1 + 0u] : 0u;
+            uint h1y = (has1 && sb == 0u) ? B[b1 + 1u] : 0u;
+            uint w0x = B[b0 + 2u + (sb << 1u) + 0u];
+            uint w0y = B[b0 + 2u + (sb << 1u) + 1u];
+            uint w1x = has1 ? B[b1 + 2u + (sb << 1u) + 0u] : 0u;
+            uint w1y = has1 ? B[b1 + 2u + (sb << 1u) + 1u] : 0u;
 
-        uvec2 h0 = (sb == 0u) ? B2[b0] : uvec2(0u);
-        uvec2 h1 = (has1 && sb == 0u) ? B2[b1] : uvec2(0u);
-        uvec2 w0 = B2[b0 + 1u + sb];
-        uvec2 w1 = has1 ? B2[b1 + 1u + sb] : uvec2(0u);
+            uint ab = a4_row + (blk << 4u) + (sb << 2u);
+            vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
 
-        uint ab  = a4_row + (blk << 4u) + (sb << 2u);
-        vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            float d0 = uintBitsToFloat(subgroupShuffle(h0x, grp0));
+            uint sp0 = subgroupShuffle(h0y, grp0);
+            float sc0 = (d0 * 16384.0) * fp8_e4m3_pos_to_f32((sp0 >> (sb * 8u)) & 0x7Fu);
+            acc0 = fma(dot8_s14(x0, x1, w0x) + dot8_s14(x2, x3, w0y), sc0, acc0);
 
-        float d0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0));
-        uint sp0 = subgroupShuffle(h0.y, grp0);
-        float sc0 = d0 * fp8_e4m3_pos_to_f32((sp0 >> (sb * 8u)) & 0xFFu);
-        acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                float d1 = uintBitsToFloat(subgroupShuffle(h1x, grp0));
+                uint sp1 = subgroupShuffle(h1y, grp0);
+                float sc1 = (d1 * 16384.0) * fp8_e4m3_pos_to_f32((sp1 >> (sb * 8u)) & 0x7Fu);
+                acc1 = fma(dot8_s14(x0, x1, w1x) + dot8_s14(x2, x3, w1y), sc1, acc1);
+            }
+        }
+    } else {
+        uint nib_u32 = pc.K >> 3u;           // K / 2 bytes = K / 8 uint32s
+        uint row_u32 = nib_u32 + (pc.K >> 6u); // + K / 16 bytes = K / 64 uint32s
+        uint base0   = col0 * row_u32;
+        uint base1   = has1 ? (base0 + row_u32) : base0;
+        for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
+            uint s0_raw = (sb == 0u) ? B[base0 + nib_u32 + blk] : 0u;
+            uint s1_raw = (has1 && sb == 0u) ? B[base1 + nib_u32 + blk] : 0u;
+            uint n0 = base0 + (blk << 3u) + (sb << 1u);
+            uint n1 = base1 + (blk << 3u) + (sb << 1u);
+            uint w0x = B[n0 + 0u];
+            uint w0y = B[n0 + 1u];
+            uint w1x = has1 ? B[n1 + 0u] : 0u;
+            uint w1y = has1 ? B[n1 + 1u] : 0u;
 
-        if (has1) {
-            float d1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0));
-            uint sp1 = subgroupShuffle(h1.y, grp0);
-            float sc1 = d1 * fp8_e4m3_pos_to_f32((sp1 >> (sb * 8u)) & 0xFFu);
-            acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+            uint ab = a4_row + (blk << 4u) + (sb << 2u);
+            vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+
+            uint sp0 = subgroupShuffle(s0_raw, grp0);
+            float sc0 = 16384.0 * fp8_e4m3_pos_to_f32((sp0 >> (sb * 8u)) & 0x7Fu);
+            acc0 = fma(dot8_s14(x0, x1, w0x) + dot8_s14(x2, x3, w0y), sc0, acc0);
+
+            if (has1) {
+                uint sp1 = subgroupShuffle(s1_raw, grp0);
+                float sc1 = 16384.0 * fp8_e4m3_pos_to_f32((sp1 >> (sb * 8u)) & 0x7Fu);
+                acc1 = fma(dot8_s14(x0, x1, w1x) + dot8_s14(x2, x3, w1y), sc1, acc1);
+            }
         }
     }
 

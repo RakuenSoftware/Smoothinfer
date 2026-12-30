@@ -24,11 +24,6 @@ layout(push_constant) uniform Push {
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    uint tid  = ly * gl_WorkGroupSize.x + lane;
-    for (uint li = tid; li < 256u; li += gl_WorkGroupSize.x * 4u) {
-        sNvfp4Pair[li] = make_nvfp4_pair(li);
-    }
-    barrier();
 
     uint col  = gl_WorkGroupID.x * 4u + ly;
     if (col >= pc.N) return;
@@ -48,10 +43,10 @@ void main() {
         uvec2 wu = Wu2[b + 1u + sb];
         uint ab = (blk << 4u) + (sb << 2u);
         vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
-        float scg = uintBitsToFloat(subgroupShuffle(hg.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg.y, grp0) >> (sb * 8u)) & 0xFFu);
-        float scu = uintBitsToFloat(subgroupShuffle(hu.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu.y, grp0) >> (sb * 8u)) & 0xFFu);
-        ag = fma(dot8_fast(x0, x1, wg.x) + dot8_fast(x2, x3, wg.y), scg, ag);
-        au = fma(dot8_fast(x0, x1, wu.x) + dot8_fast(x2, x3, wu.y), scu, au);
+        float scg = (uintBitsToFloat(subgroupShuffle(hg.x, grp0)) * 16384.0) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg.y, grp0) >> (sb * 8u)) & 0xFFu);
+        float scu = (uintBitsToFloat(subgroupShuffle(hu.x, grp0)) * 16384.0) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu.y, grp0) >> (sb * 8u)) & 0xFFu);
+        ag = fma(dot8_s14(x0, x1, wg.x) + dot8_s14(x2, x3, wg.y), scg, ag);
+        au = fma(dot8_s14(x0, x1, wu.x) + dot8_s14(x2, x3, wu.y), scu, au);
     }
     float g = subgroupAdd(ag);
     float u = subgroupAdd(au);

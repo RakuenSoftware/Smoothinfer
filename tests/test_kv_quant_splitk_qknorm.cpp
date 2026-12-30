@@ -1,3 +1,4 @@
+#include <cstring>
 #include <random>
 #include <cmath>
 #include <cstdint>
@@ -549,6 +550,196 @@ int main() {
             }
         }
         check(max_sm < 1e-5f, "CPU SIMD softmax parity");
+    }
+
+    // 6. Comprehensive regression coverage for FP8 / MXFP8 / MXFP4 / NVFP4 direct KV cache across
+    //    CPU + ALL available GPU backends (HIP + Vulkan), HD=64/128/256/512, decode + verify + prefill!
+    {
+        si::KVDType parsed = si::KVDType::F32;
+        check(si::parse_kv_dtype("fp8", parsed) && parsed == si::KVDType::FP8, "parse fp8");
+        check(si::parse_kv_dtype("e4m3", parsed) && parsed == si::KVDType::FP8, "parse e4m3");
+        check(si::parse_kv_dtype("mxfp8", parsed) && parsed == si::KVDType::MXFP8, "parse mxfp8");
+        check(si::parse_kv_dtype("mx8", parsed) && parsed == si::KVDType::MXFP8, "parse mx8");
+        check(si::parse_kv_dtype("mxfp4", parsed) && parsed == si::KVDType::MXFP4, "parse mxfp4");
+        check(si::parse_kv_dtype("mx4", parsed) && parsed == si::KVDType::MXFP4, "parse mx4");
+        check(si::parse_kv_dtype("nvfp4", parsed) && parsed == si::KVDType::NVFP4, "parse nvfp4");
+
+        std::vector<si::Device*> all_gpus;
+        for (const auto& d : reg.devices()) {
+            if (d->info().backend_name != "cpu" &&
+                (d->info().supported_ops & si::OpBit::CoreM0) == si::OpBit::CoreM0) {
+                all_gpus.push_back(d);
+            }
+        }
+
+        const si::KVDType kFpFormats[4] = {
+            si::KVDType::FP8, si::KVDType::MXFP8, si::KVDType::MXFP4, si::KVDType::NVFP4
+        };
+        const uint32_t kHds[4] = {64u, 128u, 256u, 512u};
+
+        std::mt19937 rng6(1337u);
+        std::normal_distribution<float> nd6(0.0f, 0.5f);
+
+        for (uint32_t hd6 : kHds) {
+            const uint32_t nh6  = (hd6 == 512u) ? 8u : 16u;
+            const uint32_t nkv6 = 2u;
+            const uint32_t skv6 = 128u;
+            const uint32_t sq_dec = 1u;
+            const uint32_t sq_pre = 64u;
+
+            std::vector<float> q_dec(sq_dec * nh6 * hd6), q_pre(sq_pre * nh6 * hd6);
+            std::vector<float> k_src(skv6 * nkv6 * hd6), v_src(skv6 * nkv6 * hd6);
+            for (auto& x : q_dec) x = nd6(rng6);
+            for (auto& x : q_pre) x = nd6(rng6);
+            for (auto& x : k_src) x = nd6(rng6);
+            for (auto& x : v_src) x = nd6(rng6);
+
+            // Compute F32 CPU reference for decode & prefill
+            auto run_attn_dev = [&](si::Device* dev, si::KVDType dt, uint32_t sq, const std::vector<float>& qv,
+                                    const std::vector<uint8_t>& ke, const std::vector<uint8_t>& ve,
+                                    uint32_t sw, float softcap) -> std::vector<float> {
+                auto qb = *dev->allocate(qv.size() * sizeof(float));
+                auto kb = *dev->allocate(ke.size());
+                auto vb = *dev->allocate(ve.size());
+                auto ob = *dev->allocate(qv.size() * sizeof(float));
+                check(dev->copy_to_device(*qb, 0, qv.data(), qb->size_bytes()).is_ok(), "s6 q");
+                check(dev->copy_to_device(*kb, 0, ke.data(), kb->size_bytes()).is_ok(), "s6 k");
+                check(dev->copy_to_device(*vb, 0, ve.data(), vb->size_bytes()).is_ok(), "s6 v");
+                si::AttentionParams ap{};
+                ap.seq_q = sq; ap.seq_kv = skv6; ap.n_heads = nh6; ap.n_kv_heads = nkv6;
+                ap.head_dim = hd6; ap.pos_offset = skv6 - sq; ap.causal = true;
+                ap.sliding_window = sw; ap.logit_softcap = softcap; ap.kv_dtype = dt;
+                check(dev->op_attention(dev->default_stream(), *qb, *kb, *vb, *ob, ap).is_ok(), "s6 attn");
+                check(dev->synchronize().is_ok(), "s6 sync");
+                std::vector<float> out(qv.size());
+                check(dev->copy_from_device(out.data(), *ob, 0, ob->size_bytes()).is_ok(), "s6 dl");
+                return out;
+            };
+
+            std::vector<uint8_t> k_f32b(k_src.size() * 4), v_f32b(v_src.size() * 4);
+            std::memcpy(k_f32b.data(), k_src.data(), k_f32b.size());
+            std::memcpy(v_f32b.data(), v_src.data(), v_f32b.size());
+            auto ref_dec_f32 = run_attn_dev(cpu, si::KVDType::F32, sq_dec, q_dec, k_f32b, v_f32b, 0u, 0.0f);
+            auto ref_pre_f32 = run_attn_dev(cpu, si::KVDType::F32, sq_pre, q_pre, k_f32b, v_f32b, 0u, 0.0f);
+
+            for (si::KVDType dt : kFpFormats) {
+                const std::size_t st_b = si::kv_head_stride_bytes(dt, hd6);
+                std::vector<uint8_t> ke(skv6 * nkv6 * st_b), ve(skv6 * nkv6 * st_b);
+                si::kv_encode_heads(dt, k_src.data(), ke.data(), skv6 * nkv6, hd6);
+                si::kv_encode_heads(dt, v_src.data(), ve.data(), skv6 * nkv6, hd6);
+
+                auto cpu_dec = run_attn_dev(cpu, dt, sq_dec, q_dec, ke, ve, 0u, 0.0f);
+                auto cpu_pre = run_attn_dev(cpu, dt, sq_pre, q_pre, ke, ve, 0u, 0.0f);
+                const float qerr_dec = max_abs_diff(ref_dec_f32, cpu_dec);
+                const float qerr_pre = max_abs_diff(ref_pre_f32, cpu_pre);
+                const float qtol = (dt == si::KVDType::FP8 || dt == si::KVDType::MXFP8) ? 0.015f : 0.08f;
+                check(qerr_dec < qtol && qerr_pre < qtol, "s6 cpu fp-kv vs f32 accuracy");
+
+                for (si::Device* gdev : all_gpus) {
+                    // 6a. On-device op_kv_store parity vs host kv_encode_heads
+                    auto ks_b = *gdev->allocate(k_src.size() * 4);
+                    auto vs_b = *gdev->allocate(v_src.size() * 4);
+                    auto kd_b = *gdev->allocate(ke.size());
+                    auto vd_b = *gdev->allocate(ve.size());
+                    check(gdev->copy_to_device(*ks_b, 0, k_src.data(), ks_b->size_bytes()).is_ok(), "s6 up ks");
+                    check(gdev->copy_to_device(*vs_b, 0, v_src.data(), vs_b->size_bytes()).is_ok(), "s6 up vs");
+                    si::KvStoreParams kp{};
+                    kp.seq_q = skv6; kp.n_kv_heads = nkv6; kp.head_dim = hd6; kp.dst_pos_offset = 0u; kp.kv_dtype = dt;
+                    check(gdev->op_kv_store(gdev->default_stream(), *ks_b, *vs_b, *kd_b, *vd_b, kp).is_ok(), "s6 kv_store");
+                    check(gdev->synchronize().is_ok(), "s6 kv_store sync");
+                    std::vector<uint8_t> ke_gpu(ke.size()), ve_gpu(ve.size());
+                    check(gdev->copy_from_device(ke_gpu.data(), *kd_b, 0, ke_gpu.size()).is_ok(), "s6 dl ke");
+                    check(gdev->copy_from_device(ve_gpu.data(), *vd_b, 0, ve_gpu.size()).is_ok(), "s6 dl ve");
+                    float store_diff = 0.0f;
+                    std::vector<float> dh0(hd6), dh1(hd6);
+                    for (uint32_t hh = 0u; hh < 8u; ++hh) {
+                        si::kv_decode_head(dt, ke.data() + hh * st_b, dh0.data(), hd6);
+                        si::kv_decode_head(dt, ke_gpu.data() + hh * st_b, dh1.data(), hd6);
+                        store_diff = std::max(store_diff, max_abs_diff(dh0, dh1));
+                    }
+                    check(store_diff < 5e-3f, "s6 op_kv_store parity");
+
+                    // 6b. Fused op_qk_norm_rope_kv_store parity (at hd=128)
+                    if (hd6 == 128u) {
+                        const uint32_t t_qkn = 4u;
+                        std::vector<float> q_in(t_qkn * nh6 * hd6), k_in(t_qkn * nkv6 * hd6), v_in(t_qkn * nkv6 * hd6);
+                        std::vector<float> qw(hd6, 1.0f), kw(hd6, 1.0f);
+                        for (auto& x : q_in) x = nd6(rng6);
+                        for (auto& x : k_in) x = nd6(rng6);
+                        for (auto& x : v_in) x = nd6(rng6);
+                        si::QkNormRopeParams qp{};
+                        qp.tokens = t_qkn; qp.n_q_heads = nh6; qp.n_kv_heads = nkv6; qp.head_dim = hd6;
+                        qp.rope_dim = hd6; qp.pos_offset = 17u; qp.theta = 10000.0f; qp.eps = 1e-6f;
+                        qp.neox_style = true; qp.add_one = false;
+                        std::vector<float> qc_o(q_in.size()), kc_f32(k_in.size());
+                        std::vector<uint8_t> kc_o(t_qkn * nkv6 * st_b);
+                        {
+                            auto bq = *cpu->allocate(q_in.size() * 4), bk = *cpu->allocate(k_in.size() * 4);
+                            auto bqw = *cpu->allocate(qw.size() * 4), bkw = *cpu->allocate(kw.size() * 4);
+                            check(cpu->copy_to_device(*bq, 0, q_in.data(), bq->size_bytes()).is_ok(), "qkn cpu q");
+                            check(cpu->copy_to_device(*bk, 0, k_in.data(), bk->size_bytes()).is_ok(), "qkn cpu k");
+                            check(cpu->copy_to_device(*bqw, 0, qw.data(), bqw->size_bytes()).is_ok(), "qkn cpu qw");
+                            check(cpu->copy_to_device(*bkw, 0, kw.data(), bkw->size_bytes()).is_ok(), "qkn cpu kw");
+                            check(cpu->op_qk_norm_rope(cpu->default_stream(), *bq, *bk, bqw.get(), bkw.get(), qp).is_ok(), "qkn cpu op");
+                            check(cpu->synchronize().is_ok(), "qkn cpu sync");
+                            check(cpu->copy_from_device(qc_o.data(), *bq, 0, bq->size_bytes()).is_ok(), "qkn cpu dlq");
+                            check(cpu->copy_from_device(kc_f32.data(), *bk, 0, bk->size_bytes()).is_ok(), "qkn cpu dlk");
+                            si::kv_encode_heads(dt, kc_f32.data(), kc_o.data(), t_qkn * nkv6, hd6);
+                        }
+                        std::vector<float> qg_o(q_in.size()); std::vector<uint8_t> kg_o(t_qkn * nkv6 * st_b);
+                        {
+                            auto bq = *gdev->allocate(q_in.size() * 4), bk = *gdev->allocate(k_in.size() * 4), bv = *gdev->allocate(v_in.size() * 4);
+                            auto bqw = *gdev->allocate(qw.size() * 4), bkw = *gdev->allocate(kw.size() * 4);
+                            auto bkd = *gdev->allocate((qp.pos_offset + t_qkn) * nkv6 * st_b);
+                            auto bvd = *gdev->allocate((qp.pos_offset + t_qkn) * nkv6 * st_b);
+                            check(gdev->copy_to_device(*bq, 0, q_in.data(), bq->size_bytes()).is_ok(), "qkn q");
+                            check(gdev->copy_to_device(*bk, 0, k_in.data(), bk->size_bytes()).is_ok(), "qkn k");
+                            check(gdev->copy_to_device(*bv, 0, v_in.data(), bv->size_bytes()).is_ok(), "qkn v");
+                            check(gdev->copy_to_device(*bqw, 0, qw.data(), bqw->size_bytes()).is_ok(), "qkn qw");
+                            check(gdev->copy_to_device(*bkw, 0, kw.data(), bkw->size_bytes()).is_ok(), "qkn kw");
+                            check(gdev->op_qk_norm_rope_kv_store(gdev->default_stream(), *bq, *bk, *bv, bqw.get(), bkw.get(), *bkd, *bvd, qp, dt).is_ok(), "qkn op");
+                            check(gdev->synchronize().is_ok(), "qkn sync");
+                            check(gdev->copy_from_device(qg_o.data(), *bq, 0, bq->size_bytes()).is_ok(), "qkn dlq");
+                            check(gdev->copy_from_device(kg_o.data(), *bkd, qp.pos_offset * nkv6 * st_b, kg_o.size()).is_ok(), "qkn dlk");
+                        }
+                        float qkn_kd = 0.0f;
+                        for (uint32_t hh = 0u; hh < t_qkn * nkv6; ++hh) {
+                            si::kv_decode_head(dt, kc_o.data() + hh * st_b, dh0.data(), hd6);
+                            si::kv_decode_head(dt, kg_o.data() + hh * st_b, dh1.data(), hd6);
+                            qkn_kd = std::max(qkn_kd, max_abs_diff(dh0, dh1));
+                        }
+                        check(max_abs_diff(qc_o, qg_o) < 1e-4f && qkn_kd < 5e-3f, "s6 qk_norm_rope_kv_store parity");
+                    }
+
+                    // 6c. Decode (M=1, direct sudot4/dp4a) & Prefill (M=64, direct INT8 WMMA) parity!
+                    auto gpu_dec = run_attn_dev(gdev, dt, sq_dec, q_dec, ke, ve, 0u, 0.0f);
+                    auto gpu_pre = run_attn_dev(gdev, dt, sq_pre, q_pre, ke, ve, 0u, 0.0f);
+                    const float dec_diff = max_abs_diff(cpu_dec, gpu_dec);
+                    const float pre_diff = max_abs_diff(cpu_pre, gpu_pre);
+                    std::printf("  [FP-KV %-5s HD=%-3u %-8s] store=%.6f dec=%.6f pre=%.6f (qerr=%.4f/%.4f)\n",
+                                si::kv_dtype_name(dt), hd6, gdev->info().id.c_str(),
+                                store_diff, dec_diff, pre_diff, qerr_dec, qerr_pre);
+                    check(dec_diff < 5e-3f, "s6 decode direct-int parity");
+                    check(pre_diff < 0.025f, "s6 prefill direct-wmma parity");
+
+                    // 6d. Draft-verify M=6 with sliding window + softcap AND non-multiple-of-32 causal M=65 (at hd=128)
+                    if (hd6 == 128u) {
+                        std::vector<float> q_65(65u * nh6 * hd6);
+                        std::memcpy(q_65.data(), q_pre.data(), 64u * nh6 * hd6 * 4);
+                        std::memcpy(q_65.data() + 64u * nh6 * hd6, q_dec.data(), nh6 * hd6 * 4);
+                        auto cpu_65 = run_attn_dev(cpu, dt, 65u, q_65, ke, ve, 0u, 0.0f);
+                        auto gpu_65 = run_attn_dev(gdev, dt, 65u, q_65, ke, ve, 0u, 0.0f);
+                        check(max_abs_diff(cpu_65, gpu_65) < 0.025f, "s6 non-mult32 M=65 causal prefill parity");
+                        std::vector<float> q_v6(6u * nh6 * hd6);
+                        std::memcpy(q_v6.data(), q_pre.data(), q_v6.size() * 4);
+                        auto cpu_v6 = run_attn_dev(cpu, dt, 6u, q_v6, ke, ve, 64u, 30.0f);
+                        auto gpu_v6 = run_attn_dev(gdev, dt, 6u, q_v6, ke, ve, 64u, 30.0f);
+                        const float v6_diff = max_abs_diff(cpu_v6, gpu_v6);
+                        check(v6_diff < 5e-3f, "s6 M=6 sw+softcap parity");
+                    }
+                }
+            }
+        }
     }
 
     if (g_fail == 0) {

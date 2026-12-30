@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include <vector>
 #include "smoothinfer/tensor.h"
 
 namespace si {
@@ -22,6 +23,10 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
     if (s == "i4r" || s == "I4R" || s == "q4r") { out = KVDType::I4R; return true; }
     if (s == "i6r" || s == "I6R" || s == "q6r") { out = KVDType::I6R; return true; }
     if (s == "nvfp4" || s == "NVFP4" || s == "fp4" || s == "FP4") { out = KVDType::NVFP4; return true; }
+    if (s == "fp8"   || s == "FP8"   || s == "e4m3") { out = KVDType::FP8; return true; }
+    if (s == "mxfp8" || s == "MXFP8" || s == "mx8")  { out = KVDType::MXFP8; return true; }
+    if (s == "mxfp4" || s == "MXFP4" || s == "mx4")  { out = KVDType::MXFP4; return true; }
+    if (s == "q8-nvfp4" || s == "q8_nvfp4" || s == "Q8_NVFP4" || s == "Q8-NVFP4") { out = KVDType::Q8_NVFP4; return true; }
     return false;
 }
 
@@ -44,5 +49,60 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
 // Note: for I4R, decodes into the rotated basis (if unrotate == false) or model basis (if true).
 void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
                     uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+
+// X05 Four-Over-Six NVFP4 encoder: evaluates both amax/6 and amax/4 E4M3FN micro-scales per
+// 16-element block and selects the lower block MSE at zero extra storage bits.
+void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
+                               uint32_t n_heads, uint32_t head_dim) noexcept;
+
+// Independent K/V encoders & decoders (support mixed KVDType::Q8_NVFP4 where K=I8, V=NVFP4+X05).
+void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,
+                       uint32_t n_heads, uint32_t head_dim) noexcept;
+void kv_encode_v_heads(KVDType dt, const float* src, uint8_t* dst,
+                       uint32_t n_heads, uint32_t head_dim) noexcept;
+void kv_decode_k_head(KVDType dt, const uint8_t* src, float* dst,
+                      uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
+                      uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+
+// T03/X03 bounded post-RoPE diagonal K/Q equalization:
+// Computes t_k[d] in [1/cap, cap] and inv_t_k[d] = 1/t_k[d] so that K' = K * t_k and Q' = Q * inv_t_k
+// preserve Q'.K' == Q.K identically in float while suppressing K channel outliers before quantization.
+void kv_compute_kq_equalizer(const float* k_calib, const float* q_calib,
+                             uint32_t n_k_vecs, uint32_t n_q_vecs,
+                             uint32_t head_dim, float alpha, float cap,
+                             float* out_tk, float* out_inv_tk) noexcept;
+
+void kv_apply_diag_scale(const float* src, float* dst, const float* diag,
+                         uint32_t n_vecs, uint32_t head_dim) noexcept;
+
+// Calibrated per-head Q8/NVFP4 fidelity profile (PR #147 X02/X03/X04/X05/X07/X17).
+// Preserves fixed 208 B/head/token layout at d=128 with zero per-token residual metadata.
+struct Q8NVFP4CalibProfile {
+    uint32_t head_dim = 0u;
+    std::vector<float> k_mean;     // Optional X04 calibrated post-RoPE K channel mean
+    std::vector<float> v_mean;     // Optional X04 calibrated V channel mean (added once to normalized O)
+    std::vector<float> tk;         // Optional T03/X03 diagonal K equalizer
+    std::vector<float> inv_tk;     // Exact inverse 1/tk absorbed into Q once
+    std::vector<float> v_sens;     // Optional X07 per-channel V sensitivity weights
+    float k_headroom = 1.00f;      // X17 scale headroom multiplier for K
+    float v_headroom = 1.03f;      // X17 scale headroom multiplier for V (prevents E4M3 round-down clip)
+    bool use_soar = true;          // X02 joint outer+micro scale & decoupled least-squares stored scale
+};
+
+// Fits a calibrated Q8NVFP4CalibProfile from held-out calibration K/Q/V samples (and optional W sensitivity).
+Q8NVFP4CalibProfile kv_fit_q8_nvfp4_profile(const float* k_calib, const float* q_calib,
+                                            const float* v_calib, uint32_t n_kv_vecs,
+                                            uint32_t n_q_vecs, uint32_t head_dim,
+                                            const float* v_sens_opt = nullptr,
+                                            bool enable_centering = true,
+                                            bool enable_kq_eq = true,
+                                            float eq_alpha = 0.5f, float eq_cap = 8.0f) noexcept;
+
+// Encodes K (132B@128) and V (76B@128) using a calibrated Q8NVFP4CalibProfile (SOAR + Sens46 + Centering + T03).
+void kv_encode_q8_nvfp4_k_calibrated(const float* src, uint8_t* dst, uint32_t n_heads,
+                                     const Q8NVFP4CalibProfile& prof) noexcept;
+void kv_encode_q8_nvfp4_v_calibrated(const float* src, uint8_t* dst, uint32_t n_heads,
+                                     const Q8NVFP4CalibProfile& prof) noexcept;
 
 } // namespace si

@@ -1113,12 +1113,82 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
 
     // ------------------------------------------------------------------
     // 5. vLLM W8A8 / SmoothQuant INT8: <prefix>.weight (I8) + <prefix>.weight_scale
+    //    Stage 2 (SMOOTHQUANT_STRATEGY.md): preserve zero-copy planar I8[N, K] + F32[N]
+    //    companion row scales for 2D symmetric scalar/per-channel weights; keep F16
+    //    compatibility materialization for K-group scales, nonzero zero-points, or 3D MoE.
     // ------------------------------------------------------------------
     for (const auto& [name, wt] : raw) {
         if (consumed.count(name)) continue;
         if (wt.raw_dtype != "I8" || (wt.shape.size() != 2 && wt.shape.size() != 3)) continue;
         const RawStTensor* sc = find_raw(name + "_scale");
         if (!sc) continue;
+        const std::string base_prefix = name.ends_with(".weight")
+            ? name.substr(0, name.size() - 7u)
+            : name;
+        const RawStTensor* zp = find_raw(name + "_zero_point");
+        bool has_nonzero_zp = false;
+        if (zp) {
+            const std::size_t zp_n = zp->numel();
+            for (std::size_t i = 0; i < zp_n; ++i) {
+                if (read_raw_scalar_f32(*zp, i) != 0.0f) { has_nonzero_zp = true; break; }
+            }
+        }
+
+        if (wt.shape.size() == 2) {
+            const uint32_t N = static_cast<uint32_t>(wt.shape[0]);
+            const uint32_t K = static_cast<uint32_t>(wt.shape[1]);
+            const uint32_t s_cols = (sc->shape.size() >= 2) ? static_cast<uint32_t>(sc->shape[1]) : 1u;
+            const bool is_per_tensor_or_channel =
+                (sc->numel() == 1u) ||
+                ((sc->shape.size() == 1u || s_cols == 1u) && sc->numel() == N);
+
+            if (!has_nonzero_zp && is_per_tensor_or_channel && N > 0u && K > 0u) {
+                // Zero-copy mmap I8 weights + owned F32[N] per-output-channel row scales.
+                auto sc_buf = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(N) * sizeof(float));
+                auto* sc_f32 = reinterpret_cast<float*>(sc_buf->data());
+                if (sc->numel() == 1u) {
+                    const float sv = read_raw_scalar_f32(*sc, 0u);
+                    for (uint32_t r = 0u; r < N; ++r) sc_f32[r] = sv;
+                } else {
+                    for (uint32_t r = 0u; r < N; ++r) sc_f32[r] = read_raw_scalar_f32(*sc, r);
+                }
+                archive.owned_buffers.push_back(sc_buf);
+
+                W8A8ActMode act_mode = W8A8ActMode::DynamicPerToken;
+                float act_scale = 0.0f;
+                const RawStTensor* asc = find_raw(base_prefix + ".input_scale");
+                if (!asc) asc = find_raw(base_prefix + ".activation_scale");
+                if (asc && asc->numel() == 1u) {
+                    const float v = read_raw_scalar_f32(*asc, 0u);
+                    if (std::isfinite(v) && v > 0.0f) {
+                        act_mode = W8A8ActMode::StaticPerTensor;
+                        act_scale = v;
+                    }
+                    consumed.insert(base_prefix + ".input_scale");
+                    consumed.insert(base_prefix + ".activation_scale");
+                }
+
+                WeightTensor out_wt;
+                out_wt.name = name;
+                out_wt.dtype = DType::I8;
+                out_wt.shape = wt.shape;
+                out_wt.data = wt.data;
+                out_wt.nbytes = wt.nbytes;
+                out_wt.tensor_scale = 1.0f;
+                out_wt.row_scales = sc_f32;
+                out_wt.row_scale_count = N;
+                out_wt.act_scale = act_scale;
+                out_wt.w8a8_act_mode = act_mode;
+                out_wt.a_scale_policy_id = w8a8_scale_policy_id(act_mode, act_scale);
+                archive.tensors.emplace(out_wt.name, std::move(out_wt));
+                consumed.insert(name);
+                consumed.insert(name + "_scale");
+                if (zp) consumed.insert(name + "_zero_point");
+                ++n_w8a8;
+                continue;
+            }
+        }
+
         const std::size_t numel = wt.numel();
         std::vector<uint8_t> f16_buf(numel * sizeof(uint16_t));
         auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
@@ -1138,7 +1208,9 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                     } else {
                         s_idx = static_cast<std::size_t>(r) * s_cols + std::min(c / group_size, s_cols - 1u);
                     }
-                    const float val = static_cast<float>(src[static_cast<std::size_t>(r) * K + c]) *
+                    const float z = (zp && zp->numel() == 1u) ? read_raw_scalar_f32(*zp, 0u)
+                                  : ((zp && s_idx < zp->numel()) ? read_raw_scalar_f32(*zp, s_idx) : 0.0f);
+                    const float val = (static_cast<float>(src[static_cast<std::size_t>(r) * K + c]) - z) *
                                       read_raw_scalar_f32(*sc, s_idx);
                     dst16[static_cast<std::size_t>(r) * K + c] = f32_to_f16(val);
                 }
@@ -1168,6 +1240,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         push_owned(name, DType::F16, wt.shape, std::move(f16_buf));
         consumed.insert(name);
         consumed.insert(name + "_scale");
+        if (zp) consumed.insert(name + "_zero_point");
         ++n_w8a8;
     }
 
@@ -2354,6 +2427,9 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         cfg.quant_config_explicit = true;
         if (const auto* qm = qc->find("quant_method"); qm && qm->is_string()) {
             cfg.quant_method = qm->as_string();
+        }
+        if (const auto* sm = qc->find("smoothing"); sm && sm->is_string()) {
+            cfg.smoothing_mode = sm->as_string();
         }
         if (const auto* qf = qc->find("format"); qf && qf->is_string()) {
             cfg.quant_format = qf->as_string();

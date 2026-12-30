@@ -4,6 +4,7 @@ set(SI_VK_SHADERS
   argmax
   f32_to_f16
   f32_to_q8_1
+  f32_to_w8a8_i8
   silu_mul
   silu_mul_f16
   rmsnorm
@@ -21,6 +22,8 @@ set(SI_VK_SHADERS
   gemm_quant_iq4_xs
   gemm_quant_q8_0_mrow
   gemm_quant_q8_0_dp4a
+  gemm_w8a8_dp4a
+  gemm_w8a8_wmma
   gemm_quant_k_dp4a
   gemm_quant_q4_k_mrow
   gemm_quant_q5_k_mrow
@@ -34,12 +37,15 @@ set(SI_VK_SHADERS
   gemm_quant_gate_up_silu_nvfp4
   gemm_quant_wmma_m16
   gemm_quant_wmma
+  gemm_quant_nvfp4_wmma
   attention
   attention_prefill
   attention_prefill_wmma
   attention_prefill_wmma_hd512
+  attention_prefill_wmma_i8
   attention_splitk
   attention_splitk_gqa
+  attention_splitk_gqa_dp4a
   attention_reduce
   kv_store
   qk_norm_rope
@@ -61,6 +67,8 @@ set(SI_VK_SHADERS
   moe_group_experts
   moe_gate_up_grouped_dp4a
   moe_down_grouped_dp4a
+  moe_gate_up_grouped_nvfp4_wmma
+  moe_down_grouped_nvfp4_wmma
   moe_reduce_slots
 )
 
@@ -95,6 +103,26 @@ foreach(SHADER ${SI_VK_SHADERS})
 
   list(APPEND SI_VK_GENERATED_HEADERS "${OUT_HPP}")
 endforeach()
+
+
+# Compile high-precision 15-bit Q variant of attention_prefill_wmma_i8 for unscaled (scale > 0.25) attention
+set(HI_OUT_SPV "${SI_VK_GEN_DIR}/attention_prefill_wmma_i8_hi.spv")
+set(HI_OUT_HPP "${SI_VK_GEN_DIR}/attention_prefill_wmma_i8_hi_spv.hpp")
+add_custom_command(
+  OUTPUT "${HI_OUT_SPV}"
+  COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3 -DSI_VK_HI_PREC_Q=1 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/attention_prefill_wmma_i8.comp" -o "${HI_OUT_SPV}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/attention_prefill_wmma_i8.comp" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quant_common.glsl"
+  COMMENT "Compiling Vulkan shader attention_prefill_wmma_i8.comp (-DSI_VK_HI_PREC_Q=1) -> attention_prefill_wmma_i8_hi.spv"
+  VERBATIM
+)
+add_custom_command(
+  OUTPUT "${HI_OUT_HPP}"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT_SPV=${HI_OUT_SPV}" "-DOUTPUT_HPP=${HI_OUT_HPP}" "-DSYMBOL_NAME=attention_prefill_wmma_i8_hi_spv" -P "${CMAKE_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
+  DEPENDS "${HI_OUT_SPV}" "${CMAKE_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
+  COMMENT "Embedding SPIR-V header attention_prefill_wmma_i8_hi_spv.hpp"
+  VERBATIM
+)
+list(APPEND SI_VK_GENERATED_HEADERS "${HI_OUT_HPP}")
 
 add_library(si_vulkan MODULE
   vulkan_backend.cpp

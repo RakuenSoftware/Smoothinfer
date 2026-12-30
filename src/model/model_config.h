@@ -260,7 +260,8 @@ struct ModelConfig {
 
     // Safetensors / vLLM quantization metadata (awq / gptq / fp8 / compressed-tensors / modelopt / mxfp4 / quark / mlx / exl3 / bnb)
     std::string quant_method;
-    std::string quant_format;            // compressed-tensors format (e.g. mxfp4-pack-quantized, nvfp4-pack-quantized, pack-quantized)
+    std::string quant_format;
+    std::string smoothing_mode;  // "" / "none" / "folded" (blocks double-smoothing)            // compressed-tensors format (e.g. mxfp4-pack-quantized, nvfp4-pack-quantized, pack-quantized)
     uint32_t quant_bits = 4;
     uint32_t quant_group_size = 128;
     bool quant_sym = false;
@@ -521,6 +522,16 @@ struct ModelConfig {
     }
 };
 
+// Stage 1 / Stage 2 fail-closed guardrail: never allow runtime SmoothQuant smoothing
+// on a checkpoint already stamped smoothing="folded" in config.json.
+inline Status validate_runtime_smoothing(const ModelConfig& cfg, bool runtime_smooth_requested) {
+    if (runtime_smooth_requested && cfg.smoothing_mode == "folded") {
+        return Status::invalid_argument(
+            "Fail-closed double-smoothing guard: checkpoint already declares smoothing=folded");
+    }
+    return Status::ok();
+}
+
 struct WeightTensor {
     std::string name;
     DType dtype = DType::F32;
@@ -528,6 +539,12 @@ struct WeightTensor {
     const void* data = nullptr;  // Zero-copy pointer into mmap region
     std::size_t nbytes = 0;
     float tensor_scale = 1.0f;   // Per-tensor scale (e.g. NVFP4 weight_scale_2)
+    // Native W8A8 SmoothQuant metadata (planar I8[N, K] + F32[N] row scales)
+    const float* row_scales = nullptr;
+    uint64_t row_scale_count = 0;
+    float act_scale = 0.0f;
+    W8A8ActMode w8a8_act_mode = W8A8ActMode::None;
+    uint32_t a_scale_policy_id = 0u;
 };
 
 struct TokenizerSpec {

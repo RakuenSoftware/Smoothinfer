@@ -142,6 +142,7 @@ public:
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT |
+                                 QuantBit::W8A8_NATIVE |
                                  QuantBit::AllGgml;
         info_.extra_info = "simd=" + features_.flags_summary +
                            " threads=" + std::to_string(pool_.num_threads());
@@ -215,6 +216,10 @@ public:
         } else {
             if (!p.trans_b) {
                 return Status::invalid_argument("cpu:0 quantized op_gemm requires trans_b=true");
+            }
+            if (p.b_dtype == DType::I8 && p.w8a8_act_mode != W8A8ActMode::None &&
+                (!p.b_row_scales || !p.b_row_scales->host_ptr())) {
+                return Status::invalid_argument("cpu:0 native W8A8 op_gemm requires host-accessible b_row_scales");
             }
             cpu::gemm_quant_f32(pool_, features_,
                                 static_cast<const float*>(a.host_ptr()),
@@ -323,23 +328,24 @@ public:
     Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
                        Buffer& k_dst, Buffer& v_dst, const KvStoreParams& p) override {
         if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
-        const std::size_t head_stride = kv_head_stride_bytes(p.kv_dtype, p.head_dim);
-        const std::size_t tok_stride = static_cast<std::size_t>(p.n_kv_heads) * head_stride;
-        const std::size_t dst_off = static_cast<std::size_t>(p.dst_pos_offset) * tok_stride;
+        const std::size_t k_head_stride = kv_k_head_stride_bytes(p.kv_dtype, p.head_dim);
+        const std::size_t v_head_stride = kv_v_head_stride_bytes(p.kv_dtype, p.head_dim);
+        const std::size_t k_dst_off = static_cast<std::size_t>(p.dst_pos_offset) * p.n_kv_heads * k_head_stride;
+        const std::size_t v_dst_off = static_cast<std::size_t>(p.dst_pos_offset) * p.n_kv_heads * v_head_stride;
         const uint32_t total_heads = p.seq_q * p.n_kv_heads;
         const auto* ks_p = static_cast<const float*>(k_src.host_ptr());
         const auto* vs_p = static_cast<const float*>(v_src.host_ptr());
-        auto* kd_p = static_cast<uint8_t*>(k_dst.host_ptr()) + dst_off;
-        auto* vd_p = static_cast<uint8_t*>(v_dst.host_ptr()) + dst_off;
+        auto* kd_p = static_cast<uint8_t*>(k_dst.host_ptr()) + k_dst_off;
+        auto* vd_p = static_cast<uint8_t*>(v_dst.host_ptr()) + v_dst_off;
         if (total_heads >= 16u) {
             pool_.parallel_for(total_heads, [&](std::size_t begin, std::size_t end) {
                 const uint32_t cnt = static_cast<uint32_t>(end - begin);
-                kv_encode_heads(p.kv_dtype, ks_p + begin * p.head_dim, kd_p + begin * head_stride, cnt, p.head_dim);
-                kv_encode_heads(p.kv_dtype, vs_p + begin * p.head_dim, vd_p + begin * head_stride, cnt, p.head_dim);
+                kv_encode_k_heads(p.kv_dtype, ks_p + begin * p.head_dim, kd_p + begin * k_head_stride, cnt, p.head_dim);
+                kv_encode_v_heads(p.kv_dtype, vs_p + begin * p.head_dim, vd_p + begin * v_head_stride, cnt, p.head_dim);
             });
         } else {
-            kv_encode_heads(p.kv_dtype, ks_p, kd_p, total_heads, p.head_dim);
-            kv_encode_heads(p.kv_dtype, vs_p, vd_p, total_heads, p.head_dim);
+            kv_encode_k_heads(p.kv_dtype, ks_p, kd_p, total_heads, p.head_dim);
+            kv_encode_v_heads(p.kv_dtype, vs_p, vd_p, total_heads, p.head_dim);
         }
         return Status::ok();
     }
@@ -1032,7 +1038,8 @@ public:
         const auto* rsc = (d_rel > 0u && r_scale.size_bytes()) ? static_cast<const float*>(r_scale.host_ptr()) : nullptr;
         auto* kdp = static_cast<uint8_t*>(k_dst.host_ptr());
         auto* vdp = static_cast<uint8_t*>(v_dst.host_ptr());
-        const std::size_t h_stride = kv_head_stride_bytes(kv_dtype, hd);
+        const std::size_t k_stride = kv_k_head_stride_bytes(kv_dtype, hd);
+        const std::size_t v_stride = kv_v_head_stride_bytes(kv_dtype, hd);
 
         pool_.parallel_for(M, [&](std::size_t begin, std::size_t end) {
             std::vector<float> tmp(hd);
@@ -1087,16 +1094,16 @@ public:
                         const float cf = std::min(1.0f, std::max(0.0f, qk_clip / (std::sqrt(kss) + 1e-6f)));
                         for (uint32_t d = 0u; d < hd; ++d) tmp[d] *= cf;
                     }
-                    kv_encode_heads(kv_dtype, tmp.data(),
-                                    kdp + (static_cast<std::size_t>(dst_pos) * nkv + kvh) * h_stride, 1u, hd);
+                    kv_encode_k_heads(kv_dtype, tmp.data(),
+                                      kdp + (static_cast<std::size_t>(dst_pos) * nkv + kvh) * k_stride, 1u, hd);
 
                     const float* vh = vsp + (tok * nkv + kvh) * hd;
                     float vss = 0.0f;
                     for (uint32_t d = 0u; d < hd; ++d) vss += vh[d] * vh[d];
                     const float inv_rms = 1.0f / std::sqrt(vss / static_cast<float>(hd) + eps);
                     for (uint32_t d = 0u; d < hd; ++d) tmp[d] = vh[d] * inv_rms;
-                    kv_encode_heads(kv_dtype, tmp.data(),
-                                    vdp + (static_cast<std::size_t>(dst_pos) * nkv + kvh) * h_stride, 1u, hd);
+                    kv_encode_v_heads(kv_dtype, tmp.data(),
+                                      vdp + (static_cast<std::size_t>(dst_pos) * nkv + kvh) * v_stride, 1u, hd);
                 }
             }
         });
@@ -1123,7 +1130,8 @@ public:
         auto* op = static_cast<float*>(out.host_ptr());
 
         const uint32_t gqa = nh / nkv;
-        const std::size_t h_stride = kv_head_stride_bytes(kv_dtype, hd);
+        const std::size_t k_stride = kv_k_head_stride_bytes(kv_dtype, hd);
+        const std::size_t v_stride = kv_v_head_stride_bytes(kv_dtype, hd);
         const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(hd));
 
         pool_.parallel_for(static_cast<std::size_t>(M) * nh, [&](std::size_t begin, std::size_t end) {
@@ -1144,11 +1152,102 @@ public:
                 float w_max = sinkp ? sinkp[static_cast<std::size_t>(tq) * nh + h] : -3.402823466e+38f;
                 float w_sum = sinkp ? 1.0f : 0.0f;
 
+                const bool is_fp_micro = kv_dtype_is_fp_micro(kv_dtype) && (hd & 15u) == 0u;
+                // Direct zero-FP16/FP32-dequant helper for FP8/MXFP8/MXFP4/NVFP4/Q8_NVFP4 Inkling2 attention
+                auto decode_blk16_s16 = [&](KVDType eff_dt, const uint8_t* ptr, uint32_t b, int16_t out16[16], float& b_sc) {
+                    static constexpr int16_t kE2m1[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
+                    const uint32_t sc_b16 = (((hd + 15u) >> 4u) + 3u) & ~3u;
+                    const uint32_t sc_b32 = (((hd + 31u) >> 5u) + 3u) & ~3u;
+                    float h_sc = 1.0f;
+                    if (eff_dt == KVDType::I8) {
+                        std::memcpy(&h_sc, ptr, sizeof(float));
+                        b_sc = h_sc;
+                        const auto* p16 = reinterpret_cast<const int8_t*>(ptr + 4u + b * 16u);
+                        for (int i = 0; i < 16; ++i) out16[i] = static_cast<int16_t>(p16[i]);
+                        return;
+                    }
+                    if (eff_dt == KVDType::Q8_NVFP4) {
+                        const uint32_t sc_b32_f16 = ((((hd + 31u) >> 5u) * 2u) + 3u) & ~3u;
+                        uint16_t sc_h = 0u;
+                        std::memcpy(&sc_h, ptr + (b >> 1u) * 2u, sizeof(uint16_t));
+                        b_sc = f16_to_f32(sc_h);
+                        const auto* p16 = reinterpret_cast<const int8_t*>(ptr + sc_b32_f16 + b * 16u);
+                        for (int i = 0; i < 16; ++i) out16[i] = static_cast<int16_t>(p16[i]);
+                        return;
+                    }
+                    if (eff_dt == KVDType::NVFP4 || eff_dt == KVDType::FP8) {
+                        std::memcpy(&h_sc, ptr, sizeof(float));
+                        if (eff_dt == KVDType::NVFP4) h_sc *= 0.5f;
+                    } else if (eff_dt == KVDType::MXFP4) {
+                        h_sc = 0.5f;
+                    }
+                    if (eff_dt == KVDType::NVFP4) {
+                        b_sc = h_sc * fp8_e4m3_to_f32(ptr[4u + b] & 0x7Fu);
+                        const uint8_t* p8 = ptr + 4u + sc_b16 + b * 8u;
+                        for (int i = 0; i < 8; ++i) {
+                            out16[2 * i + 0] = kE2m1[p8[i] & 0x0Fu];
+                            out16[2 * i + 1] = kE2m1[(p8[i] >> 4u) & 0x0Fu];
+                        }
+                    } else if (eff_dt == KVDType::MXFP4) {
+                        b_sc = h_sc * ue8m0_to_f32(ptr[b >> 1u]);
+                        const uint8_t* p8 = ptr + sc_b32 + b * 8u;
+                        for (int i = 0; i < 8; ++i) {
+                            out16[2 * i + 0] = kE2m1[p8[i] & 0x0Fu];
+                            out16[2 * i + 1] = kE2m1[(p8[i] >> 4u) & 0x0Fu];
+                        }
+                    } else {
+                        const uint8_t* p16 = ptr + ((eff_dt == KVDType::FP8) ? 4u : sc_b32) + b * 16u;
+                        uint32_t emax = 1u;
+                        for (int i = 0; i < 16; ++i) {
+                            const uint32_t e = (p16[i] >> 3u) & 0x0Fu;
+                            if (e > emax) emax = e;
+                        }
+                        const float pow2_sc = std::ldexp(1.0f, static_cast<int>(emax) - 13);
+                        b_sc = h_sc * ((eff_dt == KVDType::MXFP8) ? ue8m0_to_f32(ptr[b >> 1u]) : 1.0f) * pow2_sc;
+                        for (int i = 0; i < 16; ++i) {
+                            const uint32_t u = p16[i];
+                            const uint32_t e = (u >> 3u) & 0x0Fu;
+                            const uint32_t m = u & 7u;
+                            const uint32_t sig = (e > 0u) ? (8u | m) : m;
+                            const uint32_t sh  = emax - ((e > 0u) ? e : 1u);
+                            const int32_t mag  = static_cast<int32_t>(((sig << 3u) + ((1u << sh) >> 1u)) >> sh);
+                            out16[i] = static_cast<int16_t>((u & 0x80u) ? -mag : mag);
+                        }
+                    }
+                };
+                std::vector<int16_t> q_s16;
+                std::vector<float> q_bsc;
+                if (is_fp_micro) {
+                    const uint32_t nb16 = hd >> 4u;
+                    q_s16.resize(hd);
+                    q_bsc.resize(nb16);
+                    for (uint32_t b = 0u; b < nb16; ++b) {
+                        float am = 0.0f;
+                        for (uint32_t i = 0u; i < 16u; ++i) am = std::max(am, std::fabs(qh[b * 16u + i]));
+                        q_bsc[b] = am * (1.0f / 32767.0f);
+                        const float inv = (am > 0.0f) ? (32767.0f / am) : 0.0f;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            q_s16[b * 16u + i] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(qh[b * 16u + i] * inv)), -32767, 32767));
+                        }
+                    }
+                }
+
                 for (uint32_t j = min_kv; j < max_kv; ++j) {
-                    kv_decode_head(kv_dtype, kcp + (static_cast<std::size_t>(j) * nkv + kvh) * h_stride,
-                                   ktmp.data(), hd, true);
                     float dot = 0.0f;
-                    for (uint32_t d = 0u; d < hd; ++d) dot += qh[d] * ktmp[d];
+                    const uint8_t* kp_tok = kcp + (static_cast<std::size_t>(j) * nkv + kvh) * k_stride;
+                    if (is_fp_micro) {
+                        const uint32_t nb16 = hd >> 4u;
+                        for (uint32_t b = 0u; b < nb16; ++b) {
+                            int16_t ks[16]; float k_sc = 0.0f;
+                            decode_blk16_s16(kv_k_dtype(kv_dtype), kp_tok, b, ks, k_sc);
+                            int32_t acc = 0;
+                            for (int i = 0; i < 16; ++i) acc += static_cast<int32_t>(ks[i]) * static_cast<int32_t>(q_s16[b * 16u + i]);
+                            dot += static_cast<float>(acc) * (q_bsc[b] * k_sc);
+                        }
+                    } else {
+                        kv_decode_head(kv_dtype, kp_tok, ktmp.data(), hd, true);
+                        for (uint32_t d = 0u; d < hd; ++d) dot += qh[d] * ktmp[d];
+                    }
                     float bias = 0.0f;
                     const uint32_t dist = pos_q - j;
                     if (relp && rh && dist < extent) {
@@ -1162,9 +1261,21 @@ public:
                     w_sum = w_sum * alpha + p;
                     w_max = m_new;
 
-                    kv_decode_head(kv_dtype, vcp + (static_cast<std::size_t>(j) * nkv + kvh) * h_stride,
-                                   vtmp.data(), hd, true);
-                    for (uint32_t d = 0u; d < hd; ++d) oacc[d] = oacc[d] * alpha + p * vtmp[d];
+                    const uint8_t* vp_tok = vcp + (static_cast<std::size_t>(j) * nkv + kvh) * v_stride;
+                    if (is_fp_micro) {
+                        const uint32_t nb16 = hd >> 4u;
+                        for (uint32_t b = 0u; b < nb16; ++b) {
+                            int16_t vs[16]; float v_sc = 0.0f;
+                            decode_blk16_s16(kv_v_dtype(kv_dtype), vp_tok, b, vs, v_sc);
+                            const float pv = p * v_sc;
+                            for (int i = 0; i < 16; ++i) {
+                                oacc[b * 16u + i] = oacc[b * 16u + i] * alpha + pv * static_cast<float>(vs[i]);
+                            }
+                        }
+                    } else {
+                        kv_decode_head(kv_dtype, vp_tok, vtmp.data(), hd, true);
+                        for (uint32_t d = 0u; d < hd; ++d) oacc[d] = oacc[d] * alpha + p * vtmp[d];
+                    }
                 }
                 const float inv_s = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
                 const float* gh = gatep ? (gatep + (static_cast<std::size_t>(tq) * nh + h) * hd) : nullptr;

@@ -102,7 +102,10 @@ private:
     bool async_alloc_ = false;
     cudaStream_t free_stream_ = nullptr;
     bool owned_ = true;
+    BufferPtr parent_;
     Nvfp4PlanarMeta nvfp4_{};
+public:
+    void set_parent(BufferPtr p) noexcept { parent_ = std::move(p); }
 };
 
 class CudaStream final : public Stream {
@@ -138,6 +141,16 @@ public:
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
     uint64_t query_free_mem_bytes() const noexcept override;
+    uint64_t reusable_scratch_bytes() const noexcept override {
+        uint64_t tot = 0u;
+        auto add = [&](const BufferPtr& bp) {
+            if (bp && bp->domain() == MemDomain::DeviceLocal) tot += bp->size_bytes();
+        };
+        add(nvfp4_a_); add(nvfp4_a_sf_); add(nvfp4_b_); add(nvfp4_b_sf_);
+        add(nvfp4_c_pad_); add(cublaslt_ws_); add(q8_act_); add(phase_arena_);
+        add(cublas_a_f16_); add(cublas_b_f16_); add(cublas_b_f32_);
+        return tot;
+    }
     StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override;
     Status copy_to_device(Buffer& dst, std::size_t dst_offset,
                           const void* src, std::size_t bytes) override;
@@ -203,6 +216,24 @@ public:
                             const Buffer& w_down, Buffer& out,
                             uint32_t M, uint32_t N, uint32_t K,
                             DType down_dt, float alpha, bool gelu) override;
+    StatusOr<BufferPtr> upload_concat_nvfp4_weights(const void* const* srcs, const uint64_t* rows,
+                                                    uint32_t count, uint64_t cols, MemDomain domain,
+                                                    std::vector<BufferPtr>& out_views,
+                                                    std::vector<float>& out_rel_scales) override;
+    Status op_fused_ffn_nvfp4(Stream&, const Buffer& x,
+                              const Buffer& w_gate_up_cat, const Buffer& w_down,
+                              Buffer& scratch_gu, Buffer& out,
+                              uint32_t M, uint32_t FF, uint32_t H,
+                              float rel_g, float rel_u, float alpha_d, bool gelu) override;
+    Status op_fused_qkvg_cat_nvfp4(Stream&, const Buffer& x,
+                                   const Buffer& w_cat, Buffer& scratch_cat,
+                                   Buffer* const* outs, const uint32_t* ns,
+                                   const float* rel_scales, uint32_t count,
+                                   uint32_t M, uint32_t K) override;
+    Status op_sigmoid_mul_gemm(Stream&, const Buffer& gate, const Buffer& y,
+                               const Buffer& w_out, Buffer& out,
+                               uint32_t M, uint32_t N, uint32_t K,
+                               DType w_dt, float alpha) override;
     Status op_fused_gate_up_silu(Stream&, const Buffer& x,
                                  const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                                  uint32_t M, uint32_t FF, uint32_t H,
@@ -517,16 +548,19 @@ private:
         nvfp4_a_src_ = nullptr;
         nvfp4_a_m_ = 0u;
         nvfp4_a_k_ = 0u;
+        nvfp4_a_swizzled_ = true;
     }
-    void nvfp4_a_commit(const Buffer& a, uint32_t M, uint32_t K) noexcept {
+    void nvfp4_a_commit(const Buffer& a, uint32_t M, uint32_t K, bool swizzled = true) noexcept {
         nvfp4_a_src_ = a.native_handle();
         nvfp4_a_m_ = M;
         nvfp4_a_k_ = K;
+        nvfp4_a_swizzled_ = swizzled;
     }
-    bool nvfp4_a_match(const Buffer& a, uint32_t M, uint32_t K) const noexcept {
+    bool nvfp4_a_match(const Buffer& a, uint32_t M, uint32_t K, bool swizzled = true) const noexcept {
         return nvfp4_a_ && nvfp4_a_sf_ && nvfp4_a_src_ &&
                nvfp4_a_src_ == a.native_handle() &&
-               nvfp4_a_m_ == M && nvfp4_a_k_ == K;
+               nvfp4_a_m_ == M && nvfp4_a_k_ == K &&
+               nvfp4_a_swizzled_ == swizzled;
     }
     void q8_preq_invalidate_all() noexcept {
         q8_preq_src_ = nullptr;
@@ -555,6 +589,11 @@ private:
             const auto s_beg = reinterpret_cast<uintptr_t>(cublas_a_last_ptr_);
             const auto s_end = s_beg + static_cast<std::size_t>(cublas_a_last_m_) * cublas_a_last_k_ * sizeof(float);
             if (d_beg < s_end && s_beg < d_end) cublas_a_invalidate();
+        }
+        if (w8a8_a_src_) {
+            const auto s_beg = reinterpret_cast<uintptr_t>(w8a8_a_src_);
+            const auto s_end = s_beg + static_cast<std::size_t>(w8a8_a_m_) * w8a8_a_k_ * sizeof(float);
+            if (d_beg < s_end && s_beg < d_end) w8a8_a_src_ = nullptr;
         }
     }
     void q8_preq_invalidate(const Buffer& buf) noexcept {
@@ -623,6 +662,14 @@ private:
     BufferPtr fa2_splitk_ml_;
     BufferPtr gdn_conv_out_;
     BufferPtr gdn_c16_ws_;
+    BufferPtr w8a8_a_i8_;
+    BufferPtr w8a8_a_sc_;
+    const void* w8a8_a_src_ = nullptr;
+    uint32_t w8a8_a_m_ = 0u;
+    uint32_t w8a8_a_k_ = 0u;
+    W8A8ActMode w8a8_a_mode_ = W8A8ActMode::None;
+    uint32_t w8a8_a_policy_ = 0u;
+    uint32_t w8a8_a_sbits_ = 0u;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_gate_tmp_;
@@ -647,6 +694,8 @@ private:
     const void* nvfp4_a_src_ = nullptr;
     uint32_t nvfp4_a_m_ = 0u;
     uint32_t nvfp4_a_k_ = 0u;
+    bool nvfp4_a_swizzled_ = true;
+    bool has_nvfp4_planar_weights_ = false;
     BufferPtr nvfp4_b_;
     BufferPtr nvfp4_b_sf_;
     BufferPtr nvfp4_c_pad_;
@@ -680,6 +729,15 @@ private:
     }
 
     bool ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b);
+    bool try_postnorm_add_rmsnorm_nvfp4(const Buffer& a, const Buffer& b,
+                                        const Buffer& w_post, const Buffer& w_next,
+                                        Buffer& h_out, Buffer& y_norm,
+                                        uint32_t rows, uint32_t cols,
+                                        float post_eps, bool post_add_one,
+                                        float next_eps, bool next_add_one);
+    bool try_add_rmsnorm_nvfp4(const Buffer& a, const Buffer& b, const Buffer& w,
+                               Buffer& h_out, Buffer& y_norm, const RmsNormParams& p);
+    bool try_rmsnorm_nvfp4(const Buffer& x, const Buffer& w, Buffer& y, const RmsNormParams& p);
     bool ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
                                  bool need_pad, std::size_t ws_bytes);
 
@@ -720,6 +778,8 @@ private:
     bool launch_cublas_gemm_ex(const void* b_ptr, cudaDataType_t b_type,
                                const void* a_ptr, cudaDataType_t a_type,
                                void* c_ptr, const GemmParams& p, cublasGemmAlgo_t algo) const;
+    bool try_gemm_w8a8(const Buffer& a, const Buffer& b, Buffer& c,
+                       const GemmParams& p, Status& out_st);
     bool try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer& c,
                                const GemmParams& p, Status& out_st);
     bool ensure_cublas_a_dt16(const Buffer& a, const Buffer& c, uint32_t M, uint32_t K,

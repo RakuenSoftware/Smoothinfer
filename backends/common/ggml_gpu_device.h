@@ -428,11 +428,18 @@ __device__ __forceinline__ void q4k_scale_min_u32(uint32_t u, uint32_t w0, uint3
 
 
 __device__ __forceinline__ float si_nvfp4_e4m3_pos_f32(uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    // Bit-exact branchless: ((u & 0x7F) << 7) is IEEE-754 FP16 value * 2^-8 for all 0..0x7E (incl. subnormals & 0)!
+    const uint16_t hbits = static_cast<uint16_t>((u & 0x7Fu) << 7u);
+    union { uint16_t bits; __fp16 h; } cvt{hbits};
+    return 256.0f * static_cast<float>(cvt.h);
+#else
     const uint32_t v = u & 0x7Fu;
     const uint32_t e = (v >> 3u) & 0x0Fu;
     const uint32_t m = v & 0x07u;
     if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
     return __uint_as_float(((e + 120u) << 23u) | (m << 20u));
+#endif
 }
 
 __device__ __forceinline__ float si_nvfp4_e2m1_x2_f32(uint32_t nib) {
@@ -529,6 +536,44 @@ __device__ __forceinline__ uint32_t si_shfl32_u32(uint32_t v, int src_lane) {
     return __shfl_sync(__activemask(), v, src_lane);
 #endif
 }
+
+__device__ __forceinline__ uint2 si_nvfp4_ld_u2_nt(const uint2* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    using u32x2_nt = unsigned int __attribute__((ext_vector_type(2)));
+    const u32x2_nt v = __builtin_nontemporal_load(reinterpret_cast<const u32x2_nt*>(p));
+    return make_uint2(v[0], v[1]);
+#else
+    return *p;
+#endif
+}
+
+#if SI_HIP_HAS_RDNA3_FDOT2
+__device__ __forceinline__ float si_nvfp4_dot16_fdot2_u2(
+    uint2 w,
+    __fp16 __attribute__((ext_vector_type(2))) xh0,
+    __fp16 __attribute__((ext_vector_type(2))) xh1,
+    __fp16 __attribute__((ext_vector_type(2))) xh2,
+    __fp16 __attribute__((ext_vector_type(2))) xh3,
+    __fp16 __attribute__((ext_vector_type(2))) xh4,
+    __fp16 __attribute__((ext_vector_type(2))) xh5,
+    __fp16 __attribute__((ext_vector_type(2))) xh6,
+    __fp16 __attribute__((ext_vector_type(2))) xh7) {
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    auto u2h = [](uint32_t u) -> v2hf { union { uint32_t i; v2hf h; } c; c.i = u; return c.h; };
+    uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+    si_nvfp4_w8_to_h2u32x4(w.x, p0, p1, p2, p3);
+    si_nvfp4_w8_to_h2u32x4(w.y, p4, p5, p6, p7);
+    float s0 = __builtin_amdgcn_fdot2(xh0, u2h(p0), 0.0f, false);
+    float s1 = __builtin_amdgcn_fdot2(xh1, u2h(p1), 0.0f, false);
+    s0 = __builtin_amdgcn_fdot2(xh2, u2h(p2), s0, false);
+    s1 = __builtin_amdgcn_fdot2(xh3, u2h(p3), s1, false);
+    s0 = __builtin_amdgcn_fdot2(xh4, u2h(p4), s0, false);
+    s1 = __builtin_amdgcn_fdot2(xh5, u2h(p5), s1, false);
+    s0 = __builtin_amdgcn_fdot2(xh6, u2h(p6), s0, false);
+    s1 = __builtin_amdgcn_fdot2(xh7, u2h(p7), s1, false);
+    return s0 + s1;
+}
+#endif
 
 
 __device__ __forceinline__ uint32_t q6k_ld_u32_aligned2(const uint8_t* p) {
@@ -770,6 +815,24 @@ __device__ __forceinline__ uint2 rdna3_ld_u2_nt(const uint2* p) {
     return make_uint2(v[0], v[1]);
 }
 
+#endif
+
+#ifndef SI_HIP_HAS_RDNA3_WMMA
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
+#define SI_HIP_HAS_RDNA3_WMMA 1
+#else
+#define SI_HIP_HAS_RDNA3_WMMA 0
+#endif
+#endif
+
+#ifndef SI_HIP_HAS_RDNA4_WMMA
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define SI_HIP_HAS_RDNA4_WMMA 1
+#else
+#define SI_HIP_HAS_RDNA4_WMMA 0
+#endif
 #endif
 
 #if SI_HIP_HAS_RDNA3_WMMA

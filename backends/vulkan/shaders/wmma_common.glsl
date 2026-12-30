@@ -48,23 +48,34 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
     subgroupBarrier();
 }
 
-void store_nvfp4_32(uint sb_dst, uint w0, uint w1, uint w2, uint w3, f16vec2 hsc0, f16vec2 hsc1) {
-    sB[sb_dst +  0u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0         & 0xFFu]) * hsc0);
-    sB[sb_dst +  1u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >>  8u) & 0xFFu]) * hsc0);
-    sB[sb_dst +  2u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >> 16u) & 0xFFu]) * hsc0);
-    sB[sb_dst +  3u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0 >> 24u         ]) * hsc0);
-    sB[sb_dst +  4u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1         & 0xFFu]) * hsc0);
-    sB[sb_dst +  5u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >>  8u) & 0xFFu]) * hsc0);
-    sB[sb_dst +  6u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >> 16u) & 0xFFu]) * hsc0);
-    sB[sb_dst +  7u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1 >> 24u         ]) * hsc0);
-    sB[sb_dst +  8u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2         & 0xFFu]) * hsc1);
-    sB[sb_dst +  9u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >>  8u) & 0xFFu]) * hsc1);
-    sB[sb_dst + 10u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >> 16u) & 0xFFu]) * hsc1);
-    sB[sb_dst + 11u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2 >> 24u         ]) * hsc1);
-    sB[sb_dst + 12u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3         & 0xFFu]) * hsc1);
-    sB[sb_dst + 13u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >>  8u) & 0xFFu]) * hsc1);
-    sB[sb_dst + 14u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >> 16u) & 0xFFu]) * hsc1);
-    sB[sb_dst + 15u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3 >> 24u         ]) * hsc1);
+void store_nvfp4_16_s14(uint dst, uint wa, uint wb, float sc_f32) {
+    if (sc_f32 <= 3.99) {
+        f16vec2 hsc = f16vec2(float16_t(sc_f32 * 16384.0));
+        sB[dst + 0u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wa         & 0xFFu)) * hsc);
+        sB[dst + 1u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wa >>  8u) & 0xFFu)) * hsc);
+        sB[dst + 2u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wa >> 16u) & 0xFFu)) * hsc);
+        sB[dst + 3u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wa >> 24u         )) * hsc);
+        sB[dst + 4u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wb         & 0xFFu)) * hsc);
+        sB[dst + 5u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wb >>  8u) & 0xFFu)) * hsc);
+        sB[dst + 6u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wb >> 16u) & 0xFFu)) * hsc);
+        sB[dst + 7u] = pack_h2(bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wb >> 24u         )) * hsc);
+    } else {
+        f16vec2 k14 = f16vec2(float16_t(16384.0));
+        f16vec2 hsc = f16vec2(float16_t(sc_f32));
+        sB[dst + 0u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wa         & 0xFFu)) * k14) * hsc);
+        sB[dst + 1u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wa >>  8u) & 0xFFu)) * k14) * hsc);
+        sB[dst + 2u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wa >> 16u) & 0xFFu)) * k14) * hsc);
+        sB[dst + 3u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wa >> 24u         )) * k14) * hsc);
+        sB[dst + 4u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wb         & 0xFFu)) * k14) * hsc);
+        sB[dst + 5u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wb >>  8u) & 0xFFu)) * k14) * hsc);
+        sB[dst + 6u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14((wb >> 16u) & 0xFFu)) * k14) * hsc);
+        sB[dst + 7u] = pack_h2((bits_to_f16x2(nvfp4_byte_to_f16x2_s14( wb >> 24u         )) * k14) * hsc);
+    }
+}
+
+void store_nvfp4_32(uint sb_dst, uint w0, uint w1, uint w2, uint w3, float sc0, float sc1) {
+    store_nvfp4_16_s14(sb_dst + 0u, w0, w1, sc0);
+    store_nvfp4_16_s14(sb_dst + 8u, w2, w3, sc1);
 }
 
 void dequant_store_b_shared(uint kk, uint n_g, uint sb_dst, uint nb32, uint nb256,
@@ -200,10 +211,10 @@ void dequant_store_b_shared(uint kk, uint n_g, uint sb_dst, uint nb32, uint nb25
         uint row_byte = n_g * (nib_cols + sc_cols);
         uint nib_off  = row_byte + (kk >> 1u);
         uint sc_off   = row_byte + nib_cols + (kk >> 4u);
-        f16vec2 hsc0 = f16vec2(float16_t(fp8_e4m3_pos_to_f32(read_u8(sc_off + 0u))));
-        f16vec2 hsc1 = f16vec2(float16_t(fp8_e4m3_pos_to_f32(read_u8(sc_off + 1u))));
+        float sc0 = fp8_e4m3_pos_to_f32(read_u8(sc_off + 0u));
+        float sc1 = fp8_e4m3_pos_to_f32(read_u8(sc_off + 1u));
         store_nvfp4_32(sb_dst, read_u32(nib_off + 0u), read_u32(nib_off + 4u),
-                       read_u32(nib_off + 8u), read_u32(nib_off + 12u), hsc0, hsc1);
+                       read_u32(nib_off + 8u), read_u32(nib_off + 12u), sc0, sc1);
     }
 }
 

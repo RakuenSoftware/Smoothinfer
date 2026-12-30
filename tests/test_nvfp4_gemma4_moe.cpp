@@ -125,7 +125,7 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* cuda, si::Devic
         std::vector<uint8_t> w_split;
         encode_nvfp4_split(w_f32.data(), N, K, w_split);
 
-        for (uint32_t M : {1u, 6u, 72u}) {
+        for (uint32_t M : {1u, 2u, 3u, 6u, 16u, 72u, 128u}) {
             std::vector<float> a_f32(static_cast<std::size_t>(M) * K);
             for (float& v : a_f32) v = dist(rng);
             const float alpha = 0.75f;
@@ -167,7 +167,57 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* cuda, si::Devic
             }
         }
     }
-    std::cout << "  [OK] NVFP4_SPLIT cross-backend parity (M=1/6/72, K=288/320 across cpu/cuda/hip/vulkan/xdna)\n";
+    // Also verify dense BlockNVFP4 across every tile regime (M=1 decode, M=2/3 mrow, M=6/16/40/128 WMMA & CPU VNNI/BF16)
+    {
+        const uint32_t N = 128u, K = 320u;
+        const std::size_t rb = si::dtype_nbytes(si::DType::NVFP4, K);
+        std::vector<uint8_t> w_nv(static_cast<std::size_t>(N) * rb);
+        std::vector<float> w_deq(static_cast<std::size_t>(N) * K);
+        std::vector<float> row_f32(K);
+        for (uint32_t r = 0; r < N; ++r) {
+            for (float& v : row_f32) v = dist(rng);
+            si::quantize_row_nvfp4(row_f32.data(), w_nv.data() + r * rb, K);
+            si::dequantize_row(si::DType::NVFP4, w_nv.data() + r * rb, w_deq.data() + static_cast<std::size_t>(r) * K, K);
+        }
+        for (uint32_t M : {1u, 2u, 3u, 6u, 16u, 40u, 128u}) {
+            std::vector<float> a_f32(static_cast<std::size_t>(M) * K);
+            for (float& v : a_f32) v = dist(rng);
+            const float alpha = 0.75f;
+            std::vector<float> ref(static_cast<std::size_t>(M) * N, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += static_cast<double>(a_f32[m * K + k]) * static_cast<double>(w_deq[n * K + k]);
+                    }
+                    ref[m * N + n] = static_cast<float>(alpha * acc);
+                }
+            }
+            for (si::Device* dev : {cpu, cuda, hip, vk}) {
+                if (!dev) continue;
+                auto ab = dev->allocate(a_f32.size() * sizeof(float));
+                auto bb = dev->allocate(w_nv.size());
+                auto cb = dev->allocate(ref.size() * sizeof(float));
+                if (!ab || !bb || !cb) return false;
+                if (!dev->copy_to_device(**ab, 0, a_f32.data(), a_f32.size() * sizeof(float))) return false;
+                if (!dev->copy_to_device(**bb, 0, w_nv.data(), w_nv.size())) return false;
+                si::Status st = dev->op_gemm(dev->default_stream(), **ab, **bb, **cb,
+                                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = alpha, .beta = 0.0f,
+                                              .dtype = si::DType::F32, .b_dtype = si::DType::NVFP4});
+                if (!st || !dev->synchronize()) return false;
+                std::vector<float> got(ref.size());
+                if (!dev->copy_from_device(got.data(), **cb, 0, got.size() * sizeof(float))) return false;
+                const float rl = rel_l2(ref, got);
+                const float tol = (dev == cpu && M <= 32u) ? 1.5e-2f : 5e-3f;
+                if (rl > tol) {
+                    std::cerr << "[FAIL] NVFP4 dense parity " << dev->info().id
+                              << " M=" << M << " K=" << K << " rel=" << rl << " > " << tol << "\n";
+                    return false;
+                }
+            }
+        }
+    }
+    std::cout << "  [OK] NVFP4 & NVFP4_SPLIT cross-backend parity (M=1/2/3/6/16/40/72/128, K=288/320 across cpu/cuda/hip/vulkan/xdna)\n";
     return true;
 }
 
@@ -352,7 +402,54 @@ static bool test_gpu_nvfp4_moe(si::Device* dev) {
             }
         }
     }
-    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72 + EP split, SiLU & GeLU + post_scale)\n";
+    // Regression: accumulate_out=true across both decode/non-grouped (M=2) and grouped WMMA (M=40)
+    {
+        const uint32_t e0 = E / 2u;
+        const uint32_t e1 = E - e0;
+        auto b_ge0 = *dev->allocate(e0 * g_eb), b_ge1 = *dev->allocate(e1 * g_eb);
+        auto b_ue0 = *dev->allocate(e0 * g_eb), b_ue1 = *dev->allocate(e1 * g_eb);
+        auto b_de0 = *dev->allocate(e0 * d_eb), b_de1 = *dev->allocate(e1 * d_eb);
+        if (!dev->copy_to_device(*b_ge0, 0, g_exps.data(), e0 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ge1, 0, g_exps.data() + e0 * g_eb, e1 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ue0, 0, u_exps.data(), e0 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ue1, 0, u_exps.data() + e0 * g_eb, e1 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_de0, 0, d_exps.data(), e0 * d_eb)) return false;
+        if (!dev->copy_to_device(*b_de1, 0, d_exps.data() + e0 * d_eb, e1 * d_eb)) return false;
+        for (uint32_t M : {2u, 40u}) {
+            std::vector<float> x_h(M * H), rl_h(M * E);
+            for (float& v : x_h) v = dist(rng);
+            for (float& v : rl_h) v = dist(rng) * 3.0f;
+            auto b_x = *dev->allocate(x_h.size() * sizeof(float));
+            auto b_r = *dev->allocate(rl_h.size() * sizeof(float));
+            auto b_full = *dev->allocate(M * H * sizeof(float));
+            auto b_acc  = *dev->allocate(M * H * sizeof(float));
+            if (!dev->copy_to_device(*b_x, 0, x_h.data(), x_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_r, 0, rl_h.data(), rl_h.size() * sizeof(float))) return false;
+            si::MoeFusedParams mp_full{
+                .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = top_k,
+                .norm_topk_prob = true, .gelu = true,
+                .gate_dtype = si::DType::NVFP4, .up_dtype = si::DType::NVFP4, .down_dtype = si::DType::NVFP4,
+                .post_topk_expert_scale = false,
+            };
+            si::MoeFusedParams mp0 = mp_full; mp0.ep_start = 0u; mp0.ep_count = e0; mp0.accumulate_out = false;
+            si::MoeFusedParams mp1 = mp_full; mp1.ep_start = e0; mp1.ep_count = e1; mp1.accumulate_out = true;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge, *b_ue, *b_de, *b_full, mp_full)) return false;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge0, *b_ue0, *b_de0, *b_acc, mp0)) return false;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge1, *b_ue1, *b_de1, *b_acc, mp1)) return false;
+            if (!dev->synchronize()) return false;
+            std::vector<float> full(M * H), acc(M * H);
+            if (!dev->copy_from_device(full.data(), *b_full, 0, full.size() * sizeof(float))) return false;
+            if (!dev->copy_from_device(acc.data(),  *b_acc,  0, acc.size() * sizeof(float))) return false;
+            const float md = max_abs_diff(full, acc);
+            const float rl = rel_l2(full, acc);
+            if (md > 1e-3f || rl > 1e-3f) {
+                std::cerr << "[FAIL] " << dev->info().id << " NVFP4 MoE accumulate_out M=" << M
+                          << " max_diff=" << md << " rel=" << rl << "\n";
+                return false;
+            }
+        }
+    }
+    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72 + EP split + accumulate_out, SiLU & GeLU + post_scale)\n";
     return true;
 }
 
@@ -3595,6 +3692,262 @@ int main() {
         }
         std::cout << "  [OK] CUDA fused Q8_0/Q4_K Gate+Up+reuse_a_preq, Q8_0/Q4_K(+Q6_K V) QKV, MoE Router+TopK (E=128/256, EP), unified Q8_0 MMA/WMMA & reg-cached PostNormAddRMSNorm parity\n";
     }
+
+
+        // Regression test: Blackwell direct single-allocation upload_concat_nvfp4_weights,
+        // op_fused_ffn_nvfp4 (SiLU/GeLU), op_fused_qkvg_cat_nvfp4 (3-way/4-way), op_sigmoid_mul_gemm,
+        // norm->NVFP4 prequantization reuse (op_postnorm_add_rmsnorm/op_add_rmsnorm/op_rmsnorm),
+        // and small-M (M=5,16) fused sm_120a OMMA.SF GEMM!
+        if (cuda) {
+            auto prng_f = [](uint64_t s) -> float {
+                s ^= s >> 33; s *= 0xff51afd7ed558ccdULL;
+                s ^= s >> 33; s *= 0xc4ceb9fe1a85ec53ULL;
+                s ^= s >> 33;
+                return static_cast<float>(static_cast<int32_t>(s & 0xFFFFu) - 32768) / 32768.0f;
+            };
+            const uint32_t M_t = 77u, M_pad = (M_t + 15u) & ~15u, H_t = 256u, FF_t = 256u;
+            auto make_uniform_nvfp4 = [&](uint32_t rows, uint32_t cols, float d_scale, uint64_t seed,
+                                         std::vector<uint8_t>& out_nv, std::vector<float>& out_f32) {
+                const std::size_t rb = si::dtype_nbytes(si::DType::NVFP4, cols);
+                out_nv.assign(static_cast<std::size_t>(rows) * rb, 0u);
+                out_f32.assign(static_cast<std::size_t>(rows) * cols, 0.0f);
+                std::vector<float> row(cols);
+                const uint32_t nb64 = cols >> 6u;
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    for (uint32_t c = 0u; c < cols; ++c) {
+                        row[c] = prng_f(seed + static_cast<uint64_t>(r) * 131u + c * 17u) * 0.75f;
+                    }
+                    si::quantize_row_nvfp4(row.data(), out_nv.data() + static_cast<std::size_t>(r) * rb, cols);
+                    auto* bp = reinterpret_cast<si::BlockNVFP4*>(out_nv.data() + static_cast<std::size_t>(r) * rb);
+                    for (uint32_t b = 0u; b < nb64; ++b) bp[b].d = d_scale;
+                    si::dequantize_row(si::DType::NVFP4, out_nv.data() + static_cast<std::size_t>(r) * rb,
+                                       out_f32.data() + static_cast<std::size_t>(r) * cols, cols);
+                }
+            };
+            auto cpu_gemm_ref = [](const std::vector<float>& A, const std::vector<float>& B,
+                                   uint32_t M, uint32_t N, uint32_t K, float alpha = 1.0f) {
+                std::vector<float> C(static_cast<std::size_t>(M) * N, 0.0f);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t n = 0u; n < N; ++n) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0u; k < K; ++k) {
+                            acc += static_cast<double>(A[m * K + k]) * static_cast<double>(B[n * K + k]);
+                        }
+                        C[m * N + n] = static_cast<float>(acc * alpha);
+                    }
+                }
+                return C;
+            };
+
+            std::vector<uint8_t> wg_nv, wu_nv, wd_nv, wq_nv, wk_nv, wv_nv, wo_nv;
+            std::vector<float> wg_f, wu_f, wd_f, wq_f, wk_f, wv_f, wo_f;
+            make_uniform_nvfp4(FF_t, H_t, 0.00020f, 10001u, wg_nv, wg_f);
+            make_uniform_nvfp4(FF_t, H_t, 0.00040f, 20002u, wu_nv, wu_f);
+            make_uniform_nvfp4(H_t, FF_t, 0.00030f, 30003u, wd_nv, wd_f);
+            make_uniform_nvfp4(256u, H_t, 0.00025f, 40004u, wq_nv, wq_f);
+            make_uniform_nvfp4(128u, H_t, 0.00035f, 50005u, wk_nv, wk_f);
+            make_uniform_nvfp4(128u, H_t, 0.00015f, 60006u, wv_nv, wv_f);
+            make_uniform_nvfp4(H_t, 256u, 0.00028f, 70007u, wo_nv, wo_f);
+
+            // Fail-closed test: non-N%128 and non-uniform d must cleanly return Unimplemented without allocating!
+            {
+                std::vector<uint8_t> bad_nv = wg_nv;
+                reinterpret_cast<si::BlockNVFP4*>(bad_nv.data())[1].d = 0.99f;
+                const void* bad_srcs[2] = {wg_nv.data(), bad_nv.data()};
+                const uint64_t bad_rows[2] = {FF_t, FF_t};
+                std::vector<si::BufferPtr> bv;
+                std::vector<float> br;
+                auto bad_or = cuda->upload_concat_nvfp4_weights(bad_srcs, bad_rows, 2u, H_t,
+                                                                si::MemDomain::DeviceLocal, bv, br);
+                if (bad_or.is_ok()) {
+                    std::cerr << "[FAIL] upload_concat_nvfp4_weights accepted non-uniform BlockNVFP4.d\n";
+                    return 1;
+                }
+                const void* ok_srcs[2] = {wg_nv.data(), wu_nv.data()};
+                const uint64_t odd_rows[2] = {192u, 192u};
+                auto odd_or = cuda->upload_concat_nvfp4_weights(ok_srcs, odd_rows, 2u, H_t,
+                                                                si::MemDomain::DeviceLocal, bv, br);
+                if (odd_or.is_ok()) {
+                    std::cerr << "[FAIL] upload_concat_nvfp4_weights accepted N%128!=0\n";
+                    return 1;
+                }
+            }
+
+            // Direct single-allocation upload of Gate+Up
+            const void* gu_srcs[2] = {wg_nv.data(), wu_nv.data()};
+            const uint64_t gu_rows[2] = {FF_t, FF_t};
+            std::vector<si::BufferPtr> gu_views;
+            std::vector<float> gu_rel;
+            auto gu_cat_or = cuda->upload_concat_nvfp4_weights(gu_srcs, gu_rows, 2u, H_t,
+                                                               si::MemDomain::DeviceLocal, gu_views, gu_rel);
+            if (gu_cat_or.is_ok()) {
+                if (gu_views.size() != 2u || gu_rel.size() != 2u ||
+                    std::fabs(gu_rel[0] - 0.5f) > 1e-5f || std::fabs(gu_rel[1] - 1.0f) > 1e-5f) {
+                    std::cerr << "[FAIL] upload_concat_nvfp4_weights unexpected rel_scales\n";
+                    return 1;
+                }
+                auto wd_or = cuda->upload_quantized_weight(si::DType::NVFP4, wd_nv.data(), H_t, FF_t, si::MemDomain::DeviceLocal);
+                auto wo_or = cuda->upload_quantized_weight(si::DType::NVFP4, wo_nv.data(), H_t, 256u, si::MemDomain::DeviceLocal);
+                auto wg_sep_or = cuda->upload_quantized_weight(si::DType::NVFP4, wg_nv.data(), FF_t, H_t, si::MemDomain::DeviceLocal);
+                if (!wd_or || !wo_or || !wg_sep_or) return 1;
+
+                // Test sub-view parity against standalone upload_quantized_weight at M=16 (fused SM120 OMMA.SF) & M=77 (cuBLASLt)
+                for (uint32_t mt : {5u, 16u, M_t}) {
+                    std::vector<float> hx(static_cast<std::size_t>(mt) * H_t);
+                    for (std::size_t i = 0u; i < hx.size(); ++i) hx[i] = prng_f(90001u + i) * 1.1f;
+                    auto bx = cuda->allocate(hx.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                    auto bo_v = cuda->allocate(static_cast<std::size_t>(mt) * FF_t * sizeof(float), si::MemDomain::DeviceLocal);
+                    auto bo_s = cuda->allocate(static_cast<std::size_t>(mt) * FF_t * sizeof(float), si::MemDomain::DeviceLocal);
+                    if (!bx || !bo_v || !bo_s) return 1;
+                    if (!cuda->copy_to_device(**bx, 0, hx.data(), hx.size() * sizeof(float))) return 1;
+                    si::GemmParams gp{.M = mt, .N = FF_t, .K = H_t, .trans_b = true, .alpha = 1.0f, .beta = 0.0f, .b_dtype = si::DType::NVFP4};
+                    if (!cuda->op_gemm(cuda->default_stream(), **bx, *gu_views[0], **bo_v, gp) ||
+                        !cuda->op_gemm(cuda->default_stream(), **bx, **wg_sep_or, **bo_s, gp)) return 1;
+                    std::vector<float> gv(mt * FF_t), gs(mt * FF_t);
+                    if (!cuda->copy_from_device(gv.data(), **bo_v, 0, gv.size() * sizeof(float)) ||
+                        !cuda->copy_from_device(gs.data(), **bo_s, 0, gs.size() * sizeof(float))) return 1;
+                    const float view_rl = rel_l2(gs, gv);
+                    const auto ref_g = cpu_gemm_ref(hx, wg_f, mt, FF_t, H_t);
+                    const float ref_rl = rel_l2(ref_g, gv);
+                    const char* lv_env = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+                    const float tol = (lv_env && lv_env[0] == '1') ? 0.16f : 0.02f;
+                    if (view_rl > 1e-5f || ref_rl > tol) {
+                        std::cerr << "[FAIL] NVFP4 sub-view parity M=" << mt
+                                  << " view_rl=" << view_rl << " ref_rl=" << ref_rl << "\n";
+                        return 1;
+                    }
+                }
+
+                // Test fused norm->NVFP4 prequantization (op_postnorm_add_rmsnorm) + op_fused_ffn_nvfp4 (SiLU & GeLU)
+                std::vector<float> ha(M_t * H_t), hb(M_t * H_t), hwp(H_t), hwn(H_t);
+                for (std::size_t i = 0u; i < ha.size(); ++i) {
+                    ha[i] = prng_f(111000u + i) * 0.9f;
+                    hb[i] = prng_f(222000u + i) * 0.8f;
+                }
+                for (uint32_t c = 0u; c < H_t; ++c) {
+                    hwp[c] = 0.7f + 0.3f * prng_f(333000u + c);
+                    hwn[c] = 0.8f + 0.2f * prng_f(444000u + c);
+                }
+                auto ba = cuda->allocate(ha.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bb = cuda->allocate(hb.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bwp = cuda->allocate(hwp.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bwn = cuda->allocate(hwn.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bh = cuda->allocate(ha.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                auto byn = cuda->allocate(ha.size() * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bsc = cuda->allocate(static_cast<std::size_t>(M_pad) * (2u * FF_t) * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bout = cuda->allocate(static_cast<std::size_t>(M_pad) * H_t * sizeof(float), si::MemDomain::DeviceLocal);
+                if (!ba || !bb || !bwp || !bwn || !bh || !byn || !bsc || !bout) return 1;
+                if (!cuda->copy_to_device(**ba, 0, ha.data(), ha.size() * sizeof(float)) ||
+                    !cuda->copy_to_device(**bb, 0, hb.data(), hb.size() * sizeof(float)) ||
+                    !cuda->copy_to_device(**bwp, 0, hwp.data(), hwp.size() * sizeof(float)) ||
+                    !cuda->copy_to_device(**bwn, 0, hwn.data(), hwn.size() * sizeof(float))) return 1;
+
+                // Compute CPU reference for postnorm_add_rmsnorm
+                std::vector<float> ref_h(M_t * H_t), ref_yn(M_t * H_t);
+                for (uint32_t r = 0u; r < M_t; ++r) {
+                    double sb = 0.0;
+                    for (uint32_t c = 0u; c < H_t; ++c) sb += double(hb[r * H_t + c]) * double(hb[r * H_t + c]);
+                    const float ip = 1.0f / std::sqrt(static_cast<float>(sb / H_t) + 1e-6f);
+                    double sh = 0.0;
+                    for (uint32_t c = 0u; c < H_t; ++c) {
+                        const float hv = ha[r * H_t + c] + hb[r * H_t + c] * ip * hwp[c];
+                        ref_h[r * H_t + c] = hv;
+                        sh += double(hv) * double(hv);
+                    }
+                    const float in = 1.0f / std::sqrt(static_cast<float>(sh / H_t) + 1e-5f);
+                    for (uint32_t c = 0u; c < H_t; ++c) {
+                        ref_yn[r * H_t + c] = ref_h[r * H_t + c] * in * hwn[c];
+                    }
+                }
+                for (const bool gelu : {false, true}) {
+                    if (!cuda->op_postnorm_add_rmsnorm(cuda->default_stream(), **ba, **bb, **bwp, **bwn, **bh, **byn,
+                                                       M_t, H_t, 1e-6f, false, 1e-5f, false)) return 1;
+                    std::vector<float> got_yn(M_t * H_t);
+                    if (!cuda->copy_from_device(got_yn.data(), **byn, 0, got_yn.size() * sizeof(float))) return 1;
+                    const float yn_rl = rel_l2(ref_yn, got_yn);
+                    if (yn_rl > 1e-5f) {
+                        std::cerr << "[FAIL] fused postnorm_add_rmsnorm_nvfp4 y_norm rel_l2=" << yn_rl << "\n";
+                        return 1;
+                    }
+                    auto f_st = cuda->op_fused_ffn_nvfp4(cuda->default_stream(), **byn, **gu_cat_or, **wd_or,
+                                                         **bsc, **bout, M_t, FF_t, H_t,
+                                                         gu_rel[0], gu_rel[1], 0.9f, gelu);
+                    if (!f_st.is_ok()) {
+                        std::cerr << "[FAIL] op_fused_ffn_nvfp4 failed: " << f_st.message() << "\n";
+                        return 1;
+                    }
+                    std::vector<float> got_ffn(M_t * H_t);
+                    if (!cuda->copy_from_device(got_ffn.data(), **bout, 0, got_ffn.size() * sizeof(float))) return 1;
+                    const auto ref_g = cpu_gemm_ref(ref_yn, wg_f, M_t, FF_t, H_t);
+                    const auto ref_u = cpu_gemm_ref(ref_yn, wu_f, M_t, FF_t, H_t);
+                    std::vector<float> ref_act(M_t * FF_t);
+                    for (std::size_t i = 0u; i < ref_act.size(); ++i) {
+                        const float g = ref_g[i];
+                        const float ag = gelu
+                            ? (0.5f * g * (1.0f + std::tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
+                            : (g / (1.0f + std::exp(-g)));
+                        ref_act[i] = ag * ref_u[i];
+                    }
+                    const auto ref_ffn = cpu_gemm_ref(ref_act, wd_f, M_t, H_t, FF_t, 0.9f);
+                    const float ffn_rl = rel_l2(ref_ffn, got_ffn);
+                    const char* lv_env2 = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+                    const float ffn_tol = (lv_env2 && lv_env2[0] == '1') ? 0.22f
+                                        : (lv_env2 && lv_env2[0] == '2') ? 0.035f : 0.01f;
+                    if (ffn_rl > ffn_tol) {
+                        std::cerr << "[FAIL] op_fused_ffn_nvfp4 gelu=" << gelu << " rel_l2=" << ffn_rl << "\n";
+                        return 1;
+                    }
+                }
+
+                // Test 3-way Q+K+V direct single-allocation upload + op_fused_qkvg_cat_nvfp4 + op_sigmoid_mul_gemm
+                const void* qkv_srcs[3] = {wq_nv.data(), wk_nv.data(), wv_nv.data()};
+                const uint64_t qkv_rows[3] = {256u, 128u, 128u};
+                std::vector<si::BufferPtr> qkv_views;
+                std::vector<float> qkv_rel;
+                auto qkv_cat_or = cuda->upload_concat_nvfp4_weights(qkv_srcs, qkv_rows, 3u, H_t,
+                                                                    si::MemDomain::DeviceLocal, qkv_views, qkv_rel);
+                if (!qkv_cat_or) return 1;
+                auto bq = cuda->allocate(static_cast<std::size_t>(M_t) * 256u * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bk = cuda->allocate(static_cast<std::size_t>(M_t) * 128u * sizeof(float), si::MemDomain::DeviceLocal);
+                auto bv = cuda->allocate(static_cast<std::size_t>(M_t) * 128u * sizeof(float), si::MemDomain::DeviceLocal);
+                if (!bq || !bk || !bv) return 1;
+                si::Buffer* qkv_outs[3] = {bq->get(), bk->get(), bv->get()};
+                const uint32_t qkv_ns[3] = {256u, 128u, 128u};
+                if (!cuda->op_fused_qkvg_cat_nvfp4(cuda->default_stream(), **byn, **qkv_cat_or, **bsc,
+                                                   qkv_outs, qkv_ns, qkv_rel.data(), 3u, M_t, H_t)) return 1;
+                std::vector<float> gq(M_t * 256u), gk(M_t * 128u), gv(M_t * 128u);
+                if (!cuda->copy_from_device(gq.data(), **bq, 0, gq.size() * sizeof(float)) ||
+                    !cuda->copy_from_device(gk.data(), **bk, 0, gk.size() * sizeof(float)) ||
+                    !cuda->copy_from_device(gv.data(), **bv, 0, gv.size() * sizeof(float))) return 1;
+                const float q_rl = rel_l2(cpu_gemm_ref(ref_yn, wq_f, M_t, 256u, H_t), gq);
+                const float k_rl = rel_l2(cpu_gemm_ref(ref_yn, wk_f, M_t, 128u, H_t), gk);
+                const float v_rl = rel_l2(cpu_gemm_ref(ref_yn, wv_f, M_t, 128u, H_t), gv);
+                const char* lv_env3 = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+                const float qkv_tol = (lv_env3 && lv_env3[0] == '1') ? 0.16f : 0.02f;
+                if (q_rl > qkv_tol || k_rl > qkv_tol || v_rl > qkv_tol) {
+                    std::cerr << "[FAIL] op_fused_qkvg_cat_nvfp4 rel_l2 q=" << q_rl
+                              << " k=" << k_rl << " v=" << v_rl << "\n";
+                    return 1;
+                }
+
+                // op_sigmoid_mul_gemm(gate=q, y=ref_yn, w_out=wo)
+                if (!cuda->op_sigmoid_mul_gemm(cuda->default_stream(), **bq, **byn, **wo_or, **bout,
+                                               M_t, H_t, 256u, si::DType::NVFP4, 0.8f)) return 1;
+                std::vector<float> got_smg(M_t * H_t), ref_sig(M_t * 256u);
+                if (!cuda->copy_from_device(got_smg.data(), **bout, 0, got_smg.size() * sizeof(float))) return 1;
+                for (std::size_t i = 0u; i < ref_sig.size(); ++i) {
+                    ref_sig[i] = ref_yn[i] / (1.0f + std::exp(-gq[i]));
+                }
+                const float smg_rl = rel_l2(cpu_gemm_ref(ref_sig, wo_f, M_t, H_t, 256u, 0.8f), got_smg);
+                if (smg_rl > qkv_tol) {
+                    std::cerr << "[FAIL] op_sigmoid_mul_gemm NVFP4 rel_l2=" << smg_rl << "\n";
+                    return 1;
+                }
+                std::cout << "  [OK] CUDA Blackwell upload_concat_nvfp4_weights, norm->NVFP4 preq, "
+                          << "op_fused_ffn_nvfp4, op_fused_qkvg_cat_nvfp4 (3-way) & op_sigmoid_mul_gemm "
+                          << "(q_rl=" << q_rl << " smg_rl=" << smg_rl << ")\n";
+            }
+        }
 
     std::cout << "PASS test_nvfp4_gemma4_moe\n";
     return 0;

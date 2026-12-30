@@ -296,5 +296,10 @@ void vec_dot_nvfp4_split_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_c
                                   const void* row0, const void* row1,
                                   const void* row2, const void* row3,
                                   uint32_t k, float out[4][4]) noexcept;
+void vec_dot_nvfp4_q8_1_mx4_packed(const int8_t* a_qs, const float* a_meta,
+                                   uint32_t m_stride, uint32_t m_cnt, bool is_split,
+                                   const void* row0, const void* row1,
+                                   const void* row2, const void* row3,
+                                   uint32_t k, float out[][4]) noexcept;
 
 } // namespace si
