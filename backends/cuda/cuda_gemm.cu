@@ -1883,7 +1883,7 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
     constexpr std::size_t kWsBytes = kNvfp4LtWsBytes;
     const void* pre_a  = nvfp4_a_    ? nvfp4_a_->native_handle()    : nullptr;
     const void* pre_sf = nvfp4_a_sf_ ? nvfp4_a_sf_->native_handle() : nullptr;
-    if (!ensure_nvfp4_ab_scratch(M_pad, N_pad, K, need_pad, kWsBytes)) {
+    if (!ensure_nvfp4_ab_scratch(M_pad, N_pad, K, need_pad, kWsBytes, 1u)) {
         return false;
     }
     if (a_already_nvfp4 &&
@@ -1918,7 +1918,7 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
     return execute_nvfp4_plan(M, M_pad, N, N_pad, K, c_is_f16,
                               nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
                               nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
-                              c_ptr, alpha_v, beta_v, need_pad, kWsBytes);
+                              c_ptr, alpha_v, beta_v, need_pad, kWsBytes, 1u);
 }
 #endif
 
@@ -1941,8 +1941,10 @@ bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t
 }
 
 bool CudaDevice::ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
-                                         bool need_pad, std::size_t ws_bytes) {
-    const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
+                                         bool need_pad, std::size_t ws_bytes,
+                                         uint32_t act_levels) {
+    const uint32_t lv = (act_levels > 0u) ? act_levels : nvfp4_gemm_act_levels();
+    const std::size_t a_fp4_b = ((static_cast<std::size_t>(M_pad) * K) >> 1u) * lv;
     const std::size_t b_fp4_b = (static_cast<std::size_t>(N_pad) * K) >> 1u;
     const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
     const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, K);
@@ -1968,7 +1970,7 @@ CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint
                                     const void* a_mat, const void* a_sc_ptr,
                                     const void* b_mat, const void* b_sc_ptr,
                                     void* c_mat, std::size_t ws_bytes,
-                                    bool can_autotune) {
+                                    bool can_autotune, uint32_t act_levels) {
     const uint64_t key = nvfp4_plan_key(M_pad, N_pad, K, c_is_f16);
     if (auto it = nvfp4_plan_cache_.find(key); it != nvfp4_plan_cache_.end()) {
         return &it->second;
@@ -2022,7 +2024,7 @@ CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint
                             cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                             if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
                                 const float alpha_t = 1.0f, beta0_t = 0.0f, beta1_t = 1.0f;
-                                const uint32_t tune_lv = (nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? nvfp4_gemm_act_levels() : 1u;
+                                const uint32_t tune_lv = (act_levels > 0u) ? act_levels : ((nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? nvfp4_gemm_act_levels() : 1u);
                                 const std::size_t plane_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
                                 float best_ms = 1e30f;
                                 float h0_ms = -1.0f;
@@ -2093,11 +2095,13 @@ bool CudaDevice::execute_nvfp4_plan(uint32_t M, uint32_t M_pad, uint32_t N, uint
                         const void* a_mat, const void* a_sc_ptr,
                         const void* b_mat, const void* b_sc_ptr,
                         void* c_ptr, float alpha_v, float beta_v,
-                        bool need_pad, std::size_t ws_bytes) {
+                        bool need_pad, std::size_t ws_bytes, uint32_t act_levels) {
     void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c_ptr;
     const bool tune_ok = (need_pad || beta_v == 0.0f);
+    const uint32_t act_lv = (act_levels > 0u) ? act_levels
+        : ((nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? nvfp4_gemm_act_levels() : 1u);
     Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
-        M_pad, N_pad, K, c_is_f16, a_mat, a_sc_ptr, b_mat, b_sc_ptr, c_dst, ws_bytes, tune_ok);
+        M_pad, N_pad, K, c_is_f16, a_mat, a_sc_ptr, b_mat, b_sc_ptr, c_dst, ws_bytes, tune_ok, act_lv);
     if (!plan_ptr) return false;
     Nvfp4Plan& plan = *plan_ptr;
     if (plan.a_sf_ptr != a_sc_ptr) {
@@ -2108,7 +2112,6 @@ bool CudaDevice::execute_nvfp4_plan(uint32_t M, uint32_t M_pad, uint32_t N, uint
         (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
         plan.b_sf_ptr = b_sc_ptr;
     }
-    const uint32_t act_lv = (nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? nvfp4_gemm_act_levels() : 1u;
     const std::size_t plane_bytes = (static_cast<std::size_t>(M_pad) * K) >> 1u;
     float lv_scale = 1.0f;
     for (uint32_t lv = 0u; lv < act_lv; ++lv) {

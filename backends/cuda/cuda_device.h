@@ -739,7 +739,8 @@ private:
                                Buffer& h_out, Buffer& y_norm, const RmsNormParams& p);
     bool try_rmsnorm_nvfp4(const Buffer& x, const Buffer& w, Buffer& y, const RmsNormParams& p);
     bool ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
-                                 bool need_pad, std::size_t ws_bytes);
+                                 bool need_pad, std::size_t ws_bytes,
+                                 uint32_t act_levels = 0u);
 
     static uint32_t nvfp4_m_bucket(uint32_t M_pad) noexcept {
         if (M_pad <= 16u)  return 0u;
@@ -756,13 +757,13 @@ private:
                                         const void* a_mat, const void* a_sc_ptr,
                                         const void* b_mat, const void* b_sc_ptr,
                                         void* c_mat, std::size_t ws_bytes,
-                                        bool can_autotune);
+                                        bool can_autotune, uint32_t act_levels = 0u);
     bool execute_nvfp4_plan(uint32_t M, uint32_t M_pad, uint32_t N, uint32_t N_pad, uint32_t K,
                             bool c_is_f16,
                             const void* a_mat, const void* a_sc_ptr,
                             const void* b_mat, const void* b_sc_ptr,
                             void* c_ptr, float alpha_v, float beta_v,
-                            bool need_pad, std::size_t ws_bytes);
+                            bool need_pad, std::size_t ws_bytes, uint32_t act_levels = 0u);
 #endif
     static inline void prewarm_cuda_kernel(const void* fn) noexcept {
         cudaFuncAttributes attr{};

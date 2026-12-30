@@ -3946,6 +3946,39 @@ int main() {
                 std::cout << "  [OK] CUDA Blackwell upload_concat_nvfp4_weights, norm->NVFP4 preq, "
                           << "op_fused_ffn_nvfp4, op_fused_qkvg_cat_nvfp4 (3-way) & op_sigmoid_mul_gemm "
                           << "(q_rl=" << q_rl << " smg_rl=" << smg_rl << ")\n";
+
+                // Regression: non-multiple-of-16 M=135 (>=64) Q8_0 dequant NVFP4 GEMM (multi-plane nvfp4_a_ sizing)
+                {
+                    constexpr uint32_t Md = 135u, Nd = 384u, Kd = 512u;
+                    std::vector<float> ad(Md * Kd), wd(Nd * Kd), cd_got(Md * Nd, 0.0f);
+                    for (std::size_t i = 0u; i < ad.size(); ++i) ad[i] = std::sin(static_cast<float>(i) * 0.07f) * 0.9f;
+                    for (std::size_t i = 0u; i < wd.size(); ++i) wd[i] = std::cos(static_cast<float>(i) * 0.13f) * 0.6f;
+                    const std::size_t q8_rb = si::dtype_nbytes(si::DType::Q8_0, Kd);
+                    std::vector<uint8_t> wd_q8(Nd * q8_rb);
+                    for (uint32_t r = 0u; r < Nd; ++r) {
+                        si::quantize_row_q8_0(wd.data() + static_cast<std::size_t>(r) * Kd,
+                                              wd_q8.data() + static_cast<std::size_t>(r) * q8_rb, Kd);
+                    }
+                    auto ba = cuda->allocate(ad.size() * sizeof(float));
+                    auto bw = cuda->allocate(wd_q8.size());
+                    auto bc = cuda->allocate(cd_got.size() * sizeof(float));
+                    if (!ba || !bw || !bc) return 1;
+                    if (!cuda->copy_to_device(**ba, 0, ad.data(), ad.size() * sizeof(float)) ||
+                        !cuda->copy_to_device(**bw, 0, wd_q8.data(), wd_q8.size())) return 1;
+                    if (!cuda->op_gemm(cuda->default_stream(), **ba, **bw, **bc,
+                                       {.M = Md, .N = Nd, .K = Kd, .trans_b = true, .b_dtype = si::DType::Q8_0})) {
+                        std::cerr << "[FAIL] CUDA Q8_0 M=135 dequant NVFP4 op_gemm failed\n";
+                        return 1;
+                    }
+                    if (!cuda->copy_from_device(cd_got.data(), **bc, 0, cd_got.size() * sizeof(float))) return 1;
+                    const float d_rl = rel_l2(cpu_gemm_ref(ad, wd, Md, Nd, Kd), cd_got);
+                    const float d_tol = (lv_env3 && lv_env3[0] == '1') ? 0.22f : 0.12f;
+                    if (d_rl > d_tol) {
+                        std::cerr << "[FAIL] CUDA Q8_0 M=135 dequant NVFP4 rel_l2=" << d_rl << "\n";
+                        return 1;
+                    }
+                    std::cout << "  [OK] CUDA Q8_0 M=135 dequant NVFP4 GEMM multi-plane parity (rel_l2=" << d_rl << ")\n";
+                }
             }
         }
 

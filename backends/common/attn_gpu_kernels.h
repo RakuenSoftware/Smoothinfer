@@ -3220,68 +3220,178 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
 //     Grid = (tokens, n_q_heads + 2 * n_kv_heads), block = 64 threads.
 //     Eliminates 1 kernel launch, 1 barrier, and the full K global DRAM write/read round-trip per layer!
 
-__device__ __forceinline__ void kv_nvfp4_soar_ls_block_dev(const float* s_buf, uint32_t d0, uint32_t d1,
-                                                           float head_scale, float bam,
-                                                           uint8_t& out_sc, uint32_t& out_w0, uint32_t& out_w1,
-                                                           float& out_snum, float& out_sden) {
-    out_sc = 0u; out_w0 = 0u; out_w1 = 0u; out_snum = 0.0f; out_sden = 0.0f;
-    if (head_scale <= 0.0f || bam <= 0.0f) return;
-    const uint32_t sc6  = kv_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
-    const uint32_t sc4  = kv_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
-    const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
-    const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
-    const uint32_t sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
-    const uint32_t sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
-    const uint32_t cands[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
-    const uint32_t blen = d1 - d0;
-    float bx[16];
-    #pragma unroll
-    for (uint32_t i = 0u; i < 16u; ++i) bx[i] = (i < blen) ? s_buf[d0 + i] : 0.0f;
-    const float inv_hs = 1.0f / head_scale;
-    uint32_t best_sc = sc6, best_w0 = 0u, best_w1 = 0u;
-    float best_loss = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
-    for (int ci = 0; ci < 6; ++ci) {
-        const uint32_t c = cands[ci];
-        if (c == 0u) continue;
-        bool dup = false;
-        for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
-        if (dup) continue;
-        const float ec = head_scale * kv_fp8_e4m3_pos_to_f32(c);
-        const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
-        uint32_t cur_w0 = 0u, cur_w1 = 0u;
-        float loss = 0.0f, num = 0.0f, den = 0.0f;
-        for (uint32_t i = 0u; i < blen; ++i) {
-            const float x = bx[i];
-            const uint32_t nb = kv_f32_to_fp4_e2m1(x * ic);
-            if (i < 8u) cur_w0 |= (nb & 0xFu) << (i * 4u);
-            else        cur_w1 |= (nb & 0xFu) << ((i - 8u) * 4u);
-            const float cv = kv_fp4_e2m1_to_f32(nb);
-            const float r = cv * ec - x;
-            loss = fmaf(r, r, loss);
-            num  = fmaf(x, cv, num);
-            den  = fmaf(cv, cv, den);
+// 64-thread CTA-cooperative SOAR-LS v2 NVFP4 encoder (10 blocks x 6 candidates = 60 threads/wave):
+// Eliminates the 8-thread serial 96-iter decode bottleneck (~6x parallel + hardware e2m1x2 PTX on sm_120a)
+// while remaining bit-exact with CPU kv_encode_nvfp4_heads_x05.
+__device__ __forceinline__ void kv_nvfp4_soar_ls_cta_dev(
+    const float* s_buf, uint32_t head_dim, float head_scale, uint32_t tid,
+    uint32_t* dst, uint32_t sc_w, uint32_t dat_w,
+    uint8_t* s_fp8, float* s_red) {
+    const uint32_t n_blks = (head_dim + 15u) >> 4u;
+    if (head_scale <= 0.0f) {
+        if (tid < n_blks) {
+            s_fp8[tid] = 0u;
+            if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = 0u;
+            if (tid * 2u + 1u < dat_w) dst[1u + sc_w + tid * 2u + 1u] = 0u;
         }
-        if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
-            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
-        }
-        if (den > 0.0f && num > 0.0f) {
-            const uint32_t ls_c = kv_f32_to_fp8_e4m3_pos((num / den) * inv_hs);
-            if (ls_c > 0u && ls_c != c) {
-                const float els = head_scale * kv_fp8_e4m3_pos_to_f32(ls_c);
-                const float de = els - ec;
-                const float loss_ls = fmaf(de, fmaf(de, den, 2.0f * fmaf(ec, den, -num)), loss);
-                if (loss_ls < best_loss * 0.9999f || (loss_ls <= best_loss * 1.0001f && ls_c < best_sc)) {
-                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
+        __syncthreads();
+        return;
+    }
+
+    __shared__ float    s_bam[32];
+    __shared__ uint8_t  s_cands[32 * 6];
+    __shared__ float    s_wloss[60];
+    __shared__ uint8_t  s_wsc[60];
+    __shared__ uint32_t s_ww0[60];
+    __shared__ uint32_t s_ww1[60];
+    __shared__ float    s_wnum[60];
+    __shared__ float    s_wden[60];
+
+    if (tid < n_blks) {
+        const uint32_t d0 = tid << 4u;
+        const uint32_t d1 = min(d0 + 16u, head_dim);
+        float bam = 0.0f;
+        for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_buf[d]));
+        s_bam[tid] = bam;
+        if (bam > 0.0f) {
+            const uint32_t sc6  = kv_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
+            const uint32_t sc4  = kv_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
+            const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
+            const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
+            const uint32_t sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
+            const uint32_t sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
+            const uint32_t cs[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
+            #pragma unroll
+            for (int ci = 0; ci < 6; ++ci) {
+                uint32_t c = cs[ci];
+                for (int pj = 0; pj < ci; ++pj) {
+                    if (cs[pj] == c) { c = 0u; break; }
                 }
+                s_cands[tid * 6u + static_cast<uint32_t>(ci)] = static_cast<uint8_t>(c);
+            }
+        } else {
+            #pragma unroll
+            for (int ci = 0; ci < 6; ++ci) s_cands[tid * 6u + static_cast<uint32_t>(ci)] = 0u;
+        }
+        s_red[tid] = 0.0f;
+        s_red[32u + tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const float inv_hs = 1.0f / head_scale;
+    for (uint32_t b_base = 0u; b_base < n_blks; b_base += 10u) {
+        const uint32_t n_w = min(10u, n_blks - b_base);
+        const uint32_t n_pairs = n_w * 6u;
+        if (tid < n_pairs) {
+            const uint32_t lb = tid / 6u;
+            const uint32_t ci = tid - lb * 6u;
+            const uint32_t b  = b_base + lb;
+            const uint32_t c  = s_cands[b * 6u + ci];
+            if (c == 0u) {
+                s_wloss[tid] = 3.402823466e+38f;
+                s_wsc[tid]   = 0u;
+                s_ww0[tid]   = 0u;
+                s_ww1[tid]   = 0u;
+                s_wnum[tid]  = 0.0f;
+                s_wden[tid]  = 0.0f;
+            } else {
+                const uint32_t d0 = b << 4u;
+                const uint32_t d1 = min(d0 + 16u, head_dim);
+                const uint32_t blen = d1 - d0;
+                const float ec = head_scale * kv_fp8_e4m3_pos_to_f32(c);
+                const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
+                uint32_t cur_w0 = 0u, cur_w1 = 0u;
+                float loss = 0.0f, num = 0.0f, den = 0.0f;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 8u; ++p) {
+                    const uint32_t i0 = p << 1u;
+                    const uint32_t i1 = i0 + 1u;
+                    if (i0 < blen) {
+                        const float x0 = s_buf[d0 + i0];
+                        const float x1 = (i1 < blen) ? s_buf[d0 + i1] : 0.0f;
+                        const uint32_t pk2 = kv_f32x2_to_fp4_e2m1x2(x0 * ic, x1 * ic);
+                        const uint32_t n0 = pk2 & 0xFu;
+                        const uint32_t n1 = (pk2 >> 4u) & 0xFu;
+                        if (p < 4u) {
+                            cur_w0 |= n0 << (p * 8u);
+                            if (i1 < blen) cur_w0 |= n1 << (p * 8u + 4u);
+                        } else {
+                            cur_w1 |= n0 << ((p - 4u) * 8u);
+                            if (i1 < blen) cur_w1 |= n1 << ((p - 4u) * 8u + 4u);
+                        }
+                        const float cv0 = kv_fp4_e2m1_to_f32(n0);
+                        const float r0 = cv0 * ec - x0;
+                        loss = fmaf(r0, r0, loss);
+                        num  = fmaf(x0, cv0, num);
+                        den  = fmaf(cv0, cv0, den);
+                        if (i1 < blen) {
+                            const float cv1 = kv_fp4_e2m1_to_f32(n1);
+                            const float r1 = cv1 * ec - x1;
+                            loss = fmaf(r1, r1, loss);
+                            num  = fmaf(x1, cv1, num);
+                            den  = fmaf(cv1, cv1, den);
+                        }
+                    }
+                }
+                uint32_t best_c = c;
+                float best_l = loss;
+                if (den > 0.0f && num > 0.0f) {
+                    const uint32_t ls_c = kv_f32_to_fp8_e4m3_pos((num / den) * inv_hs);
+                    if (ls_c > 0u && ls_c != c) {
+                        const float els = head_scale * kv_fp8_e4m3_pos_to_f32(ls_c);
+                        const float de = els - ec;
+                        const float loss_ls = fmaf(de, fmaf(de, den, 2.0f * fmaf(ec, den, -num)), loss);
+                        if (loss_ls < best_l * 0.9999f || (loss_ls <= best_l * 1.0001f && ls_c < best_c)) {
+                            best_l = loss_ls;
+                            best_c = ls_c;
+                        }
+                    }
+                }
+                s_wloss[tid] = best_l;
+                s_wsc[tid]   = static_cast<uint8_t>(best_c);
+                s_ww0[tid]   = cur_w0;
+                s_ww1[tid]   = cur_w1;
+                s_wnum[tid]  = num;
+                s_wden[tid]  = den;
             }
         }
+        __syncthreads();
+        if (tid < n_w) {
+            const uint32_t b = b_base + tid;
+            const uint32_t base = tid * 6u;
+            uint32_t best_sc = 0u, best_w0 = 0u, best_w1 = 0u;
+            float best_loss = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
+            if (s_bam[b] > 0.0f) {
+                best_sc = s_cands[b * 6u];
+                #pragma unroll
+                for (uint32_t ci = 0u; ci < 6u; ++ci) {
+                    const uint32_t sc = s_wsc[base + ci];
+                    if (sc == 0u) continue;
+                    const float l = s_wloss[base + ci];
+                    if (l < best_loss * 0.9999f || (l <= best_loss * 1.0001f && sc < best_sc)) {
+                        best_loss = l;
+                        best_sc   = sc;
+                        best_w0   = s_ww0[base + ci];
+                        best_w1   = s_ww1[base + ci];
+                        best_num  = s_wnum[base + ci];
+                        best_den  = s_wden[base + ci];
+                    }
+                }
+            }
+            s_fp8[b] = static_cast<uint8_t>(best_sc);
+            const float sb = kv_fp8_e4m3_pos_to_f32(best_sc);
+            s_red[b]       = sb * best_num;
+            s_red[32u + b] = (sb * sb) * best_den;
+            if (b * 2u + 0u < dat_w) dst[1u + sc_w + b * 2u + 0u] = best_w0;
+            if (b * 2u + 1u < dat_w) dst[1u + sc_w + b * 2u + 1u] = best_w1;
+        }
+        __syncthreads();
     }
-    out_sc = static_cast<uint8_t>(best_sc);
-    out_w0 = best_w0;
-    out_w1 = best_w1;
-    const float sb = kv_fp8_e4m3_pos_to_f32(best_sc);
-    out_snum = sb * best_num;
-    out_sden = (sb * sb) * best_den;
+    if (tid == 0u) {
+        float tot_num = 0.0f, tot_den = 0.0f;
+        for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
+        if (tot_den > 0.0f && tot_num > 0.0f) dst[0] = __float_as_uint(tot_num / tot_den);
+    }
 }
 
 __global__ void __launch_bounds__(64)
@@ -3383,7 +3493,10 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
     const bool is_v = (hh >= n_q_heads + n_kv_heads);
     const uint32_t kvh = is_v ? (hh - n_q_heads - n_kv_heads) : (hh - n_q_heads);
     const float* src = (is_v ? V_src : K_src) + (static_cast<std::size_t>(tok) * n_kv_heads + kvh) * head_dim;
-    const bool use_x05 = (kv_dtype == 9u && is_v);
+    const uint32_t nv4_soar_mode = kv_dtype >> 8u;
+    kv_dtype &= 0xFFu;
+    const bool use_x05 = (kv_dtype == 9u && is_v) ||
+                         (kv_dtype == 5u && ((nv4_soar_mode == 1u && is_v) || nv4_soar_mode >= 2u));
     const uint32_t eff_dt = (kv_dtype == 9u) ? (is_v ? 5u : 9u) : kv_dtype;
     const uint32_t h_words = kv_head_words_dev(eff_dt, head_dim);
     uint32_t* dst = (is_v ? V_dst : K_dst) + (static_cast<std::size_t>(dst_pos) * n_kv_heads + kvh) * h_words;
@@ -3605,28 +3718,17 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         const uint32_t sc_w   = (n_blks + 3u) >> 2u;
         const uint32_t dat_w  = (((head_dim + 1u) >> 1u) + 3u) >> 2u;
         const float inv_head_6 = (head_scale > 0.0f) ? (1.0f / (6.0f * head_scale)) : 0.0f;
-        if (tid < n_blks) {
-            const uint32_t d0 = tid << 4u;
-            const uint32_t d1 = min(d0 + 16u, head_dim);
-            float bam = 0.0f;
-            for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_head[d]));
-            if (use_x05) {
-                uint8_t bsc; uint32_t bw0, bw1; float snum, sden;
-                kv_nvfp4_soar_ls_block_dev(s_head, d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
-                s_fp8[tid] = bsc;
-                s_red[tid] = snum;
-                s_red[32u + tid] = sden;
-                if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = bw0;
-                if (tid * 2u + 1u < dat_w) dst[1u + sc_w + tid * 2u + 1u] = bw1;
-            } else {
+        if (use_x05) {
+            kv_nvfp4_soar_ls_cta_dev(s_head, head_dim, head_scale, tid, dst, sc_w, dat_w, s_fp8, s_red);
+        } else {
+            if (tid < n_blks) {
+                const uint32_t d0 = tid << 4u;
+                const uint32_t d1 = min(d0 + 16u, head_dim);
+                float bam = 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_head[d]));
                 s_fp8[tid] = static_cast<uint8_t>(head_scale > 0.0f ? kv_f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u);
             }
-        }
-        __syncthreads();
-        if (use_x05 && tid == 0u && head_scale > 0.0f) {
-            float tot_num = 0.0f, tot_den = 0.0f;
-            for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
-            if (tot_den > 0.0f && tot_num > 0.0f) dst[0] = __float_as_uint(tot_num / tot_den);
+            __syncthreads();
         }
         for (uint32_t w = tid; w < sc_w; w += 64u) {
             uint32_t pk = 0u;
@@ -3691,7 +3793,10 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
     const float* src = (is_v == 0u ? KSrc : VSrc) + static_cast<std::size_t>(head_lin) * head_dim;
     const uint32_t t = head_lin / n_kv_heads;
     const uint32_t h = head_lin % n_kv_heads;
-    const bool use_x05 = (kv_dtype == 9u && is_v != 0u);
+    const uint32_t nv4_soar_mode = kv_dtype >> 8u;
+    kv_dtype &= 0xFFu;
+    const bool use_x05 = (kv_dtype == 9u && is_v != 0u) ||
+                         (kv_dtype == 5u && ((nv4_soar_mode == 1u && is_v != 0u) || nv4_soar_mode >= 2u));
     const uint32_t eff_dt = (kv_dtype == 9u) ? ((is_v == 0u) ? 9u : 5u) : kv_dtype;
     const uint32_t h_words = kv_head_words_dev(eff_dt, head_dim);
     const uint32_t base_pos = d_pos ? *d_pos : dst_pos_offset;
@@ -3861,28 +3966,17 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
         const float inv_head_6 = (head_scale > 0.0f) ? (1.0f / (6.0f * head_scale)) : 0.0f;
 
         __shared__ uint8_t s_fp8[32];  // up to head_dim = 512 (32 blocks of 16)
-        if (tid < n_blks) {
-            const uint32_t d0 = tid << 4u;
-            const uint32_t d1 = min(d0 + 16u, head_dim);
-            float bam = 0.0f;
-            for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_vec[d]));
-            if (use_x05) {
-                uint8_t bsc; uint32_t bw0, bw1; float snum, sden;
-                kv_nvfp4_soar_ls_block_dev(s_vec, d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
-                s_fp8[tid] = bsc;
-                s_red[tid] = snum;
-                s_red[32u + tid] = sden;
-                if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = bw0;
-                if (tid * 2u + 1u < dat_w) dst[1u + sc_w + tid * 2u + 1u] = bw1;
-            } else {
+        if (use_x05) {
+            kv_nvfp4_soar_ls_cta_dev(s_vec, head_dim, head_scale, tid, dst, sc_w, dat_w, s_fp8, s_red);
+        } else {
+            if (tid < n_blks) {
+                const uint32_t d0 = tid << 4u;
+                const uint32_t d1 = min(d0 + 16u, head_dim);
+                float bam = 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_vec[d]));
                 s_fp8[tid] = static_cast<uint8_t>(head_scale > 0.0f ? kv_f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u);
             }
-        }
-        __syncthreads();
-        if (use_x05 && tid == 0u && head_scale > 0.0f) {
-            float tot_num = 0.0f, tot_den = 0.0f;
-            for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
-            if (tot_den > 0.0f && tot_num > 0.0f) dst[0] = __float_as_uint(tot_num / tot_den);
+            __syncthreads();
         }
 
         for (uint32_t w = tid; w < sc_w; w += 64u) {
