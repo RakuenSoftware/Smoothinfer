@@ -107,7 +107,10 @@ void main() {
     uint wg_min_kv = (pc.sliding_window > 0u && (pc.causal != 0u ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv) > pc.sliding_window)
                          ? ((pc.causal != 0u ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv) - pc.sliding_window) : 0u;
 
-    uint h_words = (SPEC_KV_F32 != 0u) ? pc.head_dim : kv_head_words(pc.kv_dtype, pc.head_dim);
+    uint k_dt = (pc.kv_dtype == 10u) ? 1u : pc.kv_dtype;
+    uint v_dt = (pc.kv_dtype == 9u || pc.kv_dtype == 10u) ? 5u : pc.kv_dtype;
+    uint h_words_k = (SPEC_KV_F32 != 0u) ? pc.head_dim : kv_head_words(k_dt, pc.head_dim);
+    uint h_words_v = (SPEC_KV_F32 != 0u) ? pc.head_dim : kv_head_words(v_dt, pc.head_dim);
     float m_run = -3.402823466e+38;
     float l_run = 0.0;
 
@@ -115,7 +118,7 @@ void main() {
         uint tile_n = min(4u, wg_max_kv - t0);
         if (SPEC_KV_F32 != 0u) {
             for (uint kt = 0u; kt < tile_n; ++kt) {
-                uint kv_base_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+                uint kv_base_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words_k;
                 for (uint d = tid; d < pc.head_dim; d += wg_n) {
                     s_K[kt][d] = uintBitsToFloat(K[kv_base_w + d]);
                     s_V[kt][d] = uintBitsToFloat(V[kv_base_w + d]);
@@ -123,14 +126,15 @@ void main() {
             }
         } else {
             for (uint kt = 0u; kt < tile_n; ++kt) {
-                uint kv_base_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
-                float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
+                uint kv_base_k = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words_k;
+                uint kv_base_v = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words_v;
+                float k_sc = (k_dt >= 2u && k_dt != 9u) ? uintBitsToFloat(K[kv_base_k]) : 1.0;
                 for (uint d = tid; d < pc.head_dim; d += wg_n) {
-                    s_K[kt][d] = load_k_elem(kv_base_w, d, k_sc);
+                    s_K[kt][d] = load_k_elem(kv_base_k, d, k_sc);
                 }
-                float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
+                float v_sc = (v_dt >= 2u) ? uintBitsToFloat(V[kv_base_v]) : 1.0;
                 for (uint d = tid; d < pc.head_dim; d += wg_n) {
-                    s_V[kt][d] = load_v_elem(kv_base_w, d, v_sc);
+                    s_V[kt][d] = load_v_elem(kv_base_v, d, v_sc);
                 }
             }
         }

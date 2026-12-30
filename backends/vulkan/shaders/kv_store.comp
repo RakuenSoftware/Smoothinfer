@@ -46,18 +46,18 @@ void main() {
     uint t = head_lin / pc.n_kv_heads;
     uint h = head_lin % pc.n_kv_heads;
     uint src_base = head_lin * pc.head_dim;
-    uint eff_dt  = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : pc.kv_dtype;
+    uint eff_dt  = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : ((pc.kv_dtype == 10u) ? (is_v ? 5u : 1u) : pc.kv_dtype);
     uint h_words = kv_head_words(eff_dt, pc.head_dim);
     uint dst_base = ((pc.dst_pos_offset + t) * pc.n_kv_heads + h) * h_words;
 
-    if (pc.kv_dtype == 0u) {
+    if (eff_dt == 0u) {
         for (uint d = tid; d < pc.head_dim; d += 32u) {
             write_dst(is_v, dst_base + d, floatBitsToUint(read_src(is_v, src_base + d)));
         }
         return;
     }
 
-    if (pc.kv_dtype == 1u) {
+    if (eff_dt == 1u) {
         uint half_d = pc.head_dim >> 1u;
         for (uint w = tid; w < half_d; w += 32u) {
             float v0 = read_src(is_v, src_base + (w << 1u));

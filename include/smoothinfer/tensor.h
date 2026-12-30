@@ -165,18 +165,20 @@ inline constexpr std::size_t dtype_nbytes(DType dt, std::size_t numel) noexcept 
 //   FP8:   FP8 E4M3FN with per-head FP32 scale (4 + aligned(hd) bytes, ~3.9x savings, direct FP8/INT8 TC!)
 //   MXFP8: OCP MXFP8 E4M3FN with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd), ~3.9x savings)
 //   MXFP4: OCP MXFP4 E2M1 with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd/2), ~7.5x savings)
-//   Q8_NVFP4: Mixed KV (PR #147): planar FP16-per-32 Q8_0 K (136 B @ d=128) + NVFP4 X05/SOAR-LS V (76 B @ d=128) = 212 B/head/tok
+//   Q8_NVFP4:  Mixed KV (PR #147): planar FP16-per-32 Q8_0 K (136 B @ d=128) + NVFP4 X05/SOAR-LS V (76 B @ d=128) = 212 B/head/tok
+//   F16_NVFP4: Mixed KV (QS4): IEEE FP16 K (256 B @ d=128, zero K quant error) + NVFP4 SOAR-LS v2 V (76 B @ d=128) = 332 B/head/tok
 enum class KVDType : uint32_t {
-    F32      = 0,
-    F16      = 1,
-    I8       = 2,
-    I4R      = 3,
-    I6R      = 4,
-    NVFP4    = 5,
-    FP8      = 6,
-    MXFP8    = 7,
-    MXFP4    = 8,
-    Q8_NVFP4 = 9,
+    F32       = 0,
+    F16       = 1,
+    I8        = 2,
+    I4R       = 3,
+    I6R       = 4,
+    NVFP4     = 5,
+    FP8       = 6,
+    MXFP8     = 7,
+    MXFP4     = 8,
+    Q8_NVFP4  = 9,
+    F16_NVFP4 = 10,
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -190,7 +192,8 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::FP8:      return "fp8";
         case KVDType::MXFP8:    return "mxfp8";
         case KVDType::MXFP4:    return "mxfp4";
-        case KVDType::Q8_NVFP4: return "q8-nvfp4";
+        case KVDType::Q8_NVFP4:  return "q8-nvfp4";
+        case KVDType::F16_NVFP4: return "f16-nvfp4";
     }
     return "unknown";
 }
@@ -214,25 +217,26 @@ inline uint32_t w8a8_scale_policy_id(W8A8ActMode mode, float static_scale) noexc
 
 inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
     return dt == KVDType::NVFP4 || dt == KVDType::FP8 || dt == KVDType::MXFP8 ||
-           dt == KVDType::MXFP4 || dt == KVDType::Q8_NVFP4;
+           dt == KVDType::MXFP4 || dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4;
 }
 
 inline constexpr KVDType kv_k_dtype(KVDType dt) noexcept {
-    return dt; // Q8_NVFP4 uses its own planar FP16-per-32 Q8_0 key layout (136 B @ d=128)
+    return (dt == KVDType::F16_NVFP4) ? KVDType::F16 : dt;
 }
 
 inline constexpr KVDType kv_v_dtype(KVDType dt) noexcept {
-    return (dt == KVDType::Q8_NVFP4) ? KVDType::NVFP4 : dt;
+    return (dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) ? KVDType::NVFP4 : dt;
 }
 
 inline constexpr bool kv_dtype_is_mixed(KVDType dt) noexcept {
-    return dt == KVDType::Q8_NVFP4;
+    return dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4;
 }
 
 inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
     switch (dt) {
         case KVDType::F32: return static_cast<std::size_t>(head_dim) * 4u;
-        case KVDType::F16: return static_cast<std::size_t>(head_dim) * 2u;
+        case KVDType::F16:
+        case KVDType::F16_NVFP4: return static_cast<std::size_t>(head_dim) * 2u;
         case KVDType::I8:
         case KVDType::FP8: return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
         case KVDType::Q8_NVFP4: {
@@ -286,7 +290,9 @@ inline constexpr uint32_t kKVLayoutVersionLegacy = 1u;
 inline constexpr uint32_t kKVLayoutVersionQ8Nvfp4PlanarF16 = 2u;
 
 inline constexpr uint32_t kv_dtype_layout_version(KVDType dt) noexcept {
-    return (dt == KVDType::Q8_NVFP4) ? kKVLayoutVersionQ8Nvfp4PlanarF16 : kKVLayoutVersionLegacy;
+    return (dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4)
+               ? kKVLayoutVersionQ8Nvfp4PlanarF16
+               : kKVLayoutVersionLegacy;
 }
 
 struct KVBinaryLayoutDescriptor {

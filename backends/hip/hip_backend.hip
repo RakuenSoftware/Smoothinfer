@@ -2060,7 +2060,7 @@ public:
             if (capturing_graph_ || span >= 1u) {
                 const uint32_t gqa = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
                 const bool can_gqa = (gqa >= 1u && gqa <= 16u && (p.seq_q == 1u || p.causal) &&
-                                      (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 9u)) &&
+                                      (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 10u)) &&
                                       (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u));
                 const uint32_t max_sp = (can_gqa && p.seq_q == 1u && !capturing_graph_ && span >= 4096u)
                                       ? ((p.n_kv_heads > 4u) ? 16u : 32u)
@@ -2134,7 +2134,8 @@ public:
                         else if (kv_dt == 6u) launch_gqa.template operator()<HD_V, 6u>();
                         else if (kv_dt == 7u) launch_gqa.template operator()<HD_V, 7u>();
                         else if (kv_dt == 8u) launch_gqa.template operator()<HD_V, 8u>();
-                        else                  launch_gqa.template operator()<HD_V, 9u>();
+                        else if (kv_dt == 9u) launch_gqa.template operator()<HD_V, 9u>();
+                        else                  launch_gqa.template operator()<HD_V, 10u>();
                     };
                     if (p.head_dim == 64u) disp_dt.template operator()<64u>();
                     else if (p.head_dim == 128u) disp_dt.template operator()<128u>();

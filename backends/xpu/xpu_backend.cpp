@@ -278,7 +278,7 @@ inline int32_t xpu_dp4a_s8(uint32_t w, uint32_t a, int32_t acc) noexcept {
 
 inline uint32_t kv_stride_words_xpu(uint32_t kv_dt, uint32_t hd) noexcept {
     if (kv_dt == 0u) return hd;
-    if (kv_dt == 1u) return (hd + 1u) >> 1;
+    if (kv_dt == 1u || kv_dt == 10u) return (hd + 1u) >> 1;
     if (kv_dt == 2u || kv_dt == 6u) return 1u + ((hd + 3u) >> 2);
     if (kv_dt == 3u) return 1u + ((hd + 7u) >> 3);
     if (kv_dt == 4u) return 1u + ((hd + 7u) >> 3) + ((hd + 15u) >> 4);
@@ -782,8 +782,8 @@ public:
         q_.parallel_for(sycl::range<2>(total_heads, 2), [=](sycl::id<2> id) {
             const uint32_t gh = static_cast<uint32_t>(id[0]);
             const uint32_t is_v = static_cast<uint32_t>(id[1]);
-            const bool use_x05 = (kv_dt == 9u && is_v != 0u);
-            const uint32_t eff_dt = (kv_dt == 9u) ? (is_v ? 5u : 9u) : kv_dt;
+            const bool use_x05 = ((kv_dt == 9u || kv_dt == 10u) && is_v != 0u);
+            const uint32_t eff_dt = (kv_dt == 9u) ? (is_v ? 5u : 9u) : ((kv_dt == 10u) ? (is_v ? 5u : 1u) : kv_dt);
             const uint32_t stride_w = kv_stride_words_xpu(eff_dt, hd);
             const uint32_t t = gh / n_kvh;
             const uint32_t h = gh % n_kvh;
@@ -2394,12 +2394,17 @@ public:
                 float m_run = -3.402823466e+38f;
                 float l_run = 0.0f;
                 auto grp = item.get_group();
+                const uint32_t k_dt_fb = (kv_dt == 10u) ? 1u : kv_dt;
+                const uint32_t v_dt_fb = (kv_dt == 9u || kv_dt == 10u) ? 5u : kv_dt;
+                const uint32_t k_sw_fb = kv_stride_words_xpu(k_dt_fb, hd);
+                const uint32_t v_sw_fb = kv_stride_words_xpu(v_dt_fb, hd);
                 for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                    const uint32_t kv_base_w = (tk * p.n_kv_heads + kvh) * stride_w;
+                    const uint32_t kv_base_k = (tk * p.n_kv_heads + kvh) * k_sw_fb;
+                    const uint32_t kv_base_v = (tk * p.n_kv_heads + kvh) * v_sw_fb;
                     float partial = 0.0f;
                     for (uint32_t s = 0; s < steps; ++s) {
                         const uint32_t d = lid + s * kWg;
-                        if (d < cap) partial += q_reg[s] * kv_load_elem_xpu(kp, kv_base_w, d, cap, kv_dt);
+                        if (d < cap) partial += q_reg[s] * kv_load_elem_xpu(kp, kv_base_k, d, cap, k_dt_fb);
                     }
                     const float dot = sycl::reduce_over_group(grp, partial, sycl::plus<float>{});
                     float score = dot * scale;
@@ -2410,7 +2415,7 @@ public:
                     l_run = l_run * alpha_w + pv;
                     for (uint32_t s = 0; s < steps; ++s) {
                         const uint32_t d = lid + s * kWg;
-                        if (d < cap) o_reg[s] = o_reg[s] * alpha_w + pv * kv_load_elem_xpu(vp, kv_base_w, d, cap, kv_dt);
+                        if (d < cap) o_reg[s] = o_reg[s] * alpha_w + pv * kv_load_elem_xpu(vp, kv_base_v, d, cap, v_dt_fb);
                     }
                     m_run = m_new;
                 }

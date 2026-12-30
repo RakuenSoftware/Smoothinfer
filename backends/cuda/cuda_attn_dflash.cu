@@ -104,7 +104,7 @@ Status CudaDevice::op_qk_norm_rope_kv_store(Stream&, Buffer& q,
     q8_preq_invalidate(q);
     const uint32_t dt = static_cast<uint32_t>(kv_dtype);
     if (p.tokens == 0u || p.head_dim == 0u || p.head_dim > 512u || (p.head_dim & 1u) != 0u ||
-        (dt != 0u && dt != 1u && dt != 2u && (dt < 5u || dt > 9u))) {
+        (dt != 0u && dt != 1u && dt != 2u && (dt < 5u || dt > 10u))) {
         return Status::unimplemented("cuda op_qk_norm_rope_kv_store: unsupported kv_dtype/head_dim");
     }
     cudaSetDevice(dev_id_);
@@ -391,7 +391,7 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
     const bool use_gqa_fast = (p.seq_q == 1u || p.causal) &&
         (gqa >= 1u && gqa <= 16u && (p.n_heads % p.n_kv_heads == 0u)) &&
         (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
-        (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 9u));
+        (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 10u));
 
     if (use_gqa_fast) {
         // Saturate all SMs without excessive empty splits in CUDA Graphs (sliding window <= 2048 -> 32 splits max!)
@@ -434,6 +434,7 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
             else if (kv_dt == 7u) launch_gqa.template operator()<HD_V, 7u>();
             else if (kv_dt == 8u) launch_gqa.template operator()<HD_V, 8u>();
             else if (kv_dt == 9u) launch_gqa.template operator()<HD_V, 9u>();
+            else if (kv_dt == 10u) launch_gqa.template operator()<HD_V, 10u>();
             else if (kv_dt == 1u) launch_gqa.template operator()<HD_V, 1u>();
             else                  launch_gqa.template operator()<HD_V, 0u>();
         };
@@ -514,7 +515,7 @@ bool CudaDevice::try_attention_prefill_hd512(const Buffer& q, const Buffer& k, c
                                              float scale, uint32_t kv_dt, Status& out_st) {
     constexpr std::size_t kDynSmem512 = 2u * 32u * (512u + 8u) * sizeof(half);
     if (!has_int8_mma_ || kDynSmem512 > max_optin_smem_ || p.seq_q < 8u || p.head_dim != 512u ||
-        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u) ||
+        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 10u) ||
         p.n_kv_heads == 0u || (p.n_heads % p.n_kv_heads != 0u)) {
         return false;
     }
@@ -542,7 +543,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
                                           float scale, uint32_t kv_dt, Status& out_st) {
     // All FA2/WMMA prefill attention kernels use sm_80+ mma.sync.aligned -> gate on has_int8_mma_ & opt-in smem!
     if (!has_int8_mma_ || p.seq_q < 8u ||
-        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 9u)) ||
+        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 10u)) ||
         !(p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u)) {
         return false;
     }
@@ -656,8 +657,8 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         return true;
     }
 
-    // Paths 2-4 (FP16 TC / WMMA) only handle F32/F16/I8 KV with HD <= 256 (never FP16-dequant FP4/FP8/Q8_NVFP4!).
-    if (kv_dt > 2u || p.head_dim > 256u) return false;
+    // Paths 2-4 (FP16 TC / WMMA) handle F32/F16/I8 and mixed F16_NVFP4 (10) with HD <= 256.
+    if ((kv_dt > 2u && kv_dt != 10u) || p.head_dim > 256u) return false;
 
     // 2. FP16 Tensor Core BR128 FA2 prefill:
     const std::size_t br128_smem_req = (128u + 32u) * (p.head_dim + 8u) * sizeof(half);

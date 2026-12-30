@@ -104,7 +104,7 @@ void main() {
     bool is_v = (hh >= pc.n_q_heads + pc.n_kv_heads);
     uint kvh  = is_v ? (hh - pc.n_q_heads - pc.n_kv_heads) : (hh - pc.n_q_heads);
     uint src_base = (tok * pc.n_kv_heads + kvh) * pc.head_dim;
-    uint eff_dt   = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : pc.kv_dtype;
+    uint eff_dt   = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : ((pc.kv_dtype == 10u) ? (is_v ? 5u : 1u) : pc.kv_dtype);
     uint h_words  = kv_head_words(eff_dt, pc.head_dim);
     uint dst_base = (dst_pos * pc.n_kv_heads + kvh) * h_words;
 
@@ -156,11 +156,11 @@ void main() {
         barrier();
     }
 
-    if (pc.kv_dtype == 0u) {
+    if (eff_dt == 0u) {
         for (uint d = tid; d < pc.head_dim; d += 32u) write_dst(is_v, dst_base + d, floatBitsToUint(s_vec[d]));
         return;
     }
-    if (pc.kv_dtype == 1u) {
+    if (eff_dt == 1u) {
         uint half_hd = pc.head_dim >> 1u;
         for (uint i = tid; i < half_hd; i += 32u) {
             write_dst(is_v, dst_base + i, pack_f16_rne(vec2(s_vec[2u * i], s_vec[2u * i + 1u])));

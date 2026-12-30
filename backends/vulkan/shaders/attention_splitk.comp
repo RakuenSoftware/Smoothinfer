@@ -77,19 +77,23 @@ void main() {
         }
     }
 
-    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
+    uint k_dt = (pc.kv_dtype == 10u) ? 1u : pc.kv_dtype;
+    uint v_dt = (pc.kv_dtype == 9u || pc.kv_dtype == 10u) ? 5u : pc.kv_dtype;
+    uint h_words_k = kv_head_words(k_dt, pc.head_dim);
+    uint h_words_v = kv_head_words(v_dt, pc.head_dim);
     float m_run = -3.402823466e+38;
     float l_run = 0.0;
 
     for (uint tk = k_start; tk < k_end; ++tk) {
-        uint kv_base_w = (tk * pc.n_kv_heads + kv_h) * h_words;
-        float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
+        uint kv_base_k = (tk * pc.n_kv_heads + kv_h) * h_words_k;
+        uint kv_base_v = (tk * pc.n_kv_heads + kv_h) * h_words_v;
+        float k_sc = (k_dt >= 2u && k_dt != 9u) ? uintBitsToFloat(K[kv_base_k]) : 1.0;
 
         float partial = 0.0;
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
-                partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
+                partial = fma(q_reg[s], load_k_elem(kv_base_k, d, k_sc), partial);
             }
         }
 
@@ -103,11 +107,11 @@ void main() {
         float p = exp(score - m_new);
 
         l_run = fma(l_run, alpha, p);
-        float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
+        float v_sc = (v_dt >= 2u) ? uintBitsToFloat(V[kv_base_v]) : 1.0;
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
-                o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
+                o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_v, d, v_sc));
             }
         }
         m_run = m_new;

@@ -1152,7 +1152,7 @@ public:
                 float w_max = sinkp ? sinkp[static_cast<std::size_t>(tq) * nh + h] : -3.402823466e+38f;
                 float w_sum = sinkp ? 1.0f : 0.0f;
 
-                const bool is_fp_micro = kv_dtype_is_fp_micro(kv_dtype) && (hd & 15u) == 0u;
+                const bool is_fp_micro = kv_dtype_is_fp_micro(kv_dtype) && kv_dtype != KVDType::F16_NVFP4 && (hd & 15u) == 0u;
                 // Direct zero-FP16/FP32-dequant helper for FP8/MXFP8/MXFP4/NVFP4/Q8_NVFP4 Inkling2 attention
                 auto decode_blk16_s16 = [&](KVDType eff_dt, const uint8_t* ptr, uint32_t b, int16_t out16[16], float& b_sc) {
                     static constexpr int16_t kE2m1[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
@@ -1245,7 +1245,7 @@ public:
                             dot += static_cast<float>(acc) * (q_bsc[b] * k_sc);
                         }
                     } else {
-                        kv_decode_head(kv_dtype, kp_tok, ktmp.data(), hd, true);
+                        kv_decode_k_head(kv_dtype, kp_tok, ktmp.data(), hd, true);
                         for (uint32_t d = 0u; d < hd; ++d) dot += qh[d] * ktmp[d];
                     }
                     float bias = 0.0f;
@@ -1273,7 +1273,7 @@ public:
                             }
                         }
                     } else {
-                        kv_decode_head(kv_dtype, vp_tok, vtmp.data(), hd, true);
+                        kv_decode_v_head(kv_dtype, vp_tok, vtmp.data(), hd, true);
                         for (uint32_t d = 0u; d < hd; ++d) oacc[d] = oacc[d] * alpha + p * vtmp[d];
                     }
                 }

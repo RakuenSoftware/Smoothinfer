@@ -108,7 +108,8 @@ void print_usage() {
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
-        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4 (default: f32)\n"
+        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4 (default: f32)\n"
+        << "  --qs <tier>           Quality/speed preset: qs1 (q8-nvfp4+L1), qs2 (q8-nvfp4+L2), qs3 (q8-nvfp4+L3), qs4 (f16-nvfp4+L3)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
@@ -546,7 +547,32 @@ int main(int argc, char** argv) {
         } else if (arg == "--kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
-                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, or q8-nvfp4)\n";
+                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, or f16-nvfp4)\n";
+                return 2;
+            }
+        } else if ((arg == "--qs" || arg == "--quality-preset") && i + 1 < argc) {
+            const std::string qs = argv[++i];
+            auto set_env_var = [](const char* k, const char* v) {
+#if defined(_WIN32)
+                _putenv_s(k, v);
+#else
+                setenv(k, v, 1);
+#endif
+            };
+            if (qs == "qs1" || qs == "QS1" || qs == "1") {
+                kv_dtype = si::KVDType::Q8_NVFP4;
+                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "1");
+            } else if (qs == "qs2" || qs == "QS2" || qs == "2") {
+                kv_dtype = si::KVDType::Q8_NVFP4;
+                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "2");
+            } else if (qs == "qs3" || qs == "QS3" || qs == "3") {
+                kv_dtype = si::KVDType::Q8_NVFP4;
+                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "3");
+            } else if (qs == "qs4" || qs == "QS4" || qs == "4") {
+                kv_dtype = si::KVDType::F16_NVFP4;
+                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "3");
+            } else {
+                std::cerr << "Invalid --qs '" << qs << "' (expected qs1, qs2, qs3, or qs4)\n";
                 return 2;
             }
         } else if (arg == "--lora" && i + 1 < argc) {
@@ -583,7 +609,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--ref-kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, ref_kv_dtype)) {
-                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, or q8-nvfp4)\n";
+                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, or f16-nvfp4)\n";
                 return 2;
             }
         } else if (arg == "--temp" && i + 1 < argc) {

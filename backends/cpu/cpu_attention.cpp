@@ -2038,7 +2038,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
     // Fast GQA-batched (decode + Split-K across threads) and 8-Q-tiled (prefill) direct-integer AVX-512 path!
     // Unpacks each K and V token ONCE into ZMM int16 registers across up to 8 Q vectors (ZERO FP16/FP32 dequant!).
 #if SI_X86_64
-    if (is_direct_fp_kv && (p.head_dim & 31u) == 0u && span_all > 0u) {
+    if (is_direct_fp_kv && p.kv_dtype != KVDType::F16_NVFP4 && (p.head_dim & 31u) == 0u && span_all > 0u) {
         static const bool has_avx512_fp_kv =
             (__builtin_cpu_init(),
              __builtin_cpu_supports("avx512f") != 0 &&
@@ -2303,17 +2303,19 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                 const uint32_t kv_h = static_cast<uint32_t>(r / span_all);
                 const uint32_t s_i  = static_cast<uint32_t>(r % span_all);
                 const uint32_t tk   = min_kv_all + s_i;
-                const std::size_t src_off = (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
+                const std::size_t kv_lin  = static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h;
+                const std::size_t src_k   = kv_lin * k_stride;
+                const std::size_t src_v   = kv_lin * v_stride;
                 const std::size_t dst_off = r * p.head_dim;
                 if (p.kv_dtype == KVDType::F32) {
-                    std::memcpy(kc_mut + dst_off, k_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                    std::memcpy(kc_mut + dst_off, k_bytes + src_k, static_cast<std::size_t>(p.head_dim) * sizeof(float));
                     if (vc_mut) {
-                        std::memcpy(vc_mut + dst_off, v_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                        std::memcpy(vc_mut + dst_off, v_bytes + src_v, static_cast<std::size_t>(p.head_dim) * sizeof(float));
                     }
                 } else {
-                    kv_decode_head(p.kv_dtype, k_bytes + src_off, kc_mut + dst_off, p.head_dim, false);
+                    kv_decode_k_head(p.kv_dtype, k_bytes + src_k, kc_mut + dst_off, p.head_dim, false);
                     if (vc_mut) {
-                        kv_decode_head(p.kv_dtype, v_bytes + src_off, vc_mut + dst_off, p.head_dim, false);
+                        kv_decode_v_head(p.kv_dtype, v_bytes + src_v, vc_mut + dst_off, p.head_dim, false);
                     }
                 }
             }
@@ -2430,7 +2432,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                  __builtin_cpu_supports("avx512bw") != 0 &&
                  __builtin_cpu_supports("avx512vl") != 0);
 #endif
-            if (is_direct_fp_kv) {
+            if (is_direct_fp_kv && p.kv_dtype != KVDType::F16_NVFP4) {
 #if SI_X86_64
                 if (has_avx512_vnni_kv) {
                     switch (p.kv_dtype) {
@@ -2456,8 +2458,8 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F32) {
                 max_s = attention_scores_f32_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
                                                     min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
-            } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F16) {
-                max_s = attention_scores_f16_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
+            } else if (simd == SimdLevel::Avx512F && (p.kv_dtype == KVDType::F16 || p.kv_dtype == KVDType::F16_NVFP4)) {
+                max_s = attention_scores_f16_avx512(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h,
                                                     min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
             } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::I8) {
                 max_s = attention_scores_i8_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
@@ -2468,8 +2470,8 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             } else if (simd == SimdLevel::Avx2Fma && p.kv_dtype == KVDType::F32) {
                 max_s = attention_scores_f32_avx2(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
                                                   min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
-            } else if (simd == SimdLevel::Avx2Fma && p.kv_dtype == KVDType::F16) {
-                max_s = attention_scores_f16_avx2(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
+            } else if (simd == SimdLevel::Avx2Fma && (p.kv_dtype == KVDType::F16 || p.kv_dtype == KVDType::F16_NVFP4)) {
+                max_s = attention_scores_f16_avx2(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h,
                                                   min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
             } else if (simd == SimdLevel::Avx2Fma && p.kv_dtype == KVDType::I8) {
                 max_s = attention_scores_i8_avx2(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
@@ -2481,12 +2483,12 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 #endif
             {
                 for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
+                    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * k_stride;
                     const float* k_vec = nullptr;
                     if (p.kv_dtype == KVDType::F32) {
                         k_vec = reinterpret_cast<const float*>(kp);
                     } else {
-                        kv_decode_head(p.kv_dtype, kp, kv_tmp.data(), p.head_dim, false);
+                        kv_decode_k_head(p.kv_dtype, kp, kv_tmp.data(), p.head_dim, false);
                         k_vec = kv_tmp.data();
                     }
                     float s = dot_f32(simd, q_vec, k_vec, p.head_dim) * scale;
@@ -2505,7 +2507,8 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 #if SI_X86_64
                 if (has_avx512_vnni_kv) {
                     switch (p.kv_dtype) {
-                        case KVDType::NVFP4:    attention_accum_v_fp_vnni_avx512<KVDType::NVFP4>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::NVFP4:
+                        case KVDType::F16_NVFP4: attention_accum_v_fp_vnni_avx512<KVDType::NVFP4>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                         case KVDType::Q8_NVFP4: attention_accum_v_fp_vnni_avx512<KVDType::Q8_NVFP4>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                         case KVDType::MXFP4:    attention_accum_v_fp_vnni_avx512<KVDType::MXFP4>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                         case KVDType::FP8:      attention_accum_v_fp_vnni_avx512<KVDType::FP8>     (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
@@ -2515,7 +2518,8 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 #endif
                 {
                     switch (p.kv_dtype) {
-                        case KVDType::NVFP4:    attention_accum_v_fp_direct_int<KVDType::NVFP4>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::NVFP4:
+                        case KVDType::F16_NVFP4: attention_accum_v_fp_direct_int<KVDType::NVFP4>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                         case KVDType::Q8_NVFP4: attention_accum_v_fp_direct_int<KVDType::Q8_NVFP4>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                         case KVDType::MXFP4:    attention_accum_v_fp_direct_int<KVDType::MXFP4>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                         case KVDType::FP8:      attention_accum_v_fp_direct_int<KVDType::FP8>     (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;

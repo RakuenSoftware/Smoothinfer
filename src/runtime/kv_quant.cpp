@@ -645,7 +645,7 @@ void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,
 
 void kv_encode_v_heads(KVDType dt, const float* src, uint8_t* dst,
                        uint32_t n_heads, uint32_t head_dim) noexcept {
-    if (dt == KVDType::Q8_NVFP4) {
+    if (dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) {
         kv_encode_nvfp4_heads_x05(src, dst, n_heads, head_dim);
         return;
     }

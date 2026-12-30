@@ -27,6 +27,11 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
     if (s == "mxfp8" || s == "MXFP8" || s == "mx8")  { out = KVDType::MXFP8; return true; }
     if (s == "mxfp4" || s == "MXFP4" || s == "mx4")  { out = KVDType::MXFP4; return true; }
     if (s == "q8-nvfp4" || s == "q8_nvfp4" || s == "Q8_NVFP4" || s == "Q8-NVFP4") { out = KVDType::Q8_NVFP4; return true; }
+    if (s == "f16-nvfp4" || s == "f16_nvfp4" || s == "F16_NVFP4" || s == "F16-NVFP4" ||
+        s == "fp16-nvfp4" || s == "fp16_nvfp4" || s == "FP16_NVFP4" || s == "FP16-NVFP4") {
+        out = KVDType::F16_NVFP4;
+        return true;
+    }
     return false;
 }
 

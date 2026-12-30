@@ -55,7 +55,7 @@ float fp8_e4m3_to_f32(uint v) {
 
 uint kv_head_words(uint dt, uint hd) {
     if (dt == 0u) return hd;
-    if (dt == 1u) return hd >> 1u;
+    if (dt == 1u || dt == 10u) return hd >> 1u;
     if (dt == 2u || dt == 6u) return 1u + ((hd + 3u) >> 2u);
     uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
     if (dt == 3u) return 1u + lo_w;
@@ -403,7 +403,7 @@ void kv_transpose_4x4_u8(uint r0, uint r1, uint r2, uint r3,
 #ifdef SI_VK_KV_ELEM_LOADERS
 float load_k_elem(uint base_w, uint d, float sc) {
     if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
-    if (pc.kv_dtype == 1u) {
+    if (pc.kv_dtype == 1u || pc.kv_dtype == 10u) {
         vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
         return ((d & 1u) == 0u) ? h2.x : h2.y;
     }
@@ -453,7 +453,7 @@ float load_v_elem(uint base_w, uint d, float sc) {
         int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
         return float(q) * sc;
     }
-    if (pc.kv_dtype == 5u) {
+    if (pc.kv_dtype == 5u || pc.kv_dtype == 10u) {
         uint blk  = d >> 4u;
         uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
         uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
@@ -577,8 +577,8 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
 }
 
 bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
-    bool use_x05 = (pc.kv_dtype == 9u && is_v);
-    uint eff_dt = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : pc.kv_dtype;
+    bool use_x05 = ((pc.kv_dtype == 9u || pc.kv_dtype == 10u) && is_v);
+    uint eff_dt = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : ((pc.kv_dtype == 10u) ? (is_v ? 5u : 1u) : pc.kv_dtype);
     if (eff_dt == 9u) {
         // Planar FP16-per-32 Q8_0 key layout: [n_blk32 x uint16 FP16 scales (4B-aligned)][head_dim x int8]
         uint n_blks = (pc.head_dim + 31u) >> 5u;

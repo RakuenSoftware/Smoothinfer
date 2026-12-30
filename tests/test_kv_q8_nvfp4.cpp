@@ -855,6 +855,176 @@ int main() {
                     dev0->info().id.c_str(), dev1->info().id.c_str(), disagg_diff, tp_diff);
     }
 
+    // M8: QS4 Mixed KV (KVDType::F16_NVFP4 = 10: IEEE FP16 K + SOAR-LS v2 NVFP4 V, 332 B/head/tok @ d=128)
+    {
+        si::KVDType parsed = si::KVDType::F32;
+        check(si::parse_kv_dtype("f16-nvfp4", parsed) && parsed == si::KVDType::F16_NVFP4, "M8 parse f16-nvfp4");
+        check(si::parse_kv_dtype("fp16-nvfp4", parsed) && parsed == si::KVDType::F16_NVFP4, "M8 parse fp16-nvfp4");
+        check(std::string(si::kv_dtype_name(si::KVDType::F16_NVFP4)) == "f16-nvfp4", "M8 name f16-nvfp4");
+        check(si::kv_dtype_is_fp_micro(si::KVDType::F16_NVFP4), "M8 f16-nvfp4 is fp_micro");
+        check(si::kv_dtype_is_mixed(si::KVDType::F16_NVFP4), "M8 f16-nvfp4 is mixed");
+        check(si::kv_k_dtype(si::KVDType::F16_NVFP4) == si::KVDType::F16, "M8 k_dtype == F16");
+        check(si::kv_v_dtype(si::KVDType::F16_NVFP4) == si::KVDType::NVFP4, "M8 v_dtype == NVFP4");
+        const std::size_t k128 = si::kv_k_head_stride_bytes(si::KVDType::F16_NVFP4, 128u);
+        const std::size_t v128 = si::kv_v_head_stride_bytes(si::KVDType::F16_NVFP4, 128u);
+        check(k128 == 256u && v128 == 76u && (k128 + v128) == 332u, "M8 exact 332 B/head/tok at d=128");
+
+        std::mt19937 rng8(8888u);
+        std::normal_distribution<float> nd8(0.0f, 0.7f);
+        for (uint32_t hd : {64u, 128u, 256u, 512u}) {
+            const uint32_t nh = 8u, nkv = 2u, seq_kv = 96u;
+            const std::size_t k_str = si::kv_k_head_stride_bytes(si::KVDType::F16_NVFP4, hd);
+            const std::size_t v_str = si::kv_v_head_stride_bytes(si::KVDType::F16_NVFP4, hd);
+            std::vector<float> k_src(seq_kv * nkv * hd), v_src(seq_kv * nkv * hd);
+            for (float& x : k_src) x = nd8(rng8);
+            for (float& x : v_src) x = nd8(rng8);
+            // Inject Gemma4-like sharp K outliers to verify exact FP16 K preservation
+            for (uint32_t t = 0u; t < seq_kv * nkv; ++t) k_src[t * hd + 3u] *= 25.0f;
+
+            auto ck_src = cpu->allocate(k_src.size() * 4u, si::MemDomain::HostPinned);
+            auto cv_src = cpu->allocate(v_src.size() * 4u, si::MemDomain::HostPinned);
+            auto ck_dst = cpu->allocate(seq_kv * nkv * k_str, si::MemDomain::HostPinned);
+            auto cv_dst = cpu->allocate(seq_kv * nkv * v_str, si::MemDomain::HostPinned);
+            std::memcpy((*ck_src)->host_ptr(), k_src.data(), k_src.size() * 4u);
+            std::memcpy((*cv_src)->host_ptr(), v_src.data(), v_src.size() * 4u);
+            check(cpu->op_kv_store(cpu->default_stream(), **ck_src, **cv_src, **ck_dst, **cv_dst,
+                                   {.seq_q = seq_kv, .n_kv_heads = nkv, .head_dim = hd,
+                                    .dst_pos_offset = 0u, .kv_dtype = si::KVDType::F16_NVFP4}).is_ok(),
+                  "M8 cpu op_kv_store f16-nvfp4");
+            std::vector<uint8_t> k_cpu_enc(seq_kv * nkv * k_str), v_cpu_enc(seq_kv * nkv * v_str);
+            std::memcpy(k_cpu_enc.data(), (*ck_dst)->host_ptr(), k_cpu_enc.size());
+            std::memcpy(v_cpu_enc.data(), (*cv_dst)->host_ptr(), v_cpu_enc.size());
+
+            struct Case { uint32_t sq; float scale; const char* tag; };
+            const Case cases[] = {
+                {1u,  1.0f / std::sqrt(static_cast<float>(hd)), "dec"},
+                {12u, 1.0f / std::sqrt(static_cast<float>(hd)), "mq12"},
+                {65u, 1.0f / std::sqrt(static_cast<float>(hd)), "pre65"},
+                {16u, 1.0f, "unscaled"},
+                {65u, 1.0f, "pre65_unscaled"},
+            };
+            for (const auto& cs : cases) {
+                std::vector<float> q_in(cs.sq * nh * hd);
+                for (float& x : q_in) x = nd8(rng8) * 0.35f;
+                auto cq = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                auto co = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                std::memcpy((*cq)->host_ptr(), q_in.data(), q_in.size() * 4u);
+                si::AttentionParams ap{
+                    .seq_q = cs.sq, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkv,
+                    .head_dim = hd, .pos_offset = (cs.sq == 1u) ? (seq_kv - 1u) : 0u,
+                    .scale = cs.scale, .causal = true, .kv_dtype = si::KVDType::F16_NVFP4,
+                };
+                check(cpu->op_attention(cpu->default_stream(), **cq, **ck_dst, **cv_dst, **co, ap).is_ok(),
+                      "M8 cpu attn f16-nvfp4");
+                std::vector<float> ref_o(q_in.size());
+                std::memcpy(ref_o.data(), (*co)->host_ptr(), ref_o.size() * 4u);
+
+                for (auto* gpu : gpus) {
+                    auto gks = gpu->allocate(k_src.size() * 4u, si::MemDomain::DeviceLocal);
+                    auto gvs = gpu->allocate(v_src.size() * 4u, si::MemDomain::DeviceLocal);
+                    auto gk  = gpu->allocate(k_cpu_enc.size(), si::MemDomain::DeviceLocal);
+                    auto gv  = gpu->allocate(v_cpu_enc.size(), si::MemDomain::DeviceLocal);
+                    auto gq  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                    auto go  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                    check(gks && gvs && gk && gv && gq && go, "M8 gpu alloc");
+                    check(gpu->copy_to_device(**gks, 0, k_src.data(), k_src.size() * 4u).is_ok(), "M8 h2d k_src");
+                    check(gpu->copy_to_device(**gvs, 0, v_src.data(), v_src.size() * 4u).is_ok(), "M8 h2d v_src");
+                    check(gpu->op_kv_store(gpu->default_stream(), **gks, **gvs, **gk, **gv,
+                                           {.seq_q = seq_kv, .n_kv_heads = nkv, .head_dim = hd,
+                                            .dst_pos_offset = 0u, .kv_dtype = si::KVDType::F16_NVFP4}).is_ok(),
+                          "M8 gpu op_kv_store f16-nvfp4");
+                    if (cs.sq == 1u) {
+                        std::vector<uint8_t> k_gpu_enc(k_cpu_enc.size()), v_gpu_enc(v_cpu_enc.size());
+                        check(gpu->copy_from_device(k_gpu_enc.data(), **gk, 0, k_gpu_enc.size()).is_ok(), "M8 d2h k");
+                        check(gpu->copy_from_device(v_gpu_enc.data(), **gv, 0, v_gpu_enc.size()).is_ok(), "M8 d2h v");
+                        check(k_gpu_enc == k_cpu_enc, "M8 gpu vs cpu f16-nvfp4 K bit-exact");
+                        // Check exact FP8 micro-scales + FP4 nibbles match (head_scale float may differ by <=2 ULP from parallel reduction)
+                        const uint32_t n_heads_v = seq_kv * nkv;
+                        uint32_t bad_v_payload = 0u;
+                        float max_hs_rel = 0.0f;
+                        for (uint32_t hi = 0u; hi < n_heads_v; ++hi) {
+                            const uint8_t* pc = v_cpu_enc.data() + hi * v_str;
+                            const uint8_t* pg = v_gpu_enc.data() + hi * v_str;
+                            float hsc = 0.0f, hsg = 0.0f;
+                            std::memcpy(&hsc, pc, 4u);
+                            std::memcpy(&hsg, pg, 4u);
+                            const float rel = std::fabs(hsc - hsg) / std::max(1e-12f, std::fabs(hsc));
+                            if (rel > max_hs_rel) max_hs_rel = rel;
+                            if (std::memcmp(pc + 4u, pg + 4u, v_str - 4u) != 0) ++bad_v_payload;
+                        }
+                        if (bad_v_payload > 0u || max_hs_rel > 1e-5f) {
+                            std::fprintf(stderr, "  [M8 V DIFF] %s HD=%u bad_payload=%u/%u max_hs_rel=%.3e\n",
+                                         gpu->info().id.c_str(), hd, bad_v_payload, n_heads_v, max_hs_rel);
+                        }
+                        check(bad_v_payload == 0u && max_hs_rel <= 1e-5f, "M8 gpu vs cpu f16-nvfp4 V micro-scales+nibbles bit-exact");
+                    }
+                    check(gpu->copy_to_device(**gq, 0, q_in.data(), q_in.size() * 4u).is_ok(), "M8 h2d q");
+                    check(gpu->op_attention(gpu->default_stream(), **gq, **gk, **gv, **go, ap).is_ok(),
+                          "M8 gpu attn f16-nvfp4");
+                    check(gpu->synchronize().is_ok(), "M8 gpu sync");
+                    std::vector<float> got_o(q_in.size());
+                    check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "M8 d2h o");
+                    const float diff = max_abs_diff(ref_o, got_o);
+                    if (cs.sq == 1u || cs.sq == 65u || cs.scale > 0.5f) {
+                        std::printf("  [M8]    %-9s HD=%-3u %-14s max_diff=%.6f\n",
+                                    gpu->info().id.c_str(), hd, cs.tag, diff);
+                    }
+                    const float tol = (cs.scale > 0.5f) ? 0.020f : 0.010f;
+                    if (diff > tol) {
+                        std::fprintf(stderr, "  [M8 MISMATCH] %s HD=%u %s diff=%.6f > %.6f\n",
+                                     gpu->info().id.c_str(), hd, cs.tag, diff, tol);
+                        ++g_fail;
+                    }
+                }
+            }
+        }
+
+        // M8 PagedKVCache copy_from bit-exact round-trip (exact 332 B/head/tok: 256 B K + 76 B V)
+        si::ModelConfig cfg8;
+        cfg8.num_layers = 2u; cfg8.num_heads = 8u; cfg8.num_kv_heads = 2u;
+        cfg8.head_dim = 128u; cfg8.hidden_size = 1024u; cfg8.intermediate_size = 2048u;
+        cfg8.vocab_size = 256u;
+        si::Device* dst_dev8 = gpus.empty() ? cpu : gpus[0];
+        si::PlacementPlan p8a, p8b;
+        p8a.layers.resize(2u);
+        p8b.layers.resize(2u);
+        for (uint32_t l = 0u; l < 2u; ++l) {
+            p8a.layers[l].attn_device = cpu;
+            p8a.layers[l].ffn_device  = cpu;
+            p8b.layers[l].attn_device = dst_dev8;
+            p8b.layers[l].ffn_device  = dst_dev8;
+        }
+        si::PagedKVCache kv8a, kv8b;
+        check(kv8a.init(cfg8, p8a, 64u, si::KVDType::F16_NVFP4).is_ok(), "M8 kv8a init");
+        check(kv8b.init(cfg8, p8b, 64u, si::KVDType::F16_NVFP4).is_ok(), "M8 kv8b init");
+        check(kv8a.total_kv_bytes() == 2ull * 64ull * 2ull * 332ull, "M8 total_kv_bytes exact 332 B/hd/tok");
+        std::vector<float> k8_in(16u * 2u * 128u), v8_in(16u * 2u * 128u);
+        for (std::size_t i = 0; i < k8_in.size(); ++i) {
+            k8_in[i] = std::sin(static_cast<float>(i) * 0.19f) * 3.0f;
+            v8_in[i] = std::cos(static_cast<float>(i) * 0.23f) * 2.0f;
+        }
+        auto bk8 = cpu->allocate(k8_in.size() * 4u, si::MemDomain::HostPinned);
+        auto bv8 = cpu->allocate(v8_in.size() * 4u, si::MemDomain::HostPinned);
+        std::memcpy((*bk8)->host_ptr(), k8_in.data(), k8_in.size() * 4u);
+        std::memcpy((*bv8)->host_ptr(), v8_in.data(), v8_in.size() * 4u);
+        for (uint32_t l = 0u; l < 2u; ++l) {
+            check(kv8a.append(l, 0u, 16u, **bk8, **bv8).is_ok(), "M8 kv8a append");
+        }
+        kv8a.advance(16u);
+        uint64_t xfer8 = 0u;
+        check(kv8b.copy_from(kv8a, 16u, &xfer8).is_ok(), "M8 copy_from");
+        check(xfer8 == 2ull * 16ull * 2ull * 332ull, "M8 copy_from exact 332 B/hd/tok");
+        const std::size_t kb8 = 16u * 2u * 256u;
+        const std::size_t vb8 = 16u * 2u * 76u;
+        std::vector<uint8_t> k8_got(kb8), v8_got(vb8);
+        check(dst_dev8->copy_from_device(k8_got.data(), kv8b.k_buffer(1), 0, kb8).is_ok(), "M8 read kb");
+        check(dst_dev8->copy_from_device(v8_got.data(), kv8b.v_buffer(1), 0, vb8).is_ok(), "M8 read vb");
+        check(std::memcmp(k8_got.data(), kv8a.k_buffer(1).host_ptr(), kb8) == 0, "M8 K bytes bit-exact");
+        check(std::memcmp(v8_got.data(), kv8a.v_buffer(1).host_ptr(), vb8) == 0, "M8 V bytes bit-exact");
+        std::printf("  [M8] PagedKVCache::copy_from cpu:0 -> %s: %llu bytes bit-identical (332 B/head/tok)\n",
+                    dst_dev8->info().id.c_str(), static_cast<unsigned long long>(xfer8));
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_kv_q8_nvfp4\n");
         return 0;
