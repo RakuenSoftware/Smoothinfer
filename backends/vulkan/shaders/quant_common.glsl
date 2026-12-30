@@ -513,6 +513,10 @@ float wg_max_f32(float v) {
 #ifdef SI_VK_KV_STORE_I8_NVFP4
 shared float s_soar_num[32];
 shared float s_soar_den[32];
+shared uint  s_soar_w0[32];
+shared uint  s_soar_w1[32];
+shared float s_soar_score0;
+shared uint  s_soar_pick1;
 
 void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
                             out uint out_sc, out uint out_w0, out uint out_w1,
@@ -636,28 +640,67 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
         uint sc_w   = (n_blks + 3u) >> 2u;
         uint dat_w  = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
         float inv_head_6 = (head_scale > 0.0) ? (1.0 / (6.0 * head_scale)) : 0.0;
-        if (tid < n_blks) {
+        if (use_x05) {
             uint d0 = tid << 4u;
             uint d1 = min(d0 + 16u, pc.head_dim);
             float bam = 0.0;
-            for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
-            if (use_x05) {
-                uint bsc, bw0, bw1; float snum, sden;
-                kv_nvfp4_soar_ls_block(d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
-                s_fp8[tid] = bsc;
-                s_soar_num[tid] = snum;
-                s_soar_den[tid] = sden;
-                if (tid * 2u + 0u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 0u, bw0);
-                if (tid * 2u + 1u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 1u, bw1);
-            } else {
+            if (tid < n_blks) {
+                for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
+                uint bsc0, bw0_0, bw1_0; float snum0, sden0;
+                kv_nvfp4_soar_ls_block(d0, d1, head_scale, bam, bsc0, bw0_0, bw1_0, snum0, sden0);
+                s_fp8[tid] = bsc0;
+                s_soar_w0[tid] = bw0_0;
+                s_soar_w1[tid] = bw1_0;
+                s_soar_num[tid] = snum0;
+                s_soar_den[tid] = sden0;
+            }
+            barrier();
+            if (tid == 0u) {
+                float tot_num0 = 0.0, tot_den0 = 0.0;
+                for (uint b = 0u; b < n_blks; ++b) { tot_num0 += s_soar_num[b]; tot_den0 += s_soar_den[b]; }
+                s_soar_score0 = (tot_den0 > 0.0 && tot_num0 > 0.0) ? ((tot_num0 * tot_num0) / tot_den0) : 0.0;
+                if (tot_den0 > 0.0 && tot_num0 > 0.0) write_dst(is_v, dst_base, floatBitsToUint(tot_num0 / tot_den0));
+            }
+            barrier();
+            uint bsc1 = 0u, bw0_1 = 0u, bw1_1 = 0u; float snum1 = 0.0, sden1 = 0.0;
+            float head_scale_1 = (amax > 0.0) ? (amax / (4.0 * 448.0)) : 0.0;
+            if (tid < n_blks && head_scale_1 > 0.0) {
+                kv_nvfp4_soar_ls_block(d0, d1, head_scale_1, bam, bsc1, bw0_1, bw1_1, snum1, sden1);
+            }
+            if (tid < n_blks) {
+                s_soar_num[tid] = snum1;
+                s_soar_den[tid] = sden1;
+            }
+            barrier();
+            if (tid == 0u) {
+                float tot_num1 = 0.0, tot_den1 = 0.0;
+                for (uint b = 0u; b < n_blks; ++b) { tot_num1 += s_soar_num[b]; tot_den1 += s_soar_den[b]; }
+                float score1 = (tot_den1 > 0.0 && tot_num1 > 0.0) ? ((tot_num1 * tot_num1) / tot_den1) : 0.0;
+                uint pick = (head_scale_1 > 0.0 && score1 > s_soar_score0 * 1.00001) ? 1u : 0u;
+                s_soar_pick1 = pick;
+                if (pick != 0u) write_dst(is_v, dst_base, floatBitsToUint(tot_num1 / tot_den1));
+            }
+            barrier();
+            if (tid < n_blks) {
+                if (s_soar_pick1 != 0u) {
+                    s_fp8[tid] = bsc1;
+                    if (tid * 2u + 0u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 0u, bw0_1);
+                    if (tid * 2u + 1u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 1u, bw1_1);
+                } else {
+                    if (tid * 2u + 0u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 0u, s_soar_w0[tid]);
+                    if (tid * 2u + 1u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 1u, s_soar_w1[tid]);
+                }
+            }
+            barrier();
+        } else {
+            if (tid < n_blks) {
+                uint d0 = tid << 4u;
+                uint d1 = min(d0 + 16u, pc.head_dim);
+                float bam = 0.0;
+                for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
                 s_fp8[tid] = (head_scale > 0.0) ? f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u;
             }
-        }
-        barrier();
-        if (use_x05 && tid == 0u && head_scale > 0.0) {
-            float tot_num = 0.0, tot_den = 0.0;
-            for (uint b = 0u; b < n_blks; ++b) { tot_num += s_soar_num[b]; tot_den += s_soar_den[b]; }
-            if (tot_den > 0.0 && tot_num > 0.0) write_dst(is_v, dst_base, floatBitsToUint(tot_num / tot_den));
+            barrier();
         }
         for (uint w = tid; w < sc_w; w += 32u) {
             uint pk = 0u;

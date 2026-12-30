@@ -95,8 +95,120 @@ __device__ __forceinline__ void nvfp4_quantize_16_multi(const float v[16], uint8
     float amax = 0.0f;
     #pragma unroll
     for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
-    // L=1 uses full peak-6.0 E2M1 range; L>=2 uses peak-4.0 so |rem - dq| <= 0.50 -> 8*(rem - dq) fits [-4, 4] with the SAME sf_u8!
-    const float sc_raw = (LEVELS == 1u) ? (amax * (1.0f / 6.0f)) : (amax * 0.25f);
+
+    if constexpr (LEVELS == 1u) {
+        // QS1 (W4A4): register-only 4-over-6 + mild-clip + decoupled least-squares UE4M3 scale selection!
+        if (amax == 0.0f) {
+            sf_dst[si::gpu::nvfp4_sf_swizzle_idx(row, k_sf, k_sf_pad)] = 0u;
+            *reinterpret_cast<uint2*>(dst_base + fp4_off) = make_uint2(0u, 0u);
+            return;
+        }
+        const uint8_t cands[3] = {
+            si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f)),
+            si::gpu::nvfp4_f32_to_ue4m3(amax * 0.25f),
+            si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 7.2f)),
+        };
+        uint8_t best_sf = cands[0];
+        float best_err = 3.402823466e+38f;
+        float best_num = 0.0f, best_den = 0.0f;
+        uint32_t best_w0 = 0u, best_w1 = 0u;
+        auto eval_l1 = [&](uint8_t sf_c) {
+            const float sc = si::gpu::nvfp4_ue4m3_to_f32(sf_c);
+            if (sc <= 0.0f) return;
+            const float inv = 1.0f / sc;
+            float err = 0.0f, num = 0.0f, den = 0.0f;
+            uint8_t b[8];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float x0 = v[2 * p + 0], x1 = v[2 * p + 1];
+                float dq0 = 0.0f, dq1 = 0.0f;
+                b[p] = nvfp4_pack_pair_dq(x0 * inv, x1 * inv, dq0, dq1);
+                const float e0 = x0 - dq0 * sc, e1 = x1 - dq1 * sc;
+                err = fmaf(e0, e0, fmaf(e1, e1, err));
+                num = fmaf(x0, dq0, fmaf(x1, dq1, num));
+                den = fmaf(dq0, dq0, fmaf(dq1, dq1, den));
+            }
+            if (err < best_err) {
+                best_err = err; best_sf = sf_c; best_num = num; best_den = den;
+                best_w0 = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
+                          (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
+                best_w1 = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
+                          (static_cast<uint32_t>(b[6]) << 16u) | (static_cast<uint32_t>(b[7]) << 24u);
+            }
+        };
+        eval_l1(cands[0]);
+        if (cands[1] != cands[0]) eval_l1(cands[1]);
+        if (cands[2] != cands[0] && cands[2] != cands[1]) eval_l1(cands[2]);
+        if (best_den > 0.0f) {
+            const uint8_t sf_ls = si::gpu::nvfp4_f32_to_ue4m3(best_num / best_den);
+            if (sf_ls != 0u && sf_ls != cands[0] && sf_ls != cands[1] && sf_ls != cands[2]) {
+                eval_l1(sf_ls);
+            }
+        }
+        sf_dst[si::gpu::nvfp4_sf_swizzle_idx(row, k_sf, k_sf_pad)] = best_sf;
+        *reinterpret_cast<uint2*>(dst_base + fp4_off) = make_uint2(best_w0, best_w1);
+        return;
+    }
+
+    if constexpr (LEVELS == 2u) {
+        // QS2 (W4A8_FP4): exact 2-plane MSE selection over {amax/4, amax/4.75, amax/6, amax/6.75}
+        // Unlocks 1.5x-1.69x finer step (2.25x-2.85x lower MSE) whenever no element falls in (4.75, 5.25)!
+        if (amax == 0.0f) {
+            sf_dst[si::gpu::nvfp4_sf_swizzle_idx(row, k_sf, k_sf_pad)] = 0u;
+            *reinterpret_cast<uint2*>(dst_base + fp4_off) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(dst_base + plane_bytes + fp4_off) = make_uint2(0u, 0u);
+            return;
+        }
+        const uint8_t cands[4] = {
+            si::gpu::nvfp4_f32_to_ue4m3(amax * 0.25f),
+            si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 4.75f)),
+            si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f)),
+            si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 6.75f)),
+        };
+        uint8_t best_sf = cands[0];
+        float best_err = 3.402823466e+38f;
+        uint32_t bw0_0 = 0u, bw1_0 = 0u, bw0_1 = 0u, bw1_1 = 0u;
+        auto eval_l2 = [&](uint8_t sf_c) {
+            const float sc = si::gpu::nvfp4_ue4m3_to_f32(sf_c);
+            if (sc <= 0.0f) return;
+            const float inv = 1.0f / sc;
+            float err = 0.0f;
+            uint8_t b0[8], b1[8];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float x0 = v[2 * p + 0], x1 = v[2 * p + 1];
+                const float r0 = x0 * inv, r1 = x1 * inv;
+                float dq00 = 0.0f, dq01 = 0.0f, dq10 = 0.0f, dq11 = 0.0f;
+                b0[p] = nvfp4_pack_pair_dq(r0, r1, dq00, dq01);
+                b1[p] = nvfp4_pack_pair_dq((r0 - dq00) * 8.0f, (r1 - dq01) * 8.0f, dq10, dq11);
+                const float e0 = x0 - sc * fmaf(dq10, 0.125f, dq00);
+                const float e1 = x1 - sc * fmaf(dq11, 0.125f, dq01);
+                err = fmaf(e0, e0, fmaf(e1, e1, err));
+            }
+            if (err < best_err) {
+                best_err = err; best_sf = sf_c;
+                bw0_0 = static_cast<uint32_t>(b0[0]) | (static_cast<uint32_t>(b0[1]) << 8u) |
+                        (static_cast<uint32_t>(b0[2]) << 16u) | (static_cast<uint32_t>(b0[3]) << 24u);
+                bw1_0 = static_cast<uint32_t>(b0[4]) | (static_cast<uint32_t>(b0[5]) << 8u) |
+                        (static_cast<uint32_t>(b0[6]) << 16u) | (static_cast<uint32_t>(b0[7]) << 24u);
+                bw0_1 = static_cast<uint32_t>(b1[0]) | (static_cast<uint32_t>(b1[1]) << 8u) |
+                        (static_cast<uint32_t>(b1[2]) << 16u) | (static_cast<uint32_t>(b1[3]) << 24u);
+                bw1_1 = static_cast<uint32_t>(b1[4]) | (static_cast<uint32_t>(b1[5]) << 8u) |
+                        (static_cast<uint32_t>(b1[6]) << 16u) | (static_cast<uint32_t>(b1[7]) << 24u);
+            }
+        };
+        eval_l2(cands[0]);
+        if (cands[1] != cands[0]) eval_l2(cands[1]);
+        if (cands[2] != cands[0] && cands[2] != cands[1]) eval_l2(cands[2]);
+        if (cands[3] != cands[0] && cands[3] != cands[1] && cands[3] != cands[2]) eval_l2(cands[3]);
+        sf_dst[si::gpu::nvfp4_sf_swizzle_idx(row, k_sf, k_sf_pad)] = best_sf;
+        *reinterpret_cast<uint2*>(dst_base + fp4_off) = make_uint2(bw0_0, bw1_0);
+        *reinterpret_cast<uint2*>(dst_base + plane_bytes + fp4_off) = make_uint2(bw0_1, bw1_1);
+        return;
+    }
+
+    // L=3 uses peak-4.0 so |rem - dq| <= 0.50 -> 8*(rem - dq) fits [-4, 4] with the SAME sf_u8!
+    const float sc_raw = amax * 0.25f;
     const uint8_t sf_u8 = si::gpu::nvfp4_f32_to_ue4m3(sc_raw);
     const float sc_eff  = si::gpu::nvfp4_ue4m3_to_f32(sf_u8);
     const float inv_sc  = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
@@ -418,8 +530,70 @@ __device__ __forceinline__ void nvfp4_emit_4lane_multi(float4 yv, bool valid, ui
     float amax = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-    const float sc_raw  = (LEVELS == 1u) ? (amax * (1.0f / 6.0f)) : (amax * 0.25f);
-    const uint8_t sf_u8 = si::gpu::nvfp4_f32_to_ue4m3(sc_raw);
+    uint8_t sf_u8 = 0u;
+    if constexpr (LEVELS == 1u) {
+        if (amax > 0.0f) {
+            const uint8_t cands[3] = {
+                si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f)),
+                si::gpu::nvfp4_f32_to_ue4m3(amax * 0.25f),
+                si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 7.2f)),
+            };
+            float best_err = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
+            sf_u8 = cands[0];
+            auto eval_4l1 = [&](uint8_t sf_c) {
+                const float sc = si::gpu::nvfp4_ue4m3_to_f32(sf_c);
+                const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                (void)nvfp4_pack_pair_dq(yv.x * inv, yv.y * inv, d0, d1);
+                (void)nvfp4_pack_pair_dq(yv.z * inv, yv.w * inv, d2, d3);
+                const float e0 = yv.x - d0 * sc, e1 = yv.y - d1 * sc, e2 = yv.z - d2 * sc, e3 = yv.w - d3 * sc;
+                float err = fmaf(e0, e0, fmaf(e1, e1, fmaf(e2, e2, e3 * e3)));
+                float num = fmaf(yv.x, d0, fmaf(yv.y, d1, fmaf(yv.z, d2, yv.w * d3)));
+                float den = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+                err += __shfl_xor_sync(0xFFFFFFFFu, err, 1); err += __shfl_xor_sync(0xFFFFFFFFu, err, 2);
+                num += __shfl_xor_sync(0xFFFFFFFFu, num, 1); num += __shfl_xor_sync(0xFFFFFFFFu, num, 2);
+                den += __shfl_xor_sync(0xFFFFFFFFu, den, 1); den += __shfl_xor_sync(0xFFFFFFFFu, den, 2);
+                if (sc > 0.0f && err < best_err) { best_err = err; sf_u8 = sf_c; best_num = num; best_den = den; }
+            };
+            eval_4l1(cands[0]);
+            eval_4l1(cands[1]);
+            eval_4l1(cands[2]);
+            const uint8_t sf_ls = (best_den > 0.0f) ? si::gpu::nvfp4_f32_to_ue4m3(best_num / best_den) : 0u;
+            eval_4l1(sf_ls);
+        }
+    } else if constexpr (LEVELS == 2u) {
+        if (amax > 0.0f) {
+            const uint8_t cands[4] = {
+                si::gpu::nvfp4_f32_to_ue4m3(amax * 0.25f),
+                si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 4.75f)),
+                si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f)),
+                si::gpu::nvfp4_f32_to_ue4m3(amax * (1.0f / 6.75f)),
+            };
+            float best_err = 3.402823466e+38f;
+            sf_u8 = cands[0];
+            #pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                const float sc = si::gpu::nvfp4_ue4m3_to_f32(cands[ci]);
+                const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                const float r0 = yv.x * inv, r1 = yv.y * inv, r2 = yv.z * inv, r3 = yv.w * inv;
+                float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+                float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+                (void)nvfp4_pack_pair_dq(r0, r1, q0, q1);
+                (void)nvfp4_pack_pair_dq(r2, r3, q2, q3);
+                (void)nvfp4_pack_pair_dq((r0 - q0) * 8.0f, (r1 - q1) * 8.0f, u0, u1);
+                (void)nvfp4_pack_pair_dq((r2 - q2) * 8.0f, (r3 - q3) * 8.0f, u2, u3);
+                const float e0 = yv.x - sc * fmaf(u0, 0.125f, q0);
+                const float e1 = yv.y - sc * fmaf(u1, 0.125f, q1);
+                const float e2 = yv.z - sc * fmaf(u2, 0.125f, q2);
+                const float e3 = yv.w - sc * fmaf(u3, 0.125f, q3);
+                float err = fmaf(e0, e0, fmaf(e1, e1, fmaf(e2, e2, e3 * e3)));
+                err += __shfl_xor_sync(0xFFFFFFFFu, err, 1); err += __shfl_xor_sync(0xFFFFFFFFu, err, 2);
+                if (sc > 0.0f && err < best_err) { best_err = err; sf_u8 = cands[ci]; }
+            }
+        }
+    } else {
+        sf_u8 = si::gpu::nvfp4_f32_to_ue4m3(amax * 0.25f);
+    }
     const float sc_eff  = si::gpu::nvfp4_ue4m3_to_f32(sf_u8);
     const float inv_sc  = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
 

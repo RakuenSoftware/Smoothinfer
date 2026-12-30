@@ -1460,7 +1460,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
     constexpr uint32_t kWordsS  = kIsFpMicro ? (32u * kQWordsS) : kWordsK;
     constexpr uint32_t kWordsSK = (KV_DT == 10u) ? (HD >> 1u) : kWordsS;
     constexpr uint32_t kEffCols = (KV_DT == 6u || KV_DT == 7u) ? 32u : kBlks;
-    constexpr bool kHasHwFast = (KV_DT == 9u || KV_DT == 5u) && ((HD == 64u && !GQA_GT8) || HD == 128u || HD == 256u);
+    constexpr bool kHasHwFast = (KV_DT == 9u || KV_DT == 5u || KV_DT == 10u) && ((HD == 64u && !GQA_GT8) || HD == 128u || HD == 256u);
     union SmemKV {
         struct {
             uint32_t K[kTileK][kWordsSK];
@@ -1597,46 +1597,60 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
             // 15-bit Q (q_hi + q_lo/128) for half-warp lane's kHwEpl dims (accurate even for scale=1.0!)
             constexpr uint32_t kHwEpl1   = GQA_GT8 ? kHwEpl   : 1u;
             constexpr uint32_t kHwWords1 = GQA_GT8 ? kHwWords : 1u;
+            constexpr uint32_t kHwQfSz  = (KV_DT == 10u) ? kHwEpl  : 1u;
+            constexpr uint32_t kHwQf1Sz = (KV_DT == 10u && GQA_GT8) ? kHwEpl : 1u;
+            float hw_qf[kHwQfSz], hw_qf1[kHwQf1Sz];
             uint32_t hw_qh[kHwWords], hw_ql[kHwWords];
             uint32_t hw_qh1[kHwWords1], hw_ql1[kHwWords1];
             float hw_qsc = 0.0f, hw_qsc1 = 0.0f;
-            auto quant_hw_q = [&](uint32_t h_idx, uint32_t* qh_out, uint32_t* ql_out, float& qsc_out) {
-                float q_loc[kHwEpl];
-                float am = 0.0f;
-                const float* qp = Q + q_off + static_cast<std::size_t>(h_idx) * HD + hw_d0;
+            if constexpr (KV_DT == 10u) {
+                const float* qp0 = Q + q_off + static_cast<std::size_t>(h0) * HD + hw_d0;
                 #pragma unroll
-                for (uint32_t e = 0u; e < kHwEpl; ++e) {
-                    const float v = qp[e];
-                    q_loc[e] = v;
-                    am = fmaxf(am, fabsf(v));
-                }
-                qsc_out = am * (1.0f / 127.0f);
-                const float inv = (qsc_out > 0.0f) ? (1.0f / qsc_out) : 0.0f;
-                #pragma unroll
-                for (uint32_t w = 0u; w < kHwWords; ++w) {
-                    uint32_t pk = 0u, pkl = 0u;
+                for (uint32_t e = 0u; e < kHwEpl; ++e) hw_qf[e] = has_h0 ? (qp0[e] * scale_l2) : 0.0f;
+                if constexpr (GQA_GT8) {
+                    const float* qp1 = Q + q_off + static_cast<std::size_t>(h1) * HD + hw_d0;
                     #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const float qs = q_loc[w * 4u + j] * inv;
-                        const int qi = min(127, max(-127, __float2int_rn(qs)));
-                        const int ql = min(127, max(-127, __float2int_rn((qs - static_cast<float>(qi)) * 128.0f)));
-                        pk  |= (static_cast<uint32_t>(qi) & 0xFFu) << (j * 8u);
-                        pkl |= (static_cast<uint32_t>(ql) & 0xFFu) << (j * 8u);
-                    }
-                    qh_out[w] = pk;
-                    ql_out[w] = pkl;
+                    for (uint32_t e = 0u; e < kHwEpl; ++e) hw_qf1[e] = has_h1 ? (qp1[e] * scale_l2) : 0.0f;
                 }
-            };
-            if (has_h0) quant_hw_q(h0, hw_qh, hw_ql, hw_qsc);
-            else {
-                #pragma unroll
-                for (uint32_t w = 0u; w < kHwWords; ++w) { hw_qh[w] = 0u; hw_ql[w] = 0u; }
-            }
-            if constexpr (GQA_GT8) {
-                if (has_h1) quant_hw_q(h1, hw_qh1, hw_ql1, hw_qsc1);
+            } else {
+                auto quant_hw_q = [&](uint32_t h_idx, uint32_t* qh_out, uint32_t* ql_out, float& qsc_out) {
+                    float q_loc[kHwEpl];
+                    float am = 0.0f;
+                    const float* qp = Q + q_off + static_cast<std::size_t>(h_idx) * HD + hw_d0;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < kHwEpl; ++e) {
+                        const float v = qp[e];
+                        q_loc[e] = v;
+                        am = fmaxf(am, fabsf(v));
+                    }
+                    qsc_out = am * (1.0f / 127.0f);
+                    const float inv = (qsc_out > 0.0f) ? (1.0f / qsc_out) : 0.0f;
+                    #pragma unroll
+                    for (uint32_t w = 0u; w < kHwWords; ++w) {
+                        uint32_t pk = 0u, pkl = 0u;
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            const float qs = q_loc[w * 4u + j] * inv;
+                            const int qi = min(127, max(-127, __float2int_rn(qs)));
+                            const int ql = min(127, max(-127, __float2int_rn((qs - static_cast<float>(qi)) * 128.0f)));
+                            pk  |= (static_cast<uint32_t>(qi) & 0xFFu) << (j * 8u);
+                            pkl |= (static_cast<uint32_t>(ql) & 0xFFu) << (j * 8u);
+                        }
+                        qh_out[w] = pk;
+                        ql_out[w] = pkl;
+                    }
+                };
+                if (has_h0) quant_hw_q(h0, hw_qh, hw_ql, hw_qsc);
                 else {
                     #pragma unroll
-                    for (uint32_t w = 0u; w < kHwWords; ++w) { hw_qh1[w] = 0u; hw_ql1[w] = 0u; }
+                    for (uint32_t w = 0u; w < kHwWords; ++w) { hw_qh[w] = 0u; hw_ql[w] = 0u; }
+                }
+                if constexpr (GQA_GT8) {
+                    if (has_h1) quant_hw_q(h1, hw_qh1, hw_ql1, hw_qsc1);
+                    else {
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < kHwWords; ++w) { hw_qh1[w] = 0u; hw_ql1[w] = 0u; }
+                    }
                 }
             }
 
@@ -1655,8 +1669,8 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
             const uint32_t kt_e = split2 ? (kt_b + (kTileK >> 1u)) : kTileK;
 
             // Software-pipelined load staging registers (4 pairs for HD=64 kTileK=64; 2 toks for HD=128/256 kTileK=16)
-            uint32_t k0_sc = 0u, k0_d = 0u, k0_d1 = 0u, v0_hdr = 0u, v0_raw = 0u;
-            uint32_t k1_sc = 0u, k1_d = 0u, k1_d1 = 0u, v1_hdr = 0u, v1_raw = 0u;
+            uint32_t k0_sc = 0u, k0_d = 0u, k0_d1 = 0u, k0_d2 = 0u, k0_d3 = 0u, v0_hdr = 0u, v0_raw = 0u;
+            uint32_t k1_sc = 0u, k1_d = 0u, k1_d1 = 0u, k1_d2 = 0u, k1_d3 = 0u, v1_hdr = 0u, v1_raw = 0u;
             uint32_t k64_sc[4] = {0u, 0u, 0u, 0u}, k64_d[4] = {0u, 0u, 0u, 0u}, v64_raw[4] = {0u, 0u, 0u, 0u};
 
             auto issue_loads = [&](uint32_t tb) {
@@ -1674,6 +1688,21 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         if (lane < 4u) k1_sc = kv_ldg_u32(K + bk1 + lane);
                         k1_d  = kv_ldg_u32(K + bk1 + 4u + lane);
                         k1_d1 = kv_ldg_u32(K + bk1 + 36u + lane);
+                        if (lane < 5u) v1_hdr = kv_ldg_u32(V + bv1 + lane);
+                        v1_raw = kv_ldg_u32(V + bv1 + 5u + lane);
+                    } else if constexpr (KV_DT == 10u) {
+                        const std::size_t bk0 = idx0 * 128u, bv0 = idx0 * 37u;
+                        const std::size_t bk1 = idx1 * 128u, bv1 = idx1 * 37u;
+                        k0_d  = kv_ldg_u32(K + bk0 + lane);
+                        k0_d1 = kv_ldg_u32(K + bk0 + 32u + lane);
+                        k0_d2 = kv_ldg_u32(K + bk0 + 64u + lane);
+                        k0_d3 = kv_ldg_u32(K + bk0 + 96u + lane);
+                        if (lane < 5u) v0_hdr = kv_ldg_u32(V + bv0 + lane);
+                        v0_raw = kv_ldg_u32(V + bv0 + 5u + lane);
+                        k1_d  = kv_ldg_u32(K + bk1 + lane);
+                        k1_d1 = kv_ldg_u32(K + bk1 + 32u + lane);
+                        k1_d2 = kv_ldg_u32(K + bk1 + 64u + lane);
+                        k1_d3 = kv_ldg_u32(K + bk1 + 96u + lane);
                         if (lane < 5u) v1_hdr = kv_ldg_u32(V + bv1 + lane);
                         v1_raw = kv_ldg_u32(V + bv1 + 5u + lane);
                     } else {
@@ -1701,6 +1730,15 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         if (lane < 2u) k1_sc = kv_ldg_u32(K + bk1 + lane);
                         k1_d = kv_ldg_u32(K + bk1 + 2u + lane);
                         if (lane < 19u) v1_raw = kv_ldg_u32(V + bv1 + lane);
+                    } else if constexpr (KV_DT == 10u) {
+                        const std::size_t bk0 = idx0 * 64u, bv0 = idx0 * 19u;
+                        const std::size_t bk1 = idx1 * 64u, bv1 = idx1 * 19u;
+                        k0_d  = kv_ldg_u32(K + bk0 + lane);
+                        k0_d1 = kv_ldg_u32(K + bk0 + 32u + lane);
+                        if (lane < 19u) v0_raw = kv_ldg_u32(V + bv0 + lane);
+                        k1_d  = kv_ldg_u32(K + bk1 + lane);
+                        k1_d1 = kv_ldg_u32(K + bk1 + 32u + lane);
+                        if (lane < 19u) v1_raw = kv_ldg_u32(V + bv1 + lane);
                     } else {
                         if (lane < 19u) {
                             const std::size_t b0 = idx0 * 19u, b1 = idx1 * 19u;
@@ -1708,6 +1746,13 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                             k1_d = kv_ldg_u32(K + b1 + lane); v1_raw = kv_ldg_u32(V + b1 + lane);
                         }
                     }
+                } else if constexpr (KV_DT == 10u) { // HD == 64u, kTileK == 16u: 2 tokens/warp
+                    const std::size_t idx0 = static_cast<std::size_t>(tb + ti0) * n_kv_heads + kv_h;
+                    const std::size_t idx1 = static_cast<std::size_t>(tb + ti1) * n_kv_heads + kv_h;
+                    k0_d = kv_ldg_u32(K + idx0 * 32u + lane);
+                    if (lane < 10u) v0_raw = kv_ldg_u32(V + idx0 * 10u + lane);
+                    k1_d = kv_ldg_u32(K + idx1 * 32u + lane);
+                    if (lane < 10u) v1_raw = kv_ldg_u32(V + idx1 * 10u + lane);
                 } else { // HD == 64u, kTileK == 64u: 2 tokens in parallel per warp x 4 passes = 64 tokens/tile!
                     #pragma unroll
                     for (uint32_t p = 0u; p < 4u; ++p) {
@@ -1756,6 +1801,29 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         };
                         u9_256(ti0, k0_sc, k0_d, k0_d1, v0_hdr, v0_raw);
                         u9_256(ti1, k1_sc, k1_d, k1_d1, v1_hdr, v1_raw);
+                    } else if constexpr (KV_DT == 10u) {
+                        auto u10_256 = [&](uint32_t ti, uint32_t kd0, uint32_t kd1, uint32_t kd2, uint32_t kd3, uint32_t vhdr, uint32_t vd) {
+                            s_K[ti][lane]       = kd0;
+                            s_K[ti][32u + lane] = kd1;
+                            s_K[ti][64u + lane] = kd2;
+                            s_K[ti][96u + lane] = kd3;
+#if defined(__HIPCC__)
+                            const float v_sc = __uint_as_float(__shfl(vhdr, 0, 32)) * 0.5f;
+                            const uint32_t vs_w = __shfl(vhdr, 1u + (lane >> 2u), 32);
+#else
+                            const float v_sc = __uint_as_float(__shfl_sync(0xFFFFFFFFu, vhdr, 0)) * 0.5f;
+                            const uint32_t vs_w = __shfl_sync(0xFFFFFFFFu, vhdr, 1u + (lane >> 2u));
+#endif
+                            if (lane < 16u) {
+                                s_veff[ti][lane] = v_sc * kv_fp8_e4m3_pos_to_f32((vs_w >> ((lane & 3u) * 8u)) & 0xFFu);
+                            }
+                            uint32_t va, vb;
+                            kv_e2m1x8_to_i8x8(vd, va, vb);
+                            s_V[ti][lane * 2u + 0u] = va;
+                            s_V[ti][lane * 2u + 1u] = vb;
+                        };
+                        u10_256(ti0, k0_d, k0_d1, k0_d2, k0_d3, v0_hdr, v0_raw);
+                        u10_256(ti1, k1_d, k1_d1, k1_d2, k1_d3, v1_hdr, v1_raw);
                     } else {
                         auto u5_256 = [&](uint32_t ti, uint32_t khdr, uint32_t kd, uint32_t vhdr, uint32_t vd) {
 #if defined(__HIPCC__)
@@ -1813,6 +1881,33 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         };
                         u9(ti0, k0_sc, k0_d, v0_raw);
                         u9(ti1, k1_sc, k1_d, v1_raw);
+                    } else if constexpr (KV_DT == 10u) {
+                        auto u10 = [&](uint32_t ti, uint32_t kd0, uint32_t kd1, uint32_t vraw) {
+                            s_K[ti][lane]       = kd0;
+                            s_K[ti][32u + lane] = kd1;
+#if defined(__HIPCC__)
+                            const float v_sc = __uint_as_float(__shfl(vraw, 0, 32)) * 0.5f;
+                            const uint32_t sc_w0 = __shfl(vraw, 1, 32);
+                            const uint32_t sc_w1 = __shfl(vraw, 2, 32);
+#else
+                            const float v_sc = __uint_as_float(__shfl_sync(0xFFFFFFFFu, vraw, 0)) * 0.5f;
+                            const uint32_t sc_w0 = __shfl_sync(0xFFFFFFFFu, vraw, 1);
+                            const uint32_t sc_w1 = __shfl_sync(0xFFFFFFFFu, vraw, 2);
+#endif
+                            if (lane < 8u) {
+                                const uint32_t sw = (lane < 4u) ? sc_w0 : sc_w1;
+                                s_veff[ti][lane] = v_sc * kv_fp8_e4m3_pos_to_f32((sw >> ((lane & 3u) * 8u)) & 0xFFu);
+                            }
+                            if (lane >= 3u && lane < 19u) {
+                                uint32_t a, b;
+                                kv_e2m1x8_to_i8x8(vraw, a, b);
+                                const uint32_t wi = lane - 3u;
+                                s_V[ti][wi * 2u + 0u] = a;
+                                s_V[ti][wi * 2u + 1u] = b;
+                            }
+                        };
+                        u10(ti0, k0_d, k0_d1, v0_raw);
+                        u10(ti1, k1_d, k1_d1, v1_raw);
                     } else {
                         auto u5 = [&](uint32_t ti, uint32_t kraw, uint32_t vraw) {
 #if defined(__HIPCC__)
@@ -1844,6 +1939,27 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         u5(ti0, k0_d, v0_raw);
                         u5(ti1, k1_d, v1_raw);
                     }
+                } else if constexpr (KV_DT == 10u) {
+                    auto u10_64 = [&](uint32_t ti, uint32_t kd0, uint32_t vraw) {
+                        s_K[ti][lane] = kd0;
+#if defined(__HIPCC__)
+                        const float v_sc = __uint_as_float(__shfl(vraw, 0, 32)) * 0.5f;
+                        const uint32_t sc_w0 = __shfl(vraw, 1, 32);
+#else
+                        const float v_sc = __uint_as_float(__shfl_sync(0xFFFFFFFFu, vraw, 0)) * 0.5f;
+                        const uint32_t sc_w0 = __shfl_sync(0xFFFFFFFFu, vraw, 1);
+#endif
+                        if (lane < 4u) s_veff[ti][lane] = v_sc * kv_fp8_e4m3_pos_to_f32((sc_w0 >> (lane * 8u)) & 0xFFu);
+                        if (lane >= 2u && lane < 10u) {
+                            uint32_t a, b;
+                            kv_e2m1x8_to_i8x8(vraw, a, b);
+                            const uint32_t wi = lane - 2u;
+                            s_V[ti][wi * 2u + 0u] = a;
+                            s_V[ti][wi * 2u + 1u] = b;
+                        }
+                    };
+                    u10_64(ti0, k0_d, v0_raw);
+                    u10_64(ti1, k1_d, v1_raw);
                 } else { // HD == 64u, kTileK == 64u: 2 parallel half-warp tokens per pass!
                     #pragma unroll
                     for (uint32_t p = 0u; p < 4u; ++p) {
@@ -1906,41 +2022,61 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                 const bool has_next = (tb + kTileK < t_fast_end);
                 if (has_next) issue_loads(tb + kTileK);
 
-                auto run_hw_head = [&](const uint32_t* qh_p, const uint32_t* ql_p, float qsc_v,
+                auto run_hw_head = [&](const float* qf_p, const uint32_t* qh_p, const uint32_t* ql_p, float qsc_v,
                                        float* o_p, float& m_v, float& l_v) {
                     for (uint32_t kt0 = kt_b; kt0 < kt_e; kt0 += 8u) {
                         auto sc_hw = [&](uint32_t kt) -> float {
-                            int32_t di = 0, dl = 0;
-                            #pragma unroll
-                            for (uint32_t w = 0u; w < kHwWords; ++w) {
-                                const uint32_t kw = s_K[kt][h_lane * kHwWords + w];
-                                di = kv_dot4_ss(qh_p[w], kw, di);
-                                dl = kv_dot4_ss(ql_p[w], kw, dl);
-                            }
-                            float d = fmaf(static_cast<float>(dl), (1.0f / 128.0f), static_cast<float>(di)) * qsc_v;
-                            if constexpr (HD == 256u) {
-                                if constexpr (KV_DT == 5u) d *= s_keff[kt][hw_b16];
+                            if constexpr (KV_DT == 10u) {
+                                float d = 0.0f;
+                                constexpr uint32_t kPairs = kHwEpl >> 1u;
+                                #pragma unroll
+                                for (uint32_t p = 0u; p < kPairs; ++p) {
+                                    const uint32_t pk = s_K[kt][h_lane * kPairs + p];
+#if defined(__HIPCC__)
+                                    const float2 f2 = make_float2(kv_f16_to_f32(pk & 0xFFFFu), kv_f16_to_f32(pk >> 16u));
+#else
+                                    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&pk));
+#endif
+                                    d = fmaf(qf_p[p * 2u + 0u], f2.x, fmaf(qf_p[p * 2u + 1u], f2.y, d));
+                                }
                                 d += attn_gqa_shfl_xor32(d, 1);
-                                if constexpr (KV_DT == 9u) d *= s_keff[kt][hw_b32];
                                 d += attn_gqa_shfl_xor32(d, 2);
                                 d += attn_gqa_shfl_xor32(d, 4);
                                 d += attn_gqa_shfl_xor32(d, 8);
-                            } else if constexpr (HD == 128u) {
-                                if constexpr (KV_DT == 5u) d *= s_keff[kt][hw_b16];
-                                d += attn_gqa_shfl_xor32(d, 1);
-                                d += attn_gqa_shfl_xor32(d, 2);
-                                if constexpr (KV_DT == 9u) d *= s_keff[kt][hw_b32];
-                                d += attn_gqa_shfl_xor32(d, 4);
-                                d += attn_gqa_shfl_xor32(d, 8);
+                                return d;
                             } else {
-                                d += attn_gqa_shfl_xor32(d, 1);
-                                d += attn_gqa_shfl_xor32(d, 2);
-                                if constexpr (KV_DT == 5u) d *= s_keff[kt][hw_b16];
-                                d += attn_gqa_shfl_xor32(d, 4);
-                                if constexpr (KV_DT == 9u) d *= s_keff[kt][hw_b32];
-                                d += attn_gqa_shfl_xor32(d, 8);
+                                int32_t di = 0, dl = 0;
+                                #pragma unroll
+                                for (uint32_t w = 0u; w < kHwWords; ++w) {
+                                    const uint32_t kw = s_K[kt][h_lane * kHwWords + w];
+                                    di = kv_dot4_ss(qh_p[w], kw, di);
+                                    dl = kv_dot4_ss(ql_p[w], kw, dl);
+                                }
+                                float d = fmaf(static_cast<float>(dl), (1.0f / 128.0f), static_cast<float>(di)) * qsc_v;
+                                if constexpr (HD == 256u) {
+                                    if constexpr (KV_DT == 5u) d *= s_keff[kt][hw_b16];
+                                    d += attn_gqa_shfl_xor32(d, 1);
+                                    if constexpr (KV_DT == 9u) d *= s_keff[kt][hw_b32];
+                                    d += attn_gqa_shfl_xor32(d, 2);
+                                    d += attn_gqa_shfl_xor32(d, 4);
+                                    d += attn_gqa_shfl_xor32(d, 8);
+                                } else if constexpr (HD == 128u) {
+                                    if constexpr (KV_DT == 5u) d *= s_keff[kt][hw_b16];
+                                    d += attn_gqa_shfl_xor32(d, 1);
+                                    d += attn_gqa_shfl_xor32(d, 2);
+                                    if constexpr (KV_DT == 9u) d *= s_keff[kt][hw_b32];
+                                    d += attn_gqa_shfl_xor32(d, 4);
+                                    d += attn_gqa_shfl_xor32(d, 8);
+                                } else {
+                                    d += attn_gqa_shfl_xor32(d, 1);
+                                    d += attn_gqa_shfl_xor32(d, 2);
+                                    if constexpr (KV_DT == 5u) d *= s_keff[kt][hw_b16];
+                                    d += attn_gqa_shfl_xor32(d, 4);
+                                    if constexpr (KV_DT == 9u) d *= s_keff[kt][hw_b32];
+                                    d += attn_gqa_shfl_xor32(d, 8);
+                                }
+                                return d;
                             }
-                            return d;
                         };
                         const uint32_t k0 = kt0 + half_id;
                         const float s0 = sc_hw(k0 + 0u);
@@ -1980,9 +2116,9 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         v_hw(k0 + 6u, p3);
                     }
                 };
-                if (has_h0) run_hw_head(hw_qh, hw_ql, hw_qsc, hw_o, hw_m, hw_l);
+                if (has_h0) run_hw_head(hw_qf, hw_qh, hw_ql, hw_qsc, hw_o, hw_m, hw_l);
                 if constexpr (GQA_GT8) {
-                    if (has_h1) run_hw_head(hw_qh1, hw_ql1, hw_qsc1, hw_o1, hw_m1, hw_l1);
+                    if (has_h1) run_hw_head(hw_qf1, hw_qh1, hw_ql1, hw_qsc1, hw_o1, hw_m1, hw_l1);
                 }
                 __syncthreads();
                 if (has_next) {
@@ -3258,11 +3394,12 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
 // Eliminates the 8-thread serial 96-iter decode bottleneck (~6x parallel + hardware e2m1x2 PTX on sm_120a)
 // while remaining bit-exact with CPU kv_encode_nvfp4_heads_x05.
 __device__ __forceinline__ void kv_nvfp4_soar_ls_cta_dev(
-    const float* s_buf, uint32_t head_dim, float head_scale, uint32_t tid,
+    const float* s_buf, uint32_t head_dim, float head_amax, uint32_t tid,
     uint32_t* dst, uint32_t sc_w, uint32_t dat_w,
     uint8_t* s_fp8, float* s_red) {
     const uint32_t n_blks = (head_dim + 15u) >> 4u;
-    if (head_scale <= 0.0f) {
+    if (!(head_amax > 0.0f)) {
+        if (tid == 0u) dst[0] = 0u;
         if (tid < n_blks) {
             s_fp8[tid] = 0u;
             if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = 0u;
@@ -3280,6 +3417,11 @@ __device__ __forceinline__ void kv_nvfp4_soar_ls_cta_dev(
     __shared__ uint32_t s_ww1[60];
     __shared__ float    s_wnum[60];
     __shared__ float    s_wden[60];
+    __shared__ uint8_t  s_fp8_1[32];
+    __shared__ uint32_t s_w0_1[32];
+    __shared__ uint32_t s_w1_1[32];
+    __shared__ float    s_score0;
+    __shared__ uint32_t s_pick1;
 
     if (tid < n_blks) {
         const uint32_t d0 = tid << 4u;
@@ -3287,145 +3429,178 @@ __device__ __forceinline__ void kv_nvfp4_soar_ls_cta_dev(
         float bam = 0.0f;
         for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_buf[d]));
         s_bam[tid] = bam;
-        if (bam > 0.0f) {
-            const uint32_t sc6  = kv_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
-            const uint32_t sc4  = kv_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
-            const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
-            const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
-            const uint32_t sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
-            const uint32_t sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
-            const uint32_t cs[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
-            #pragma unroll
-            for (int ci = 0; ci < 6; ++ci) {
-                uint32_t c = cs[ci];
-                for (int pj = 0; pj < ci; ++pj) {
-                    if (cs[pj] == c) { c = 0u; break; }
-                }
-                s_cands[tid * 6u + static_cast<uint32_t>(ci)] = static_cast<uint8_t>(c);
-            }
-        } else {
-            #pragma unroll
-            for (int ci = 0; ci < 6; ++ci) s_cands[tid * 6u + static_cast<uint32_t>(ci)] = 0u;
-        }
-        s_red[tid] = 0.0f;
-        s_red[32u + tid] = 0.0f;
     }
     __syncthreads();
 
-    const float inv_hs = 1.0f / head_scale;
-    for (uint32_t b_base = 0u; b_base < n_blks; b_base += 10u) {
-        const uint32_t n_w = min(10u, n_blks - b_base);
-        const uint32_t n_pairs = n_w * 6u;
-        if (tid < n_pairs) {
-            const uint32_t lb = tid / 6u;
-            const uint32_t ci = tid - lb * 6u;
-            const uint32_t b  = b_base + lb;
-            const uint32_t c  = s_cands[b * 6u + ci];
-            if (c == 0u) {
-                s_wloss[tid] = 3.402823466e+38f;
-                s_wsc[tid]   = 0u;
-                s_ww0[tid]   = 0u;
-                s_ww1[tid]   = 0u;
-                s_wnum[tid]  = 0.0f;
-                s_wden[tid]  = 0.0f;
+    // SOAR-LS v3: joint outer-scale selection between amax/2688 (pass 0) and amax/1792 (pass 1)
+    const float outer_hs[2] = { head_amax / (6.0f * 448.0f), head_amax / (4.0f * 448.0f) };
+    #pragma unroll
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const float head_scale = outer_hs[pass];
+        if (tid < n_blks) {
+            const float bam = s_bam[tid];
+            if (bam > 0.0f) {
+                const uint32_t sc6  = kv_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
+                const uint32_t sc4  = kv_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
+                const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
+                const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
+                const uint32_t sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
+                const uint32_t sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
+                const uint32_t cs[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
+                #pragma unroll
+                for (int ci = 0; ci < 6; ++ci) {
+                    uint32_t c = cs[ci];
+                    for (int pj = 0; pj < ci; ++pj) {
+                        if (cs[pj] == c) { c = 0u; break; }
+                    }
+                    s_cands[tid * 6u + static_cast<uint32_t>(ci)] = static_cast<uint8_t>(c);
+                }
             } else {
-                const uint32_t d0 = b << 4u;
-                const uint32_t d1 = min(d0 + 16u, head_dim);
-                const uint32_t blen = d1 - d0;
-                const float ec = head_scale * kv_fp8_e4m3_pos_to_f32(c);
-                const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
-                uint32_t cur_w0 = 0u, cur_w1 = 0u;
-                float loss = 0.0f, num = 0.0f, den = 0.0f;
                 #pragma unroll
-                for (uint32_t p = 0u; p < 8u; ++p) {
-                    const uint32_t i0 = p << 1u;
-                    const uint32_t i1 = i0 + 1u;
-                    if (i0 < blen) {
-                        const float x0 = s_buf[d0 + i0];
-                        const float x1 = (i1 < blen) ? s_buf[d0 + i1] : 0.0f;
-                        const uint32_t pk2 = kv_f32x2_to_fp4_e2m1x2(x0 * ic, x1 * ic);
-                        const uint32_t n0 = pk2 & 0xFu;
-                        const uint32_t n1 = (pk2 >> 4u) & 0xFu;
-                        if (p < 4u) {
-                            cur_w0 |= n0 << (p * 8u);
-                            if (i1 < blen) cur_w0 |= n1 << (p * 8u + 4u);
-                        } else {
-                            cur_w1 |= n0 << ((p - 4u) * 8u);
-                            if (i1 < blen) cur_w1 |= n1 << ((p - 4u) * 8u + 4u);
+                for (int ci = 0; ci < 6; ++ci) s_cands[tid * 6u + static_cast<uint32_t>(ci)] = 0u;
+            }
+            s_red[tid] = 0.0f;
+            s_red[32u + tid] = 0.0f;
+        }
+        __syncthreads();
+
+        const float inv_hs = 1.0f / head_scale;
+        for (uint32_t b_base = 0u; b_base < n_blks; b_base += 10u) {
+            const uint32_t n_w = min(10u, n_blks - b_base);
+            const uint32_t n_pairs = n_w * 6u;
+            if (tid < n_pairs) {
+                const uint32_t lb = tid / 6u;
+                const uint32_t ci = tid - lb * 6u;
+                const uint32_t b  = b_base + lb;
+                const uint32_t c  = s_cands[b * 6u + ci];
+                if (c == 0u) {
+                    s_wloss[tid] = 3.402823466e+38f;
+                    s_wsc[tid]   = 0u;
+                    s_ww0[tid]   = 0u;
+                    s_ww1[tid]   = 0u;
+                    s_wnum[tid]  = 0.0f;
+                    s_wden[tid]  = 0.0f;
+                } else {
+                    const uint32_t d0 = b << 4u;
+                    const uint32_t d1 = min(d0 + 16u, head_dim);
+                    const uint32_t blen = d1 - d0;
+                    const float ec = head_scale * kv_fp8_e4m3_pos_to_f32(c);
+                    const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
+                    uint32_t cur_w0 = 0u, cur_w1 = 0u;
+                    float loss = 0.0f, num = 0.0f, den = 0.0f;
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < 8u; ++p) {
+                        const uint32_t i0 = p << 1u;
+                        const uint32_t i1 = i0 + 1u;
+                        if (i0 < blen) {
+                            const float x0 = s_buf[d0 + i0];
+                            const float x1 = (i1 < blen) ? s_buf[d0 + i1] : 0.0f;
+                            const uint32_t pk2 = kv_f32x2_to_fp4_e2m1x2(x0 * ic, x1 * ic);
+                            const uint32_t n0 = pk2 & 0xFu;
+                            const uint32_t n1 = (pk2 >> 4u) & 0xFu;
+                            if (p < 4u) {
+                                cur_w0 |= n0 << (p * 8u);
+                                if (i1 < blen) cur_w0 |= n1 << (p * 8u + 4u);
+                            } else {
+                                cur_w1 |= n0 << ((p - 4u) * 8u);
+                                if (i1 < blen) cur_w1 |= n1 << ((p - 4u) * 8u + 4u);
+                            }
+                            const float cv0 = kv_fp4_e2m1_to_f32(n0);
+                            const float r0 = cv0 * ec - x0;
+                            loss = fmaf(r0, r0, loss);
+                            num  = fmaf(x0, cv0, num);
+                            den  = fmaf(cv0, cv0, den);
+                            if (i1 < blen) {
+                                const float cv1 = kv_fp4_e2m1_to_f32(n1);
+                                const float r1 = cv1 * ec - x1;
+                                loss = fmaf(r1, r1, loss);
+                                num  = fmaf(x1, cv1, num);
+                                den  = fmaf(cv1, cv1, den);
+                            }
                         }
-                        const float cv0 = kv_fp4_e2m1_to_f32(n0);
-                        const float r0 = cv0 * ec - x0;
-                        loss = fmaf(r0, r0, loss);
-                        num  = fmaf(x0, cv0, num);
-                        den  = fmaf(cv0, cv0, den);
-                        if (i1 < blen) {
-                            const float cv1 = kv_fp4_e2m1_to_f32(n1);
-                            const float r1 = cv1 * ec - x1;
-                            loss = fmaf(r1, r1, loss);
-                            num  = fmaf(x1, cv1, num);
-                            den  = fmaf(cv1, cv1, den);
+                    }
+                    uint32_t best_c = c;
+                    float best_l = loss;
+                    if (den > 0.0f && num > 0.0f) {
+                        const uint32_t ls_c = kv_f32_to_fp8_e4m3_pos((num / den) * inv_hs);
+                        if (ls_c > 0u && ls_c != c) {
+                            const float els = head_scale * kv_fp8_e4m3_pos_to_f32(ls_c);
+                            const float de = els - ec;
+                            const float loss_ls = fmaf(de, fmaf(de, den, 2.0f * fmaf(ec, den, -num)), loss);
+                            if (loss_ls < best_l * 0.9999f || (loss_ls <= best_l * 1.0001f && ls_c < best_c)) {
+                                best_l = loss_ls;
+                                best_c = ls_c;
+                            }
+                        }
+                    }
+                    s_wloss[tid] = best_l;
+                    s_wsc[tid]   = static_cast<uint8_t>(best_c);
+                    s_ww0[tid]   = cur_w0;
+                    s_ww1[tid]   = cur_w1;
+                    s_wnum[tid]  = num;
+                    s_wden[tid]  = den;
+                }
+            }
+            __syncthreads();
+            if (tid < n_w) {
+                const uint32_t b = b_base + tid;
+                const uint32_t base = tid * 6u;
+                uint32_t best_sc = 0u, best_w0 = 0u, best_w1 = 0u;
+                float best_loss = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
+                if (s_bam[b] > 0.0f) {
+                    best_sc = s_cands[b * 6u];
+                    #pragma unroll
+                    for (uint32_t ci = 0u; ci < 6u; ++ci) {
+                        const uint32_t sc = s_wsc[base + ci];
+                        if (sc == 0u) continue;
+                        const float l = s_wloss[base + ci];
+                        if (l < best_loss * 0.9999f || (l <= best_loss * 1.0001f && sc < best_sc)) {
+                            best_loss = l;
+                            best_sc   = sc;
+                            best_w0   = s_ww0[base + ci];
+                            best_w1   = s_ww1[base + ci];
+                            best_num  = s_wnum[base + ci];
+                            best_den  = s_wden[base + ci];
                         }
                     }
                 }
-                uint32_t best_c = c;
-                float best_l = loss;
-                if (den > 0.0f && num > 0.0f) {
-                    const uint32_t ls_c = kv_f32_to_fp8_e4m3_pos((num / den) * inv_hs);
-                    if (ls_c > 0u && ls_c != c) {
-                        const float els = head_scale * kv_fp8_e4m3_pos_to_f32(ls_c);
-                        const float de = els - ec;
-                        const float loss_ls = fmaf(de, fmaf(de, den, 2.0f * fmaf(ec, den, -num)), loss);
-                        if (loss_ls < best_l * 0.9999f || (loss_ls <= best_l * 1.0001f && ls_c < best_c)) {
-                            best_l = loss_ls;
-                            best_c = ls_c;
-                        }
-                    }
+                const float sb = kv_fp8_e4m3_pos_to_f32(best_sc);
+                s_red[b]       = sb * best_num;
+                s_red[32u + b] = (sb * sb) * best_den;
+                if (pass == 0u) {
+                    s_fp8[b] = static_cast<uint8_t>(best_sc);
+                    if (b * 2u + 0u < dat_w) dst[1u + sc_w + b * 2u + 0u] = best_w0;
+                    if (b * 2u + 1u < dat_w) dst[1u + sc_w + b * 2u + 1u] = best_w1;
+                } else {
+                    s_fp8_1[b] = static_cast<uint8_t>(best_sc);
+                    s_w0_1[b]  = best_w0;
+                    s_w1_1[b]  = best_w1;
                 }
-                s_wloss[tid] = best_l;
-                s_wsc[tid]   = static_cast<uint8_t>(best_c);
-                s_ww0[tid]   = cur_w0;
-                s_ww1[tid]   = cur_w1;
-                s_wnum[tid]  = num;
-                s_wden[tid]  = den;
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            float tot_num = 0.0f, tot_den = 0.0f;
+            for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
+            const float score = (tot_den > 0.0f && tot_num > 0.0f) ? ((tot_num * tot_num) / tot_den) : 0.0f;
+            const float ref_hs = (tot_den > 0.0f && tot_num > 0.0f) ? (tot_num / tot_den) : head_scale;
+            if (pass == 0u) {
+                s_score0 = score;
+                dst[0] = __float_as_uint(ref_hs);
+            } else {
+                const uint32_t pick = (score > s_score0 * 1.00001f) ? 1u : 0u;
+                s_pick1 = pick;
+                if (pick != 0u) dst[0] = __float_as_uint(ref_hs);
             }
         }
         __syncthreads();
-        if (tid < n_w) {
-            const uint32_t b = b_base + tid;
-            const uint32_t base = tid * 6u;
-            uint32_t best_sc = 0u, best_w0 = 0u, best_w1 = 0u;
-            float best_loss = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
-            if (s_bam[b] > 0.0f) {
-                best_sc = s_cands[b * 6u];
-                #pragma unroll
-                for (uint32_t ci = 0u; ci < 6u; ++ci) {
-                    const uint32_t sc = s_wsc[base + ci];
-                    if (sc == 0u) continue;
-                    const float l = s_wloss[base + ci];
-                    if (l < best_loss * 0.9999f || (l <= best_loss * 1.0001f && sc < best_sc)) {
-                        best_loss = l;
-                        best_sc   = sc;
-                        best_w0   = s_ww0[base + ci];
-                        best_w1   = s_ww1[base + ci];
-                        best_num  = s_wnum[base + ci];
-                        best_den  = s_wden[base + ci];
-                    }
-                }
-            }
-            s_fp8[b] = static_cast<uint8_t>(best_sc);
-            const float sb = kv_fp8_e4m3_pos_to_f32(best_sc);
-            s_red[b]       = sb * best_num;
-            s_red[32u + b] = (sb * sb) * best_den;
-            if (b * 2u + 0u < dat_w) dst[1u + sc_w + b * 2u + 0u] = best_w0;
-            if (b * 2u + 1u < dat_w) dst[1u + sc_w + b * 2u + 1u] = best_w1;
-        }
-        __syncthreads();
     }
-    if (tid == 0u) {
-        float tot_num = 0.0f, tot_den = 0.0f;
-        for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
-        if (tot_den > 0.0f && tot_num > 0.0f) dst[0] = __float_as_uint(tot_num / tot_den);
+    if (s_pick1 != 0u && tid < n_blks) {
+        s_fp8[tid] = s_fp8_1[tid];
+        if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = s_w0_1[tid];
+        if (tid * 2u + 1u < dat_w) dst[1u + sc_w + tid * 2u + 1u] = s_w1_1[tid];
     }
+    __syncthreads();
 }
 
 __global__ void __launch_bounds__(64)
@@ -3754,7 +3929,7 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         const uint32_t dat_w  = (((head_dim + 1u) >> 1u) + 3u) >> 2u;
         const float inv_head_6 = (head_scale > 0.0f) ? (1.0f / (6.0f * head_scale)) : 0.0f;
         if (use_x05) {
-            kv_nvfp4_soar_ls_cta_dev(s_head, head_dim, head_scale, tid, dst, sc_w, dat_w, s_fp8, s_red);
+            kv_nvfp4_soar_ls_cta_dev(s_head, head_dim, amax, tid, dst, sc_w, dat_w, s_fp8, s_red);
         } else {
             if (tid < n_blks) {
                 const uint32_t d0 = tid << 4u;
@@ -4003,7 +4178,7 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
 
         __shared__ uint8_t s_fp8[32];  // up to head_dim = 512 (32 blocks of 16)
         if (use_x05) {
-            kv_nvfp4_soar_ls_cta_dev(s_vec, head_dim, head_scale, tid, dst, sc_w, dat_w, s_fp8, s_red);
+            kv_nvfp4_soar_ls_cta_dev(s_vec, head_dim, amax, tid, dst, sc_w, dat_w, s_fp8, s_red);
         } else {
             if (tid < n_blks) {
                 const uint32_t d0 = tid << 4u;
@@ -6312,14 +6487,14 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
                 }
             }
         } else if (src_dt == 1u) {
-            constexpr uint32_t kPairsPerRow = HD >> 1u;
+            constexpr uint32_t kVecsPerRow = HD >> 3u; // uint4 = 8 halfs (16B)
             for (uint32_t kt = warp; kt < tile_n; kt += 8u) {
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
-                const uint32_t* rp = Src + kv_base_w;
-                half* dst_r = s_KV + kt * kLdm;
+                const uint4* rp = reinterpret_cast<const uint4*>(Src + kv_base_w);
+                uint4* dst_v = reinterpret_cast<uint4*>(s_KV + kt * kLdm);
                 #pragma unroll
-                for (uint32_t p = lane; p < kPairsPerRow; p += 32u) {
-                    *reinterpret_cast<uint32_t*>(dst_r + (p << 1u)) = rp[p];
+                for (uint32_t v = lane; v < kVecsPerRow; v += 32u) {
+                    dst_v[v] = __ldg(rp + v);
                 }
             }
         } else if (src_dt == 0u) {

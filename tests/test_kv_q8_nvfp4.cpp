@@ -225,7 +225,7 @@ int main() {
         std::printf("  [M1] Golden FNV-1a: K=0x%08x V_x05=0x%08x | V_MSE std=%.6f -> x05=%.6f (%.1f%% lower)\n",
                     fnv1a_bytes(k_enc.data(), k128), fnv1a_bytes(v_x05.data(), v128),
                     mse_std / 128.0, mse_x05 / 128.0, 100.0 * (1.0 - mse_x05 / std::max(1e-12, mse_std)));
-        check(mse_x05 <= mse_std, "X05 Four-Over-Six must never increase V quantization MSE");
+        check(mse_x05 < mse_std * 0.60, "SOAR-LS v3 joint outer-scale must cut M1 V quantization MSE by >40% vs std");
     }
 
     si::DeviceRegistry reg;
@@ -969,7 +969,7 @@ int main() {
                         std::printf("  [M8]    %-9s HD=%-3u %-14s max_diff=%.6f\n",
                                     gpu->info().id.c_str(), hd, cs.tag, diff);
                     }
-                    const float tol = (cs.scale > 0.5f) ? 0.020f : 0.010f;
+                    const float tol = (cs.sq == 1u) ? 0.001f : ((cs.scale > 0.5f) ? 0.025f : 0.015f);
                     if (diff > tol) {
                         std::fprintf(stderr, "  [M8 MISMATCH] %s HD=%u %s diff=%.6f > %.6f\n",
                                      gpu->info().id.c_str(), hd, cs.tag, diff, tol);

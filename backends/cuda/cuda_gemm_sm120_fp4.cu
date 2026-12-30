@@ -124,79 +124,171 @@ __device__ __forceinline__ void sm120_pack_a16_planes(
         return;
     }
 
-    const float sc_raw = (amax * kActPreScale) * (1.0f / 4.0f);
-    const uint8_t sf0  = sm120_f32_to_ue4m3(sc_raw);
-    const float sc0    = sm120_ue4m3_to_f32(sf0);
-    const float inv0   = (sc0 > 0.0f) ? (kActPreScale / sc0) : 0.0f;
+    if constexpr (LEVELS == 1u) {
+        // QS1 (W4A4): 4-over-6 + mild-clip + decoupled least-squares UE4M3 scale selection
+        const float am = amax * kActPreScale;
+        const uint8_t cands[3] = {
+            sm120_f32_to_ue4m3(am * (1.0f / 6.0f)),
+            sm120_f32_to_ue4m3(am * 0.25f),
+            sm120_f32_to_ue4m3(am * (1.0f / 7.2f)),
+        };
+        uint8_t best_sf = cands[0];
+        float best_err = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
+        uint32_t bw0 = 0u, bw1 = 0u;
+        auto eval_s1 = [&](uint8_t sf_c) {
+            const float sc = sm120_ue4m3_to_f32(sf_c);
+            if (sc <= 0.0f) return;
+            const float inv = kActPreScale / sc;
+            const float dsc = sc * (1.0f / kActPreScale);
+            float err = 0.0f, num = 0.0f, den = 0.0f;
+            uint8_t b[8];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float x0 = v[2 * p + 0], x1 = v[2 * p + 1];
+                float dq0 = 0.0f, dq1 = 0.0f;
+                b[p] = sm120_pack_e2m1x2_dq(x0 * inv, x1 * inv, dq0, dq1);
+                const float e0 = x0 - dq0 * dsc, e1 = x1 - dq1 * dsc;
+                err = fmaf(e0, e0, fmaf(e1, e1, err));
+                num = fmaf(x0, dq0, fmaf(x1, dq1, num));
+                den = fmaf(dq0, dq0, fmaf(dq1, dq1, den));
+            }
+            if (err < best_err) {
+                best_err = err; best_sf = sf_c; best_num = num; best_den = den;
+                bw0 = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
+                      (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
+                bw1 = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
+                      (static_cast<uint32_t>(b[6]) << 16u) | (static_cast<uint32_t>(b[7]) << 24u);
+            }
+        };
+        eval_s1(cands[0]);
+        if (cands[1] != cands[0]) eval_s1(cands[1]);
+        if (cands[2] != cands[0] && cands[2] != cands[1]) eval_s1(cands[2]);
+        if (best_den > 0.0f) {
+            const uint8_t sf_ls = sm120_f32_to_ue4m3((best_num / best_den) * kActPreScale);
+            if (sf_ls != 0u && sf_ls != cands[0] && sf_ls != cands[1] && sf_ls != cands[2]) eval_s1(sf_ls);
+        }
+        out_sf[0] = best_sf; out_w0[0] = bw0; out_w1[0] = bw1;
+        return;
+    }
+
+    // L>=2: independent per-plane UE4M3 scales -> pick best 4-over-6 plane-0 + adaptive residual-amax plane-1/2!
+    const float am = amax * kActPreScale;
+    const uint8_t sf0_6 = sm120_f32_to_ue4m3(am * (1.0f / 6.0f));
+    const uint8_t sf0_4 = sm120_f32_to_ue4m3(am * 0.25f);
+    uint8_t sf0 = sf0_6;
+    float sc0 = sm120_ue4m3_to_f32(sf0);
+    float rem[16];
+    auto quant_p0 = [&](uint8_t sf_c, float r_out[16], uint32_t& w0_o, uint32_t& w1_o, float& r_amax) -> float {
+        const float sc = sm120_ue4m3_to_f32(sf_c);
+        const float inv = (sc > 0.0f) ? (kActPreScale / sc) : 0.0f;
+        const float dsc = sc * (1.0f / kActPreScale);
+        float err = 0.0f, rmax = 0.0f;
+        uint8_t b[8];
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const float x0 = v[2 * p + 0], x1 = v[2 * p + 1];
+            float dq0 = 0.0f, dq1 = 0.0f;
+            b[p] = sm120_pack_e2m1x2_dq(x0 * inv, x1 * inv, dq0, dq1);
+            const float e0 = x0 - dq0 * dsc, e1 = x1 - dq1 * dsc;
+            r_out[2 * p + 0] = e0; r_out[2 * p + 1] = e1;
+            rmax = fmaxf(rmax, fmaxf(fabsf(e0), fabsf(e1)));
+            err = fmaf(e0, e0, fmaf(e1, e1, err));
+        }
+        w0_o = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
+               (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
+        w1_o = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
+               (static_cast<uint32_t>(b[6]) << 16u) | (static_cast<uint32_t>(b[7]) << 24u);
+        r_amax = rmax;
+        return err;
+    };
+    float r1_amax = 0.0f;
+    float err0 = quant_p0(sf0_6, rem, out_w0[0], out_w1[0], r1_amax);
+    if (sf0_4 != sf0_6) {
+        float rem_alt[16], r1_alt = 0.0f;
+        uint32_t w0_alt = 0u, w1_alt = 0u;
+        const float err_alt = quant_p0(sf0_4, rem_alt, w0_alt, w1_alt, r1_alt);
+        if (err_alt < err0) {
+            sf0 = sf0_4; sc0 = sm120_ue4m3_to_f32(sf0_4);
+            out_w0[0] = w0_alt; out_w1[0] = w1_alt; r1_amax = r1_alt;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) rem[i] = rem_alt[i];
+        }
+    }
+    (void)sc0;
     out_sf[0] = sf0;
 
-    if constexpr (LEVELS == 1u) {
-        out_w0[0] = sm120_pack_e2m1x8(
-            v[0]*inv0, v[1]*inv0, v[2]*inv0, v[3]*inv0,
-            v[4]*inv0, v[5]*inv0, v[6]*inv0, v[7]*inv0);
-        out_w1[0] = sm120_pack_e2m1x8(
-            v[8]*inv0, v[9]*inv0, v[10]*inv0, v[11]*inv0,
-            v[12]*inv0, v[13]*inv0, v[14]*inv0, v[15]*inv0);
+    if constexpr (LEVELS == 2u) {
+        // Adaptive residual-amax plane-1 with 4-over-6 selection (independent out_sf[1]!)
+        if (r1_amax == 0.0f) {
+            out_sf[1] = 0u; out_w0[1] = 0u; out_w1[1] = 0u;
+            return;
+        }
+        const float am1 = r1_amax * kActPreScale;
+        const uint8_t sf1_6 = sm120_f32_to_ue4m3(am1 * (1.0f / 6.0f));
+        const uint8_t sf1_4 = sm120_f32_to_ue4m3(am1 * 0.25f);
+        auto eval_p1 = [&](uint8_t sf_c, uint32_t& w0_o, uint32_t& w1_o) -> float {
+            const float sc = sm120_ue4m3_to_f32(sf_c);
+            if (sc <= 0.0f) return 3.402823466e+38f;
+            const float inv = kActPreScale / sc;
+            const float dsc = sc * (1.0f / kActPreScale);
+            float err = 0.0f;
+            uint8_t b[8];
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float x0 = rem[2 * p + 0], x1 = rem[2 * p + 1];
+                float dq0 = 0.0f, dq1 = 0.0f;
+                b[p] = sm120_pack_e2m1x2_dq(x0 * inv, x1 * inv, dq0, dq1);
+                const float e0 = x0 - dq0 * dsc, e1 = x1 - dq1 * dsc;
+                err = fmaf(e0, e0, fmaf(e1, e1, err));
+            }
+            w0_o = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
+                   (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
+            w1_o = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
+                   (static_cast<uint32_t>(b[6]) << 16u) | (static_cast<uint32_t>(b[7]) << 24u);
+            return err;
+        };
+        uint8_t best_sf1 = sf1_6;
+        float e1_best = eval_p1(sf1_6, out_w0[1], out_w1[1]);
+        if (sf1_4 != sf1_6) {
+            uint32_t w0_a = 0u, w1_a = 0u;
+            const float e1_alt = eval_p1(sf1_4, w0_a, w1_a);
+            if (e1_alt < e1_best) { best_sf1 = sf1_4; out_w0[1] = w0_a; out_w1[1] = w1_a; }
+        }
+        out_sf[1] = best_sf1;
     } else {
-        float rem[16];
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) rem[i] = v[i] * inv0;
+        // LEVELS == 3u: adaptive residual-amax for plane 1 and plane 2!
+        const uint8_t sf1 = (r1_amax > 0.0f) ? sm120_f32_to_ue4m3((r1_amax * kActPreScale) * (1.0f / 6.0f)) : 0u;
+        const float sc1   = sm120_ue4m3_to_f32(sf1);
+        const float inv1  = (sc1 > 0.0f) ? (kActPreScale / sc1) : 0.0f;
+        const float dsc1  = sc1 * (1.0f / kActPreScale);
+        out_sf[1] = sf1;
+        float r2_amax = 0.0f;
         {
             uint8_t b[8];
             #pragma unroll
             for (int p = 0; p < 8; ++p) {
+                const float x0 = rem[2 * p + 0], x1 = rem[2 * p + 1];
                 float dq0 = 0.0f, dq1 = 0.0f;
-                b[p] = sm120_pack_e2m1x2_dq(rem[2 * p + 0], rem[2 * p + 1], dq0, dq1);
-                rem[2 * p + 0] -= dq0;
-                rem[2 * p + 1] -= dq1;
+                b[p] = sm120_pack_e2m1x2_dq(x0 * inv1, x1 * inv1, dq0, dq1);
+                const float e0 = x0 - dq0 * dsc1, e1 = x1 - dq1 * dsc1;
+                rem[2 * p + 0] = e0; rem[2 * p + 1] = e1;
+                r2_amax = fmaxf(r2_amax, fmaxf(fabsf(e0), fabsf(e1)));
             }
-            out_w0[0] = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
+            out_w0[1] = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
                         (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
-            out_w1[0] = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
+            out_w1[1] = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
                         (static_cast<uint32_t>(b[6]) << 16u) | (static_cast<uint32_t>(b[7]) << 24u);
         }
-
-        const uint8_t sf1 = sm120_f32_to_ue4m3(sc0 * 0.125f);
-        const float sc1   = sm120_ue4m3_to_f32(sf1);
-        const float mul1  = (sc1 > 0.0f) ? (sc0 / sc1) : 0.0f;
-        out_sf[1] = sf1;
-
-        if constexpr (LEVELS == 2u) {
-            out_w0[1] = sm120_pack_e2m1x8(
-                rem[0]*mul1, rem[1]*mul1, rem[2]*mul1, rem[3]*mul1,
-                rem[4]*mul1, rem[5]*mul1, rem[6]*mul1, rem[7]*mul1);
-            out_w1[1] = sm120_pack_e2m1x8(
-                rem[8]*mul1, rem[9]*mul1, rem[10]*mul1, rem[11]*mul1,
-                rem[12]*mul1, rem[13]*mul1, rem[14]*mul1, rem[15]*mul1);
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) rem[i] *= mul1;
-            {
-                uint8_t b[8];
-                #pragma unroll
-                for (int p = 0; p < 8; ++p) {
-                    float dq0 = 0.0f, dq1 = 0.0f;
-                    b[p] = sm120_pack_e2m1x2_dq(rem[2 * p + 0], rem[2 * p + 1], dq0, dq1);
-                    rem[2 * p + 0] -= dq0;
-                    rem[2 * p + 1] -= dq1;
-                }
-                out_w0[1] = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
-                            (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
-                out_w1[1] = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8u) |
-                            (static_cast<uint32_t>(b[6]) << 16u) | (static_cast<uint32_t>(b[7]) << 24u);
-            }
-
-            const uint8_t sf2 = sm120_f32_to_ue4m3(sc1 * 0.125f);
-            const float sc2   = sm120_ue4m3_to_f32(sf2);
-            const float mul2  = (sc2 > 0.0f) ? (sc1 / sc2) : 0.0f;
-            out_sf[2] = sf2;
-            out_w0[2] = sm120_pack_e2m1x8(
-                rem[0]*mul2, rem[1]*mul2, rem[2]*mul2, rem[3]*mul2,
-                rem[4]*mul2, rem[5]*mul2, rem[6]*mul2, rem[7]*mul2);
-            out_w1[2] = sm120_pack_e2m1x8(
-                rem[8]*mul2, rem[9]*mul2, rem[10]*mul2, rem[11]*mul2,
-                rem[12]*mul2, rem[13]*mul2, rem[14]*mul2, rem[15]*mul2);
-        }
+        const uint8_t sf2 = (r2_amax > 0.0f) ? sm120_f32_to_ue4m3((r2_amax * kActPreScale) * (1.0f / 6.0f)) : 0u;
+        const float sc2   = sm120_ue4m3_to_f32(sf2);
+        const float inv2  = (sc2 > 0.0f) ? (kActPreScale / sc2) : 0.0f;
+        out_sf[2] = sf2;
+        out_w0[2] = sm120_pack_e2m1x8(
+            rem[0]*inv2, rem[1]*inv2, rem[2]*inv2, rem[3]*inv2,
+            rem[4]*inv2, rem[5]*inv2, rem[6]*inv2, rem[7]*inv2);
+        out_w1[2] = sm120_pack_e2m1x8(
+            rem[8]*inv2, rem[9]*inv2, rem[10]*inv2, rem[11]*inv2,
+            rem[12]*inv2, rem[13]*inv2, rem[14]*inv2, rem[15]*inv2);
     }
 }
 #endif

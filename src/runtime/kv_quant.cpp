@@ -537,21 +537,15 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
     const std::size_t stride = kv_head_stride_bytes(KVDType::NVFP4, head_dim);
     const uint32_t n_blks = (head_dim + 15u) >> 4u;
     const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
-    for (uint32_t h = 0; h < n_heads; ++h) {
-        const float* sp = src + static_cast<std::size_t>(h) * head_dim;
-        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+
+    auto run_pass = [&](const float* sp, uint8_t* dp, float init_hs) -> float {
         std::memset(dp, 0, stride);
-
-        float head_amax = 0.0f;
-        for (uint32_t d = 0; d < head_dim; ++d) head_amax = std::max(head_amax, std::fabs(sp[d]));
-        const float head_scale = (head_amax > 0.0f) ? (head_amax / (6.0f * 448.0f)) : 0.0f;
-        std::memcpy(dp, &head_scale, sizeof(float));
-        if (head_scale == 0.0f) continue;
-
+        std::memcpy(dp, &init_hs, sizeof(float));
         uint8_t* sc_p  = dp + 4;
         uint8_t* dat_p = dp + 4 + sc_bytes;
-        const float inv_head_6 = 1.0f / (6.0f * head_scale);
-        const float inv_head_4 = 1.0f / (4.0f * head_scale);
+        const float inv_head_6 = 1.0f / (6.0f * init_hs);
+        const float inv_head_4 = 1.0f / (4.0f * init_hs);
+        const float inv_hs     = 1.0f / init_hs;
         float tot_num = 0.0f, tot_den = 0.0f;
         for (uint32_t b = 0; b < n_blks; ++b) {
             const uint32_t d0 = b << 4u;
@@ -564,9 +558,9 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
             }
             const uint8_t sc6  = f32_to_fp8_e4m3_pos(blk_amax * inv_head_6);
             const uint8_t sc4  = f32_to_fp8_e4m3_pos(blk_amax * inv_head_4);
-            const uint8_t sc6c = (sc6 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc6) * 6.0f < blk_amax)
+            const uint8_t sc6c = (sc6 < 0x7Eu && init_hs * fp8_e4m3_pos_to_f32(sc6) * 6.0f < blk_amax)
                                  ? static_cast<uint8_t>(sc6 + 1u) : sc6;
-            const uint8_t sc4c = (sc4 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc4) * 4.0f < blk_amax)
+            const uint8_t sc4c = (sc4 < 0x7Eu && init_hs * fp8_e4m3_pos_to_f32(sc4) * 4.0f < blk_amax)
                                  ? static_cast<uint8_t>(sc4 + 1u) : sc4;
             const uint8_t sc6m = (sc6 > 1u) ? static_cast<uint8_t>(sc6 - 1u) : sc6;
             const uint8_t sc4m = (sc4 > 1u) ? static_cast<uint8_t>(sc4 - 1u) : sc4;
@@ -578,14 +572,13 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
             const uint32_t blen = d1 - d0;
             float bx[16];
             for (uint32_t i = 0; i < blen; ++i) bx[i] = sp[d0 + i];
-            const float inv_hs = 1.0f / head_scale;
             for (int ci = 0; ci < 6; ++ci) {
                 const uint8_t c = cands[ci];
                 if (c == 0u) continue;
                 bool dup = false;
                 for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
                 if (dup) continue;
-                const float ec = head_scale * fp8_e4m3_pos_to_f32(c);
+                const float ec = init_hs * fp8_e4m3_pos_to_f32(c);
                 const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
                 uint8_t cur_nibs[16];
                 float loss = 0.0f, num = 0.0f, den = 0.0f;
@@ -600,24 +593,18 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                     den += cv * cv;
                 }
                 if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
-                    best_loss = loss;
-                    best_sc = c;
-                    best_num = num;
-                    best_den = den;
+                    best_loss = loss; best_sc = c; best_num = num; best_den = den;
                     std::memcpy(best_nibs, cur_nibs, blen);
                 }
                 // SOAR decoupled least-squares stored scale snapped to E4M3FN (exact zero-second-loop algebraic loss!)
                 if (den > 0.0f && num > 0.0f) {
                     const uint8_t ls_c = f32_to_fp8_e4m3_pos((num / den) * inv_hs);
                     if (ls_c > 0u && ls_c != c) {
-                        const float els = head_scale * fp8_e4m3_pos_to_f32(ls_c);
+                        const float els = init_hs * fp8_e4m3_pos_to_f32(ls_c);
                         const float de = els - ec;
                         const float loss_ls = loss + de * (de * den + 2.0f * (ec * den - num));
                         if (loss_ls < best_loss * 0.9999f || (loss_ls <= best_loss * 1.0001f && ls_c < best_sc)) {
-                            best_loss = loss_ls;
-                            best_sc = ls_c;
-                            best_num = num;
-                            best_den = den;
+                            best_loss = loss_ls; best_sc = ls_c; best_num = num; best_den = den;
                             std::memcpy(best_nibs, cur_nibs, blen);
                         }
                     }
@@ -634,10 +621,29 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
         if (tot_den > 0.0f && tot_num > 0.0f) {
             const float refined_hs = tot_num / tot_den;
             std::memcpy(dp, &refined_hs, sizeof(float));
+            return (tot_num * tot_num) / tot_den;
+        }
+        return 0.0f;
+    };
+
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+        float head_amax = 0.0f;
+        for (uint32_t d = 0; d < head_dim; ++d) head_amax = std::max(head_amax, std::fabs(sp[d]));
+        if (!(head_amax > 0.0f)) {
+            std::memset(dp, 0, stride);
+            continue;
+        }
+        // SOAR-LS v3: joint outer-scale selection between amax/2688 (full dynamic range) and amax/1792 (unlocks 4-over-6 on peak block)
+        uint8_t tmp[512];
+        const float score_0 = run_pass(sp, dp,  head_amax / (6.0f * 448.0f));
+        const float score_1 = run_pass(sp, tmp, head_amax / (4.0f * 448.0f));
+        if (score_1 > score_0 * 1.00001f) {
+            std::memcpy(dp, tmp, stride);
         }
     }
 }
-
 void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,
                        uint32_t n_heads, uint32_t head_dim) noexcept {
     kv_encode_heads(kv_k_dtype(dt), src, dst, n_heads, head_dim);

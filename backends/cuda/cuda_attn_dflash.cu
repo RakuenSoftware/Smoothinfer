@@ -32,23 +32,29 @@ inline int sm120_fp4_attn_mode() {
 
 inline uint32_t sm120_fp4_br(uint32_t hd, uint32_t dt, bool hq) {
     (void)dt; (void)hq;
-    if (hd == 512u) return 32u; // kDWarps=4
-    return 128u; // kDWarps=1 for HD=64/128/256 (s_K/s_VT union fits 15-bit Q!)
+    if (hd == 64u)  return 128u; // kDWarps=1
+    if (hd == 128u) return 64u;  // kDWarps=2 (zero spills, 2 CTAs/SM!)
+    return 32u;                  // kDWarps=4 for HD=256/512
 }
 
 inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
     const uint32_t br = sm120_fp4_br(hd, dt, hq);
     const uint32_t d_warps = 128u / br;
-    const uint32_t qp = hq ? 2u : 1u;
-    const std::size_t q_b = (dt == 9u)
-        ? (static_cast<std::size_t>(qp) * br * (hd + 16u))
-        : (static_cast<std::size_t>(qp) * br * ((hd >> 3u) + 1u) * sizeof(uint32_t));
-    const std::size_t k_b = (dt == 9u)
-        ? (static_cast<std::size_t>(64u) * (hd + 16u))
-        : (static_cast<std::size_t>(64u) * ((hd >> 3u) + 1u) * sizeof(uint32_t));
+    const uint32_t qp = (hq && dt != 10u) ? 2u : 1u;
+    const std::size_t q_b = (dt == 10u)
+        ? (static_cast<std::size_t>(br) * (hd + 8u) * sizeof(half))
+        : ((dt == 9u)
+            ? (static_cast<std::size_t>(qp) * br * (hd + 16u))
+            : (static_cast<std::size_t>(qp) * br * ((hd >> 3u) + 1u) * sizeof(uint32_t)));
+    const std::size_t k_b = (dt == 10u)
+        ? (static_cast<std::size_t>(64u) * (hd + 8u) * sizeof(half))
+        : ((dt == 9u)
+            ? (static_cast<std::size_t>(64u) * (hd + 16u))
+            : (static_cast<std::size_t>(64u) * ((hd >> 3u) + 1u) * sizeof(uint32_t)));
     const std::size_t k_reg_b = (d_warps > 1u && k_b < 16384u) ? std::size_t{16384u} : k_b;
     const std::size_t vt_b = static_cast<std::size_t>(hd) * 9u * sizeof(uint32_t);
-    const std::size_t dyn_b = (hd == 128u || hd == 256u)
+    const bool alias_kv = (hd == 256u && dt == 10u);
+    const std::size_t dyn_b = alias_kv
         ? (((q_b + 15u) & ~std::size_t{15u}) + std::max(k_reg_b, vt_b))
         : (((q_b + k_reg_b + 15u) & ~std::size_t{15u}) + vt_b);
     const uint32_t nblk16 = hd >> 4u;
@@ -258,9 +264,10 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     static const bool disable_nvfp4_fa2_sk = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
     static const bool disable_splitk_fa2_i8 = env_flag_enabled("SI_DISABLE_SPLITK_FA2_I8");
     const std::size_t fa2_i8_smem = (128u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
+    const bool allow_qs4_sk = (kv_dt == 10u && has_fp4_mma_ && !disable_nvfp4_fa2_sk);
     if (disable_splitk_fa2_i8 || !has_tensor_cores_ || !has_int8_mma_ ||
         fa2_i8_smem > max_optin_smem_ || p.seq_q < 8u || p.seq_q > 16u ||
-        !(kv_dt == 2u || ((kv_dt >= 5u && kv_dt <= 9u) && !disable_nvfp4_fa2_sk)) ||
+        !(kv_dt == 2u || ((kv_dt >= 5u && kv_dt <= 9u) && !disable_nvfp4_fa2_sk) || allow_qs4_sk) ||
         !(p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) ||
         (p.n_heads % p.n_kv_heads != 0u)) {
         return false;
@@ -273,11 +280,12 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     if (eff_span < 128u) return false;
 
     const int fp4_mode = sm120_fp4_attn_mode();
-    const bool auto_sm120_fp4_sk = (fp4_mode < 0) && (p.head_dim == 64u) &&
-        (kv_dt == 9u || (kv_dt == 5u && scale <= 0.25f));
-    const bool want_sm120_fp4_sk = has_fp4_mma_ && (kv_dt == 9u || kv_dt == 5u) &&
+    const bool auto_sm120_fp4_sk = (fp4_mode < 0) &&
+        (kv_dt == 10u || kv_dt == 9u || (kv_dt == 5u && scale <= 0.25f));
+    const bool want_sm120_fp4_sk = has_fp4_mma_ && (kv_dt == 10u || kv_dt == 9u || kv_dt == 5u) &&
         (fp4_mode >= 1 || auto_sm120_fp4_sk) &&
         (sm120_fp4_total_smem(p.head_dim, kv_dt, false) <= max_optin_smem_);
+    if (kv_dt == 10u && !want_sm120_fp4_sk) return false;
     static const bool env_hi_q = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
     static const bool env_lo_q = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
     const bool use_hi_q_fp4 = !env_lo_q &&
@@ -582,19 +590,22 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         return true;
     }
 
-    // 0b. Blackwell SM120/SM121 Native FP4 Tensor Core Hybrid FA2 (OMMA.SF.16864.UE4M3.4X, ZERO V re-quantization!):
+    // 0b. Blackwell SM120/SM121 Native FP4 Tensor Core Hybrid FA2 (OMMA.SF.16864.UE4M3.4X — ZERO NVFP4 V conversion!):
     {
         const int fp4_mode = sm120_fp4_attn_mode();
+        const bool eligible_dt = (kv_dt == 9u || kv_dt == 5u || (kv_dt == 10u && p.head_dim <= 256u));
         const bool auto_sm120_fp4 = (fp4_mode < 0) &&
-            (p.head_dim == 512u && (kv_dt == 9u || (kv_dt == 5u && scale <= 0.25f)));
-        const bool want_sm120_fp4 = has_fp4_mma_ && (kv_dt == 9u || kv_dt == 5u) &&
+            ((kv_dt == 10u && p.head_dim <= 256u) ||
+             kv_dt == 9u ||
+             (kv_dt == 5u && scale <= 0.25f));
+        const bool want_sm120_fp4 = has_fp4_mma_ && eligible_dt &&
             (fp4_mode >= 1 || auto_sm120_fp4) &&
             p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u) &&
             (sm120_fp4_total_smem(p.head_dim, kv_dt, false) <= max_optin_smem_);
         if (want_sm120_fp4) {
             static const bool env_hi_q_fp4 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
             static const bool env_lo_q_fp4 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
-            const bool use_hi_q_fp4 = !env_lo_q_fp4 &&
+            const bool use_hi_q_fp4 = (kv_dt != 10u) && !env_lo_q_fp4 &&
                 (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
                 (env_hi_q_fp4 || true);
             const uint32_t fp4_br = sm120_fp4_br(p.head_dim, kv_dt, use_hi_q_fp4);
@@ -616,7 +627,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         }
     }
 
-    // 1. Native INT8 Tensor Core FA2 for I8 and NVFP4/FP8/MXFP8/MXFP4/Q8_NVFP4 KV caches (ZERO FP16 dequant!):
+    // 1. Native INT8 Tensor Core FA2 for I8 and non-SM120 fallback for NVFP4/FP8/MXFP8/MXFP4/Q8_NVFP4 KV caches:
     static const bool disable_nvfp4_fa2_i8 = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
     if (i8_smem_req <= max_optin_smem_ &&
         (kv_dt == 2u || ((kv_dt >= 5u && kv_dt <= 9u) && !disable_nvfp4_fa2_i8 && !(kv_dt == 5u && scale > 0.25f))) &&
@@ -663,7 +674,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
     // 2. FP16 Tensor Core BR128 FA2 prefill:
     const std::size_t br128_smem_req = (128u + 32u) * (p.head_dim + 8u) * sizeof(half);
     if (p.seq_q >= 64u && (p.n_heads % p.n_kv_heads == 0u) && br128_smem_req <= max_optin_smem_) {
-        const GqaTileGrid g = compute_gqa_grid(p.seq_q, p.n_heads, p.n_kv_heads, 128u, 16u);
+        const GqaTileGrid g = compute_gqa_grid_sm_aware(p.seq_q, p.n_heads, p.n_kv_heads, 128u, num_sms_);
         dim3 grd(g.q_blks, g.h_blks);
         dispatch_hd_64_128_256(p.head_dim, [&]<uint32_t HD_V>() {
             dispatch_gpack_1_4_8_16(g.g_pack, [&]<uint32_t GP>() {
