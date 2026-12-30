@@ -109,7 +109,7 @@ void print_usage() {
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
         << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4 (default: f32)\n"
-        << "  --qs <tier>           Quality/speed preset: qs1 (q8-nvfp4+L1), qs2 (q8-nvfp4+L2), qs3 (q8-nvfp4+L3), qs4 (f16-nvfp4+L3)\n"
+        << "  --qs <tier>           Quality/speed preset: qs1 (q8-nvfp4+L1), qs2 (q8-nvfp4+L2), qs3 (q8-nvfp4+L3), qs4 (f16-nvfp4+L3), auto (q8-nvfp4+adaptive L2/L3)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
@@ -571,8 +571,11 @@ int main(int argc, char** argv) {
             } else if (qs == "qs4" || qs == "QS4" || qs == "4") {
                 kv_dtype = si::KVDType::F16_NVFP4;
                 set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "3");
+            } else if (qs == "auto" || qs == "AUTO" || qs == "qs-auto" || qs == "QS-AUTO" || qs == "qs_auto") {
+                kv_dtype = si::KVDType::Q8_NVFP4;
+                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "auto");
             } else {
-                std::cerr << "Invalid --qs '" << qs << "' (expected qs1, qs2, qs3, or qs4)\n";
+                std::cerr << "Invalid --qs '" << qs << "' (expected qs1, qs2, qs3, qs4, or auto)\n";
                 return 2;
             }
         } else if (arg == "--lora" && i + 1 < argc) {

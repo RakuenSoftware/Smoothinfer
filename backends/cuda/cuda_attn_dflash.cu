@@ -78,6 +78,15 @@ void launch_fa2_sm120_fp4(
     bool split_k, bool hi_prec_q, int p_levels,
     uint32_t num_splits, float* partial_o, float* partial_ml, const uint32_t* pos_ptr);
 
+void launch_decode_sm120_fp4(
+    cudaStream_t stream, dim3 grd,
+    const float* q, const uint32_t* k, const uint32_t* v, float* out,
+    uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads, uint32_t n_kv_heads,
+    uint32_t pos_offset, float scale, uint32_t causal, uint32_t sliding_window,
+    float logit_softcap, uint32_t head_dim, uint32_t kv_dt,
+    bool split_k, uint32_t num_splits, float* partial_o, float* partial_ml,
+    const uint32_t* pos_ptr);
+
 void CudaDevice::init_attn_runtime() {
     prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_qk_norm_rope));
 }
@@ -381,6 +390,68 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
                                              float scale, uint32_t kv_dt, Status& out_st) {
     if (p.seq_q < 1u || p.seq_q > 16u) return false;
     if (try_attention_splitk_fa2_i8(q, k, v, out, p, scale, kv_dt, out_st)) return true;
+
+    // Native Blackwell SM120 OMMA.SF.16864 Quad-P decode for ALL NVFP4/Q8_NVFP4/F16_NVFP4 shapes
+    // (seq_q=1..16, HD=64/128/256/512, any seq_kv >= 1): ZERO float extraction or INT8 expansion of NVFP4 KV!
+    if (has_fp4_mma_ && (sm120_fp4_attn_mode() != 0) &&
+        (kv_dt == 5u || kv_dt == 9u || kv_dt == 10u) &&
+        (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
+        p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) {
+        const uint32_t gqa = p.n_heads / p.n_kv_heads;
+        const uint32_t q_per_blk = (gqa <= 16u) ? (16u / gqa) : 1u;
+        const uint32_t h_groups  = (gqa <= 16u) ? 1u : ((gqa + 15u) >> 4u);
+        const uint32_t q_blks    = (p.seq_q + q_per_blk - 1u) / q_per_blk;
+        const uint32_t h_blks    = p.n_kv_heads * h_groups;
+        const uint32_t base_blks = q_blks * h_blks;
+
+        const uint32_t max_kv_all = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
+        const uint32_t q0_max     = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+        const uint32_t min_kv_all = (p.sliding_window > 0u && q0_max > p.sliding_window)
+                                        ? (q0_max - p.sliding_window) : 0u;
+        const uint32_t eff_span   = (max_kv_all > min_kv_all) ? (max_kv_all - min_kv_all) : 0u;
+        const uint32_t n_tiles_kv = std::max<uint32_t>(1u, (eff_span + 63u) >> 6u);
+        const uint32_t cap_splits = (p.seq_q == 1u && p.sliding_window > 0u && p.sliding_window <= 2048u)
+            ? 32u : ((p.seq_q == 1u) ? 128u : 16u);
+        const uint32_t desired_ctas = (p.seq_q == 1u && eff_span >= 4096u)
+            ? std::max<uint32_t>(96u, num_sms_ * 4u)
+            : ((p.seq_q == 1u && eff_span >= 1024u)
+                ? std::max<uint32_t>(96u, num_sms_ * 3u)
+                : std::max<uint32_t>(32u, num_sms_ * 2u));
+        const uint32_t target_splits = std::min<uint32_t>(
+            cap_splits, std::max<uint32_t>(1u, (desired_ctas + base_blks - 1u) / base_blks));
+        const uint32_t num_splits = capturing_graph_
+            ? target_splits
+            : std::min<uint32_t>(target_splits, n_tiles_kv);
+
+        if (num_splits > 1u) {
+            const std::size_t need_po  = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
+            const std::size_t need_ml  = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
+            const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
+            const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
+            if (Status sb = ensure_dev_buf(splitk_po_, need_po, alloc_po); !sb) { out_st = sb; return true; }
+            if (Status sb = ensure_dev_buf(splitk_ml_, need_ml, alloc_ml); !sb) { out_st = sb; return true; }
+        }
+
+        dim3 grd(q_blks, h_blks, num_splits);
+        launch_decode_sm120_fp4(
+            stream_->handle(), grd,
+            static_cast<const float*>(q.native_handle()),
+            static_cast<const uint32_t*>(k.native_handle()),
+            static_cast<const uint32_t*>(v.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap,
+            p.head_dim, kv_dt, num_splits > 1u, num_splits,
+            (num_splits > 1u) ? static_cast<float*>(splitk_po_->native_handle()) : nullptr,
+            (num_splits > 1u) ? static_cast<float*>(splitk_ml_->native_handle()) : nullptr,
+            capturing_graph_ ? d_pos_ : nullptr);
+        out_st = check_launch();
+        if (!out_st || num_splits <= 1u) return true;
+        const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
+        out_st = launch_attention_reduce(*splitk_po_, *splitk_ml_, out,
+                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt, red_blk, false);
+        return true;
+    }
 
     // Pre-warm split-K scratch for seq_q=1..16 (12*16 = 16*12 = 192 splits) so multi-slot graphs never reallocate!
     const uint32_t kMaxSplits = (p.seq_q == 1u) ? 128u : ((p.seq_q <= 12u) ? 16u : 12u);
