@@ -511,23 +511,30 @@ float wg_max_f32(float v) {
 #endif
 
 #ifdef SI_VK_KV_STORE_I8_NVFP4
+shared float s_soar_num[32];
+shared float s_soar_den[32];
+
 void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
-                            out uint out_sc, out uint out_w0, out uint out_w1) {
-    out_sc = 0u; out_w0 = 0u; out_w1 = 0u;
+                            out uint out_sc, out uint out_w0, out uint out_w1,
+                            out float out_snum, out float out_sden) {
+    out_sc = 0u; out_w0 = 0u; out_w1 = 0u; out_snum = 0.0; out_sden = 0.0;
     if (head_scale <= 0.0 || bam <= 0.0) return;
     uint sc6  = f32_to_fp8_e4m3_pos(bam / (6.0 * head_scale));
     uint sc4  = f32_to_fp8_e4m3_pos(bam / (4.0 * head_scale));
     uint sc6c = (sc6 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc6) * 6.0 < bam) ? (sc6 + 1u) : sc6;
     uint sc4c = (sc4 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc4) * 4.0 < bam) ? (sc4 + 1u) : sc4;
-    uint cands[4] = uint[4](sc6, sc6c, sc4, sc4c);
+    uint sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
+    uint sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
+    uint cands[6] = uint[6](sc6, sc6c, sc4, sc4c, sc6m, sc4m);
     uint blen = d1 - d0;
     float bx[16];
     for (uint i = 0u; i < blen; ++i) bx[i] = s_vec[d0 + i];
     float inv_hs = 1.0 / head_scale;
     uint best_sc = sc6, best_w0 = 0u, best_w1 = 0u;
-    float best_loss = 3.402823466e+38;
-    for (int ci = 0; ci < 4; ++ci) {
+    float best_loss = 3.402823466e+38, best_num = 0.0, best_den = 0.0;
+    for (int ci = 0; ci < 6; ++ci) {
         uint c = cands[ci];
+        if (c == 0u) continue;
         bool dup = false;
         for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
         if (dup) continue;
@@ -547,7 +554,7 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
             den  = fma(cv, cv, den);
         }
         if (loss < best_loss * 0.9999 || (loss <= best_loss * 1.0001 && c < best_sc)) {
-            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1;
+            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
         }
         if (den > 0.0 && num > 0.0) {
             uint ls_c = f32_to_fp8_e4m3_pos((num / den) * inv_hs);
@@ -556,7 +563,7 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
                 float de = els - ec;
                 float loss_ls = fma(de, fma(de, den, 2.0 * fma(ec, den, -num)), loss);
                 if (loss_ls < best_loss * 0.9999 || (loss_ls <= best_loss * 1.0001 && ls_c < best_sc)) {
-                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1;
+                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
                 }
             }
         }
@@ -564,6 +571,9 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
     out_sc = best_sc;
     out_w0 = best_w0;
     out_w1 = best_w1;
+    float sb = fp8_e4m3_pos_to_f32(best_sc);
+    out_snum = sb * best_num;
+    out_sden = (sb * sb) * best_den;
 }
 
 bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
@@ -632,9 +642,11 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             float bam = 0.0;
             for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
             if (use_x05) {
-                uint bsc, bw0, bw1;
-                kv_nvfp4_soar_ls_block(d0, d1, head_scale, bam, bsc, bw0, bw1);
+                uint bsc, bw0, bw1; float snum, sden;
+                kv_nvfp4_soar_ls_block(d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
                 s_fp8[tid] = bsc;
+                s_soar_num[tid] = snum;
+                s_soar_den[tid] = sden;
                 if (tid * 2u + 0u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 0u, bw0);
                 if (tid * 2u + 1u < dat_w) write_dst(is_v, dst_base + 1u + sc_w + tid * 2u + 1u, bw1);
             } else {
@@ -642,6 +654,11 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             }
         }
         barrier();
+        if (use_x05 && tid == 0u && head_scale > 0.0) {
+            float tot_num = 0.0, tot_den = 0.0;
+            for (uint b = 0u; b < n_blks; ++b) { tot_num += s_soar_num[b]; tot_den += s_soar_den[b]; }
+            if (tot_den > 0.0 && tot_num > 0.0) write_dst(is_v, dst_base, floatBitsToUint(tot_num / tot_den));
+        }
         for (uint w = tid; w < sc_w; w += 32u) {
             uint pk = 0u;
             for (uint k = 0u; k < 4u; ++k) {

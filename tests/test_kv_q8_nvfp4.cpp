@@ -450,6 +450,8 @@ int main() {
         struct Case { uint32_t sq; float scale; const char* tag; };
         const Case cases[] = {
             {1u,  1.0f / std::sqrt(static_cast<float>(hd)), "dec"},
+            {4u,  1.0f / std::sqrt(static_cast<float>(hd)), "fb4"},
+            {4u,  1.0f, "fb4_unscaled"},
             {12u, 1.0f / std::sqrt(static_cast<float>(hd)), "mq12"},
             {65u, 1.0f / std::sqrt(static_cast<float>(hd)), "pre65"},
             {16u, 1.0f, "unscaled"},

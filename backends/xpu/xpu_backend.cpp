@@ -203,22 +203,26 @@ inline float xpu_exp_eff_to_scale(uint32_t e_eff) noexcept {
 
 inline void xpu_nvfp4_soar_ls_block(const float* buf, uint32_t d0, uint32_t d1,
                                     float head_scale, float bam,
-                                    uint8_t& out_sc, uint32_t& out_w0, uint32_t& out_w1) noexcept {
-    out_sc = 0u; out_w0 = 0u; out_w1 = 0u;
+                                    uint8_t& out_sc, uint32_t& out_w0, uint32_t& out_w1,
+                                    float& out_snum, float& out_sden) noexcept {
+    out_sc = 0u; out_w0 = 0u; out_w1 = 0u; out_snum = 0.0f; out_sden = 0.0f;
     if (head_scale <= 0.0f || bam <= 0.0f) return;
     const uint32_t sc6  = xpu_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
     const uint32_t sc4  = xpu_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
     const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * xpu_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
     const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * xpu_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
-    const uint32_t cands[4] = {sc6, sc6c, sc4, sc4c};
+    const uint32_t sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
+    const uint32_t sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
+    const uint32_t cands[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
     const uint32_t blen = d1 - d0;
     float bx[16];
     for (uint32_t i = 0u; i < blen; ++i) bx[i] = buf[d0 + i];
     const float inv_hs = 1.0f / head_scale;
     uint32_t best_sc = sc6, best_w0 = 0u, best_w1 = 0u;
-    float best_loss = 3.402823466e+38f;
-    for (int ci = 0; ci < 4; ++ci) {
+    float best_loss = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
+    for (int ci = 0; ci < 6; ++ci) {
         const uint32_t c = cands[ci];
+        if (c == 0u) continue;
         bool dup = false;
         for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
         if (dup) continue;
@@ -238,7 +242,7 @@ inline void xpu_nvfp4_soar_ls_block(const float* buf, uint32_t d0, uint32_t d1,
             den  = sycl::fma(cv, cv, den);
         }
         if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
-            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1;
+            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
         }
         if (den > 0.0f && num > 0.0f) {
             const uint32_t ls_c = xpu_f32_to_fp8_e4m3_pos((num / den) * inv_hs);
@@ -247,7 +251,7 @@ inline void xpu_nvfp4_soar_ls_block(const float* buf, uint32_t d0, uint32_t d1,
                 const float de = els - ec;
                 const float loss_ls = sycl::fma(de, sycl::fma(de, den, 2.0f * sycl::fma(ec, den, -num)), loss);
                 if (loss_ls < best_loss * 0.9999f || (loss_ls <= best_loss * 1.0001f && ls_c < best_sc)) {
-                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1;
+                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
                 }
             }
         }
@@ -255,6 +259,9 @@ inline void xpu_nvfp4_soar_ls_block(const float* buf, uint32_t d0, uint32_t d1,
     out_sc = static_cast<uint8_t>(best_sc);
     out_w0 = best_w0;
     out_w1 = best_w1;
+    const float sb = xpu_fp8_e4m3_pos_to_f32(best_sc);
+    out_snum = sb * best_num;
+    out_sden = (sb * sb) * best_den;
 }
 
 inline int32_t xpu_dp4a_s8(uint32_t w, uint32_t a, int32_t acc) noexcept {
@@ -886,20 +893,29 @@ public:
                 const uint32_t dat_w  = (cap + 7u) >> 3u;
                 const float inv_head_6 = (head_scale > 0.0f) ? (1.0f / (6.0f * head_scale)) : 0.0f;
                 uint8_t fp8_s[32];
+                float tot_num = 0.0f, tot_den = 0.0f;
                 for (uint32_t b = 0u; b < n_blks; ++b) {
                     const uint32_t d0 = b << 4u;
                     const uint32_t d1 = (d0 + 16u < cap) ? (d0 + 16u) : cap;
                     float bam = 0.0f;
                     for (uint32_t d = d0; d < d1; ++d) bam = sycl::fmax(bam, sycl::fabs(buf[d]));
                     if (use_x05) {
-                        uint8_t bsc; uint32_t bw0, bw1;
-                        xpu_nvfp4_soar_ls_block(buf, d0, d1, head_scale, bam, bsc, bw0, bw1);
+                        uint8_t bsc; uint32_t bw0, bw1; float snum, sden;
+                        xpu_nvfp4_soar_ls_block(buf, d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
                         fp8_s[b] = bsc;
+                        tot_num += snum;
+                        tot_den += sden;
                         if (b * 2u + 0u < dat_w) dst[1u + sc_w + b * 2u + 0u] = bw0;
                         if (b * 2u + 1u < dat_w) dst[1u + sc_w + b * 2u + 1u] = bw1;
                     } else {
                         fp8_s[b] = static_cast<uint8_t>(head_scale > 0.0f ? xpu_f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u);
                     }
+                }
+                if (use_x05 && tot_den > 0.0f && tot_num > 0.0f) {
+                    const float refined_hs = tot_num / tot_den;
+                    uint32_t rsc_u = 0u;
+                    std::memcpy(&rsc_u, &refined_hs, sizeof(rsc_u));
+                    dst[0] = rsc_u;
                 }
                 for (uint32_t w = 0u; w < sc_w; ++w) {
                     uint32_t pk = 0u;

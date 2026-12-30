@@ -173,7 +173,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             static const bool env_lo_q_sk0 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
             const bool use_hi_q_fp4_sk0 = !env_lo_q_sk0 &&
                 (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
-                (env_hi_q_sk0 || (scale > 0.25f));
+                (env_hi_q_sk0 || true);
             const uint32_t sk_br = want_sm120_fp4_sk ? sm120_fp4_br(p.head_dim, kv_dt, use_hi_q_fp4_sk0) : 128u;
             const uint32_t q_per_blk = sk_br / g_pack;
             const uint32_t q_blks = (p.seq_q + q_per_blk - 1u) / q_per_blk;
@@ -199,12 +199,12 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             static const bool env_lo_q = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
             const std::size_t hi_smem_req = (256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
             const bool use_hi_q = !env_lo_q && (hi_smem_req + 2048u <= max_optin_smem_) &&
-                                  (env_hi_q || (scale > 0.25f));
+                                  (env_hi_q || true);
             if (want_sm120_fp4_sk) {
                 const bool use_dual_p = (fp4_mode != 1);
                 const bool use_hi_q_fp4 = !env_lo_q &&
                     (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
-                    (env_hi_q || (scale > 0.25f));
+                    (env_hi_q || true);
                 launch_fa2_sm120_fp4(
                     stream_->handle(), grd,
                     static_cast<const float*>(q.native_handle()),
@@ -607,7 +607,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
                 static const bool env_lo_q_fp4 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
                 const bool use_hi_q_fp4 = !env_lo_q_fp4 &&
                     (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
-                    (env_hi_q_fp4 || (scale > 0.25f));
+                    (env_hi_q_fp4 || true);
                 const uint32_t fp4_br = sm120_fp4_br(p.head_dim, kv_dt, use_hi_q_fp4);
                 uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                 : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
@@ -664,7 +664,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             const std::size_t hi_smem_req2 = (2u * fa2_br + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
             const std::size_t static_smem_pad = (p.head_dim == 512u) ? 20480u : 4096u;
             const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 + static_smem_pad <= max_optin_smem_) &&
-                                   (env_hi_q2 || (scale > 0.25f));
+                                   (env_hi_q2 || true);
             auto launch_i8_hq = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool HQ>() {
                 constexpr uint32_t kBrV = (HD_V == 512u) ? 32u : 128u;
                 constexpr std::size_t kDynSmem = ((HQ ? (2u * kBrV) : kBrV) + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
@@ -780,7 +780,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             else                         launch_gqa_fa2.template operator()<64u>();
             return check_launch();
         }
-        if (p.head_dim <= 256u) {
+        if (kv_dt <= 2u && p.head_dim <= 256u) {
         dim3 grd((p.seq_q + 31u) / 32u, p.n_heads);
         if (p.head_dim == 64u) {
             si::gpu::k_attention_prefill_wmma<64u><<<grd, 256u, 0, stream_->handle()>>>(

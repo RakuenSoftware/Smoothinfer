@@ -552,6 +552,7 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
         uint8_t* dat_p = dp + 4 + sc_bytes;
         const float inv_head_6 = 1.0f / (6.0f * head_scale);
         const float inv_head_4 = 1.0f / (4.0f * head_scale);
+        float tot_num = 0.0f, tot_den = 0.0f;
         for (uint32_t b = 0; b < n_blks; ++b) {
             const uint32_t d0 = b << 4u;
             const uint32_t d1 = std::min(d0 + 16u, head_dim);
@@ -567,16 +568,20 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                                  ? static_cast<uint8_t>(sc6 + 1u) : sc6;
             const uint8_t sc4c = (sc4 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc4) * 4.0f < blk_amax)
                                  ? static_cast<uint8_t>(sc4 + 1u) : sc4;
-            const uint8_t cands[4] = {sc6, sc6c, sc4, sc4c};
+            const uint8_t sc6m = (sc6 > 1u) ? static_cast<uint8_t>(sc6 - 1u) : sc6;
+            const uint8_t sc4m = (sc4 > 1u) ? static_cast<uint8_t>(sc4 - 1u) : sc4;
+            const uint8_t cands[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
             uint8_t best_sc = sc6;
             uint8_t best_nibs[16] = {};
             float best_loss = 3.402823466e+38f;
+            float best_num = 0.0f, best_den = 0.0f;
             const uint32_t blen = d1 - d0;
             float bx[16];
             for (uint32_t i = 0; i < blen; ++i) bx[i] = sp[d0 + i];
             const float inv_hs = 1.0f / head_scale;
-            for (int ci = 0; ci < 4; ++ci) {
+            for (int ci = 0; ci < 6; ++ci) {
                 const uint8_t c = cands[ci];
+                if (c == 0u) continue;
                 bool dup = false;
                 for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
                 if (dup) continue;
@@ -597,6 +602,8 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                 if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
                     best_loss = loss;
                     best_sc = c;
+                    best_num = num;
+                    best_den = den;
                     std::memcpy(best_nibs, cur_nibs, blen);
                 }
                 // SOAR decoupled least-squares stored scale snapped to E4M3FN (exact zero-second-loop algebraic loss!)
@@ -609,15 +616,24 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                         if (loss_ls < best_loss * 0.9999f || (loss_ls <= best_loss * 1.0001f && ls_c < best_sc)) {
                             best_loss = loss_ls;
                             best_sc = ls_c;
+                            best_num = num;
+                            best_den = den;
                             std::memcpy(best_nibs, cur_nibs, blen);
                         }
                     }
                 }
             }
             sc_p[b] = best_sc;
+            const float sb = fp8_e4m3_pos_to_f32(best_sc);
+            tot_num += sb * best_num;
+            tot_den += (sb * sb) * best_den;
             for (uint32_t d = d0; d < d1; ++d) {
                 dat_p[d >> 1u] |= static_cast<uint8_t>((best_nibs[d - d0] & 0x0Fu) << ((d & 1u) * 4u));
             }
+        }
+        if (tot_den > 0.0f && tot_num > 0.0f) {
+            const float refined_hs = tot_num / tot_den;
+            std::memcpy(dp, &refined_hs, sizeof(float));
         }
     }
 }

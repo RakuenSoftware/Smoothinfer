@@ -3222,23 +3222,27 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
 
 __device__ __forceinline__ void kv_nvfp4_soar_ls_block_dev(const float* s_buf, uint32_t d0, uint32_t d1,
                                                            float head_scale, float bam,
-                                                           uint8_t& out_sc, uint32_t& out_w0, uint32_t& out_w1) {
-    out_sc = 0u; out_w0 = 0u; out_w1 = 0u;
+                                                           uint8_t& out_sc, uint32_t& out_w0, uint32_t& out_w1,
+                                                           float& out_snum, float& out_sden) {
+    out_sc = 0u; out_w0 = 0u; out_w1 = 0u; out_snum = 0.0f; out_sden = 0.0f;
     if (head_scale <= 0.0f || bam <= 0.0f) return;
     const uint32_t sc6  = kv_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
     const uint32_t sc4  = kv_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
     const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
     const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * kv_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
-    const uint32_t cands[4] = {sc6, sc6c, sc4, sc4c};
+    const uint32_t sc6m = (sc6 > 1u) ? (sc6 - 1u) : sc6;
+    const uint32_t sc4m = (sc4 > 1u) ? (sc4 - 1u) : sc4;
+    const uint32_t cands[6] = {sc6, sc6c, sc4, sc4c, sc6m, sc4m};
     const uint32_t blen = d1 - d0;
     float bx[16];
     #pragma unroll
     for (uint32_t i = 0u; i < 16u; ++i) bx[i] = (i < blen) ? s_buf[d0 + i] : 0.0f;
     const float inv_hs = 1.0f / head_scale;
     uint32_t best_sc = sc6, best_w0 = 0u, best_w1 = 0u;
-    float best_loss = 3.402823466e+38f;
-    for (int ci = 0; ci < 4; ++ci) {
+    float best_loss = 3.402823466e+38f, best_num = 0.0f, best_den = 0.0f;
+    for (int ci = 0; ci < 6; ++ci) {
         const uint32_t c = cands[ci];
+        if (c == 0u) continue;
         bool dup = false;
         for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
         if (dup) continue;
@@ -3258,7 +3262,7 @@ __device__ __forceinline__ void kv_nvfp4_soar_ls_block_dev(const float* s_buf, u
             den  = fmaf(cv, cv, den);
         }
         if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
-            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1;
+            best_loss = loss; best_sc = c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
         }
         if (den > 0.0f && num > 0.0f) {
             const uint32_t ls_c = kv_f32_to_fp8_e4m3_pos((num / den) * inv_hs);
@@ -3267,7 +3271,7 @@ __device__ __forceinline__ void kv_nvfp4_soar_ls_block_dev(const float* s_buf, u
                 const float de = els - ec;
                 const float loss_ls = fmaf(de, fmaf(de, den, 2.0f * fmaf(ec, den, -num)), loss);
                 if (loss_ls < best_loss * 0.9999f || (loss_ls <= best_loss * 1.0001f && ls_c < best_sc)) {
-                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1;
+                    best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1; best_num = num; best_den = den;
                 }
             }
         }
@@ -3275,6 +3279,9 @@ __device__ __forceinline__ void kv_nvfp4_soar_ls_block_dev(const float* s_buf, u
     out_sc = static_cast<uint8_t>(best_sc);
     out_w0 = best_w0;
     out_w1 = best_w1;
+    const float sb = kv_fp8_e4m3_pos_to_f32(best_sc);
+    out_snum = sb * best_num;
+    out_sden = (sb * sb) * best_den;
 }
 
 __global__ void __launch_bounds__(64)
@@ -3604,9 +3611,11 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             float bam = 0.0f;
             for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_head[d]));
             if (use_x05) {
-                uint8_t bsc; uint32_t bw0, bw1;
-                kv_nvfp4_soar_ls_block_dev(s_head, d0, d1, head_scale, bam, bsc, bw0, bw1);
+                uint8_t bsc; uint32_t bw0, bw1; float snum, sden;
+                kv_nvfp4_soar_ls_block_dev(s_head, d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
                 s_fp8[tid] = bsc;
+                s_red[tid] = snum;
+                s_red[32u + tid] = sden;
                 if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = bw0;
                 if (tid * 2u + 1u < dat_w) dst[1u + sc_w + tid * 2u + 1u] = bw1;
             } else {
@@ -3614,6 +3623,11 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             }
         }
         __syncthreads();
+        if (use_x05 && tid == 0u && head_scale > 0.0f) {
+            float tot_num = 0.0f, tot_den = 0.0f;
+            for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
+            if (tot_den > 0.0f && tot_num > 0.0f) dst[0] = __float_as_uint(tot_num / tot_den);
+        }
         for (uint32_t w = tid; w < sc_w; w += 64u) {
             uint32_t pk = 0u;
             for (uint32_t k = 0u; k < 4u; ++k) {
@@ -3853,9 +3867,11 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
             float bam = 0.0f;
             for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_vec[d]));
             if (use_x05) {
-                uint8_t bsc; uint32_t bw0, bw1;
-                kv_nvfp4_soar_ls_block_dev(s_vec, d0, d1, head_scale, bam, bsc, bw0, bw1);
+                uint8_t bsc; uint32_t bw0, bw1; float snum, sden;
+                kv_nvfp4_soar_ls_block_dev(s_vec, d0, d1, head_scale, bam, bsc, bw0, bw1, snum, sden);
                 s_fp8[tid] = bsc;
+                s_red[tid] = snum;
+                s_red[32u + tid] = sden;
                 if (tid * 2u + 0u < dat_w) dst[1u + sc_w + tid * 2u + 0u] = bw0;
                 if (tid * 2u + 1u < dat_w) dst[1u + sc_w + tid * 2u + 1u] = bw1;
             } else {
@@ -3863,6 +3879,11 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
             }
         }
         __syncthreads();
+        if (use_x05 && tid == 0u && head_scale > 0.0f) {
+            float tot_num = 0.0f, tot_den = 0.0f;
+            for (uint32_t b = 0u; b < n_blks; ++b) { tot_num += s_red[b]; tot_den += s_red[32u + b]; }
+            if (tot_den > 0.0f && tot_num > 0.0f) dst[0] = __float_as_uint(tot_num / tot_den);
+        }
 
         for (uint32_t w = tid; w < sc_w; w += 64u) {
             uint32_t pk = 0u;
