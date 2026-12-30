@@ -375,6 +375,7 @@ public:
     virtual const DeviceInfo& info() const noexcept = 0;
     virtual DeviceInfo& mutable_info() noexcept = 0;
     virtual uint64_t query_free_mem_bytes() const noexcept { return info().mem_avail_bytes; }
+    virtual uint64_t reusable_scratch_bytes() const noexcept { return 0u; }
 
     virtual StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain = MemDomain::DeviceLocal) = 0;
 
@@ -1338,6 +1339,50 @@ public:
                                         float gate_cap, float up_cap) {
         (void)stream; (void)gate; (void)up; (void)out; (void)count; (void)gate_cap; (void)up_cap;
         return Status::unimplemented(info().id + ": op_inkling2_situ_mul not implemented");
+    }
+
+    // Direct single-allocation load-time upload of N%128==0 planar NVFP4 weights into one concatenated GPU buffer
+    // using bounded pinned host staging (zero temporary GPU allocations). Populates out_views[i] as RAII sub-views
+    // pointing directly into the returned concatenated buffer with bit-identical packed codes and swizzled scales.
+    virtual StatusOr<BufferPtr> upload_concat_nvfp4_weights(const void* const* srcs, const uint64_t* rows,
+                                                            uint32_t count, uint64_t cols, MemDomain domain,
+                                                            std::vector<BufferPtr>& out_views,
+                                                            std::vector<float>& out_rel_scales) {
+        (void)srcs; (void)rows; (void)count; (void)cols; (void)domain;
+        (void)out_views; (void)out_rel_scales;
+        return Status::unimplemented(info().id + ": upload_concat_nvfp4_weights not implemented");
+    }
+
+    // Fused prefill NVFP4 FFN: single [M, 2*FF] Gate+Up GEMM (FP16/F32 scratch) -> fused SiLU/GeLU*mul->NVFP4 -> Down GEMM.
+    virtual Status op_fused_ffn_nvfp4(Stream& stream, const Buffer& x,
+                                      const Buffer& w_gate_up_cat, const Buffer& w_down,
+                                      Buffer& scratch_gu, Buffer& out,
+                                      uint32_t M, uint32_t FF, uint32_t H,
+                                      float rel_g, float rel_u, float alpha_d, bool gelu) {
+        (void)stream; (void)x; (void)w_gate_up_cat; (void)w_down; (void)scratch_gu; (void)out;
+        (void)M; (void)FF; (void)H; (void)rel_g; (void)rel_u; (void)alpha_d; (void)gelu;
+        return Status::unimplemented(info().id + ": op_fused_ffn_nvfp4 not implemented");
+    }
+
+    // Fused prefill NVFP4 Q+G+K+V concatenated GEMM + 1-pass split & per-slice rescale.
+    virtual Status op_fused_qkvg_cat_nvfp4(Stream& stream, const Buffer& x,
+                                           const Buffer& w_cat, Buffer& scratch_cat,
+                                           Buffer* const* outs, const uint32_t* ns,
+                                           const float* rel_scales, uint32_t count,
+                                           uint32_t M, uint32_t K) {
+        (void)stream; (void)x; (void)w_cat; (void)scratch_cat; (void)outs;
+        (void)ns; (void)rel_scales; (void)count; (void)M; (void)K;
+        return Status::unimplemented(info().id + ": op_fused_qkvg_cat_nvfp4 not implemented");
+    }
+
+    // Fused sigmoid(gate) * y -> direct multi-plane NVFP4 quantization -> O_proj GEMM (zero DRAM round-trip).
+    virtual Status op_sigmoid_mul_gemm(Stream& stream, const Buffer& gate, const Buffer& y,
+                                       const Buffer& w_out, Buffer& out,
+                                       uint32_t M, uint32_t N, uint32_t K,
+                                       DType w_dt, float alpha) {
+        (void)stream; (void)gate; (void)y; (void)w_out; (void)out;
+        (void)M; (void)N; (void)K; (void)w_dt; (void)alpha;
+        return Status::unimplemented(info().id + ": op_sigmoid_mul_gemm not implemented");
     }
 };
 

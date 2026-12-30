@@ -285,13 +285,14 @@ def quantize_weight_w8a8(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(q), np.ascontiguousarray(scales)
 
 
-def quantize_weight_nvfp4(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def quantize_weight_nvfp4(w_f32: np.ndarray, use_soar: bool = True) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Pack FP32[N, K] (K % 16 == 0) into ModelOpt / compressed-tensors NVFP4 layout:
       - weight_packed : U8[N, K // 2] (low nibble = even col, high nibble = odd col)
       - weight_scale  : F8_E4M3[N, K // 16] (positive E4M3FN micro-scales)
       - weight_scale_2: F32[1] (outer scale multiplier)
-    Recomputes ALL block-16 micro-scales and global scale AFTER SmoothQuant folding.
+    When use_soar=True (default), applies zero-byte SOAR-LS v2 (6-candidate algebraic inner LS
+    micro-scale selection + closed-form FP32 outer least-squares weight_scale_2 refinement).
     """
     assert w_f32.ndim == 2
     N, K = w_f32.shape
@@ -304,22 +305,73 @@ def quantize_weight_nvfp4(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np
             np.zeros((N, K // 16), dtype=np.uint8),
             np.array([1.0], dtype=np.float32),
         )
-    weight_scale_2 = np.float32(max(global_amax / (448.0 * 6.0), 1e-12))
-    blocks = w_f32.reshape(N, K // 16, 16)
+    outer = max(global_amax / (448.0 * 6.0), 1e-12)
+    blocks = w_f32.reshape(N, K // 16, 16).astype(np.float32, copy=False)
     blk_amax = np.max(np.abs(blocks), axis=2)
-    raw_blk_sc = blk_amax / (6.0 * float(weight_scale_2))
-    sc_u8, sc_f32 = encode_e4m3fn_pos(raw_blk_sc)
-    eff_sc = (float(weight_scale_2) * sc_f32)[:, :, None]
-    normed = np.where(eff_sc > 0.0, blocks / np.maximum(eff_sc, 1e-30), 0.0)
-    sign = (normed < 0.0).astype(np.uint8) << np.uint8(3)
-    mag = np.abs(normed)
-    code = np.searchsorted(_E2M1_THRESHOLDS, mag, side="right").astype(np.uint8)
-    nib = (sign | code).reshape(N, K)
-    packed = (nib[:, 0::2] & np.uint8(0x0F)) | ((nib[:, 1::2] & np.uint8(0x0F)) << np.uint8(4))
+
+    if not use_soar:
+        weight_scale_2 = np.float32(outer)
+        raw_blk_sc = blk_amax / (6.0 * float(weight_scale_2))
+        sc_u8, sc_f32 = encode_e4m3fn_pos(raw_blk_sc)
+        eff_sc = (float(weight_scale_2) * sc_f32)[:, :, None]
+        normed = np.where(eff_sc > 0.0, blocks / np.maximum(eff_sc, 1e-30), 0.0)
+        sign = (normed < 0.0).astype(np.uint8) << np.uint8(3)
+        code = np.searchsorted(_E2M1_THRESHOLDS, np.abs(normed), side="right").astype(np.uint8)
+        nib = (sign | code).reshape(N, K)
+        packed = (nib[:, 0::2] & np.uint8(0x0F)) | ((nib[:, 1::2] & np.uint8(0x0F)) << np.uint8(4))
+        return (
+            np.ascontiguousarray(packed, dtype=np.uint8),
+            np.ascontiguousarray(sc_u8, dtype=np.uint8),
+            np.array([weight_scale_2], dtype=np.float32),
+        )
+
+    # Zero-byte SOAR-LS v2: 6-candidate algebraic inner LS + closed-form FP32 outer LS
+    raw6 = np.clip(blk_amax / (6.0 * outer), 0.0, 448.0)
+    raw4 = np.clip(blk_amax / (4.0 * outer), 0.0, 448.0)
+    i6_nr, _ = encode_e4m3fn_pos(raw6)
+    i4_nr, _ = encode_e4m3fn_pos(raw4)
+    i6_hi = np.clip(np.searchsorted(_E4M3_POS_LUT, raw6, side="left"), 0, 126).astype(np.uint8)
+    i4_hi = np.clip(np.searchsorted(_E4M3_POS_LUT, raw4, side="left"), 0, 126).astype(np.uint8)
+    cands = [
+        i6_nr, i6_hi, i4_nr, i4_hi,
+        np.maximum(i6_nr.astype(np.int32) - 1, 1).astype(np.uint8),
+        np.maximum(i4_nr.astype(np.int32) - 1, 1).astype(np.uint8),
+    ]
+    best_obj = np.full(blk_amax.shape, -1e30, dtype=np.float32)
+    best_sc_u8 = np.zeros(blk_amax.shape, dtype=np.uint8)
+    best_sc_f32 = np.zeros(blk_amax.shape, dtype=np.float32)
+    best_nib = np.zeros(blocks.shape, dtype=np.uint8)
+    best_qval = np.zeros(blocks.shape, dtype=np.float32)
+    for ci in cands:
+        sc_try = _E4M3_POS_LUT[ci]
+        eff_try = (outer * sc_try)[:, :, None]
+        normed = np.where(eff_try > 0.0, blocks / np.maximum(eff_try, 1e-30), 0.0)
+        sign = (normed < 0.0).astype(np.uint8) << np.uint8(3)
+        code = np.searchsorted(_E2M1_THRESHOLDS, np.abs(normed), side="right").astype(np.uint8)
+        qval = np.copysign(_E2M1_MAGS[code], normed)
+        dot_xq = np.sum(blocks * qval, axis=2)
+        dot_qq = np.sum(qval * qval, axis=2)
+        s_ls = np.where(dot_qq > 0.0, dot_xq / np.maximum(dot_qq * outer, 1e-30), 0.0)
+        ls_u8, ls_f32 = encode_e4m3fn_pos(s_ls)
+        eff_ls = outer * ls_f32
+        obj = 2.0 * eff_ls * dot_xq - (eff_ls * eff_ls) * dot_qq
+        better = obj > best_obj
+        best_obj = np.where(better, obj, best_obj)
+        best_sc_u8 = np.where(better, ls_u8, best_sc_u8)
+        best_sc_f32 = np.where(better, ls_f32, best_sc_f32)
+        best_nib = np.where(better[:, :, None], sign | code, best_nib)
+        best_qval = np.where(better[:, :, None], qval, best_qval)
+
+    dq_unit = best_qval * best_sc_f32[:, :, None]
+    num = float(np.sum(blocks * dq_unit, dtype=np.float64))
+    den = float(np.sum(dq_unit * dq_unit, dtype=np.float64))
+    outer_ls = np.float32(num / den) if den > 0.0 else np.float32(outer)
+    nib_2d = best_nib.reshape(N, K)
+    packed = (nib_2d[:, 0::2] & np.uint8(0x0F)) | ((nib_2d[:, 1::2] & np.uint8(0x0F)) << np.uint8(4))
     return (
         np.ascontiguousarray(packed, dtype=np.uint8),
-        np.ascontiguousarray(sc_u8, dtype=np.uint8),
-        np.array([weight_scale_2], dtype=np.float32),
+        np.ascontiguousarray(best_sc_u8, dtype=np.uint8),
+        np.array([outer_ls], dtype=np.float32),
     )
 
 
@@ -369,6 +421,60 @@ def _fake_quant_nvfp4_np(x: np.ndarray, per_row_outer: bool = False) -> np.ndarr
     return dq.reshape(N, K).astype(np.float32)
 
 
+def _fake_quant_nvfp4_soar_np(x: np.ndarray, col_weights: Optional[np.ndarray] = None) -> np.ndarray:
+    """Zero-byte SOAR-LS v2 NVFP4 weight fake-quantization (activation-weighted 6-candidate per-16 scale MSE search)."""
+    N, K = x.shape
+    if K % 16 != 0:
+        return x
+    g_amax = float(np.max(np.abs(x)))
+    if g_amax == 0.0:
+        return np.zeros_like(x, dtype=np.float32)
+    outer_f = max(g_amax / (448.0 * 6.0), 1e-12)
+    blks = x.reshape(N, K // 16, 16).astype(np.float32, copy=False)
+    cw = col_weights.reshape(1, K // 16, 16).astype(np.float32, copy=False) if col_weights is not None else None
+    bam = np.max(np.abs(blks), axis=2)
+    base_raw = bam / (6.0 * outer_f)
+    best_mse = np.full(bam.shape, np.inf, dtype=np.float32)
+    best_dq = np.zeros_like(blks, dtype=np.float32)
+    for mult in (0.76, 0.84, 0.92, 1.00, 1.12, 1.25):
+        _, sc_f32 = encode_e4m3fn_pos(base_raw * mult)
+        eff = (outer_f * sc_f32)[:, :, None]
+        normed = np.where(eff > 0.0, blks / np.maximum(eff, 1e-30), 0.0)
+        code = np.searchsorted(_E2M1_THRESHOLDS, np.abs(normed), side="right")
+        dq = np.copysign(_E2M1_MAGS[code], normed) * eff
+        diff2 = (blks - dq) ** 2
+        mse = np.sum(diff2 * cw, axis=2) if cw is not None else np.sum(diff2, axis=2)
+        better = mse < best_mse
+        best_mse = np.where(better, mse, best_mse)
+        best_dq = np.where(better[:, :, None], dq, best_dq)
+    return best_dq.reshape(N, K).astype(np.float32)
+
+
+def _fake_quant_nvfp4_multi_np(x: np.ndarray, levels: int = 3) -> np.ndarray:
+    """Peak-4.0 Multi-Plane NVFP4 activation fake-quantization matching CUDA W4A8_FP4 (L=2) & W4A12_FP4 (L=3)."""
+    N, K = x.shape
+    if K % 16 != 0:
+        return x
+    if levels <= 1:
+        return _fake_quant_nvfp4_np(x, per_row_outer=True)
+    blks = x.reshape(N, K // 16, 16).astype(np.float32, copy=False)
+    bam = np.max(np.abs(blks), axis=2)
+    _, sc_f32 = encode_e4m3fn_pos(bam * 0.25)
+    eff = sc_f32[:, :, None]
+    inv_eff = np.where(eff > 0.0, 1.0 / np.maximum(eff, 1e-30), 0.0)
+    rem = blks * inv_eff
+    acc = np.zeros_like(blks, dtype=np.float32)
+    plane_scale = 1.0
+    for lv in range(levels):
+        code = np.searchsorted(_E2M1_THRESHOLDS, np.abs(rem), side="right")
+        dq = np.copysign(_E2M1_MAGS[code], rem)
+        acc += dq * plane_scale
+        if lv + 1 < levels:
+            rem = (rem - dq) * 8.0
+            plane_scale *= 0.125
+    return (acc * eff).reshape(N, K).astype(np.float32)
+
+
 def optimize_group_alpha_np(
     h_sub: np.ndarray,
     a_vec: np.ndarray,
@@ -389,20 +495,28 @@ def optimize_group_alpha_np(
     best_nv_bal = (float("inf"), 0.0)
     best_nv_a4 = (float("inf"), 0.0)
     best_nv_a16 = (float("inf"), 0.0)
+    best_nv_a8s = (float("inf"), 0.0)
+    best_nv_a12s = (float("inf"), 0.0)
     id_w8a8 = float("inf")
     id_nv_bal = float("inf")
     id_nv_a4 = float("inf")
     id_nv_a16 = float("inf")
+    id_nv_a8s = float("inf")
+    id_nv_a12s = float("inf")
 
     for alpha in alpha_grid:
         s = compute_smooth_scales_np(a_vec, w_max, float(alpha))
         h_s = h_sub / s[None, :]
         h_q8 = _fake_quant_i8_per_row_np(h_s)
         h_q4 = _fake_quant_nvfp4_np(h_s, per_row_outer=True) if can_nvfp4 else None
+        h_q8m = _fake_quant_nvfp4_multi_np(h_s, levels=2) if can_nvfp4 else None
+        h_q12m = _fake_quant_nvfp4_multi_np(h_s, levels=3) if can_nvfp4 else None
 
         err_w8 = 0.0
         err_a4 = 0.0
         err_a16 = 0.0
+        err_a8s = 0.0
+        err_a12s = 0.0
         for w, y_ref in zip(w_list, y_refs):
             w_s = w * s[None, :]
             w_q8 = _fake_quant_i8_per_row_np(w_s)
@@ -410,18 +524,28 @@ def optimize_group_alpha_np(
             err_w8 += float(np.sum(d8 * d8))
             if can_nvfp4:
                 w_q4 = _fake_quant_nvfp4_np(w_s, per_row_outer=False)
+                cw = np.mean(h_s * h_s, axis=0)
+                w_soar = _fake_quant_nvfp4_soar_np(w_s, col_weights=cw)
                 d16 = (h_s @ w_q4.T) - y_ref
                 d4 = (h_q4 @ w_q4.T) - y_ref
+                d8s = (h_q8m @ w_soar.T) - y_ref
+                d12s = (h_q12m @ w_soar.T) - y_ref
                 err_a16 += float(np.sum(d16 * d16))
                 err_a4 += float(np.sum(d4 * d4))
+                err_a8s += float(np.sum(d8s * d8s))
+                err_a12s += float(np.sum(d12s * d12s))
 
         rel_w8 = err_w8 / ref_energy
         rel_a4 = err_a4 / ref_energy if can_nvfp4 else rel_w8
         rel_a16 = err_a16 / ref_energy if can_nvfp4 else rel_w8
+        rel_a8s = err_a8s / ref_energy if can_nvfp4 else rel_w8
+        rel_a12s = err_a12s / ref_energy if can_nvfp4 else rel_w8
         rel_bal = 0.65 * rel_a4 + 0.35 * rel_a16
 
         if alpha == 0.0:
-            id_w8a8, id_nv_bal, id_nv_a4, id_nv_a16 = rel_w8, rel_bal, rel_a4, rel_a16
+            id_w8a8, id_nv_bal, id_nv_a4, id_nv_a16, id_nv_a8s, id_nv_a12s = (
+                rel_w8, rel_bal, rel_a4, rel_a16, rel_a8s, rel_a12s
+            )
         if rel_w8 < best_w8a8[0]:
             best_w8a8 = (rel_w8, float(alpha))
         if rel_bal < best_nv_bal[0]:
@@ -430,12 +554,18 @@ def optimize_group_alpha_np(
             best_nv_a4 = (rel_a4, float(alpha))
         if rel_a16 < best_nv_a16[0]:
             best_nv_a16 = (rel_a16, float(alpha))
+        if rel_a8s < best_nv_a8s[0]:
+            best_nv_a8s = (rel_a8s, float(alpha))
+        if rel_a12s < best_nv_a12s[0]:
+            best_nv_a12s = (rel_a12s, float(alpha))
 
     return {
         "best_alpha_w8a8": best_w8a8[1],
         "best_alpha_nvfp4": best_nv_bal[1],
         "best_alpha_nvfp4_w4a4": best_nv_a4[1],
         "best_alpha_nvfp4_w4a16": best_nv_a16[1],
+        "best_alpha_nvfp4_w4a8_soar": best_nv_a8s[1],
+        "best_alpha_nvfp4_w4a12_soar": best_nv_a12s[1],
         "id_rel_mse_w8a8": id_w8a8,
         "best_rel_mse_w8a8": best_w8a8[0],
         "id_rel_mse_nvfp4": id_nv_bal,
@@ -444,6 +574,10 @@ def optimize_group_alpha_np(
         "best_rel_mse_nvfp4_w4a4": best_nv_a4[0],
         "id_rel_mse_nvfp4_w4a16": id_nv_a16,
         "best_rel_mse_nvfp4_w4a16": best_nv_a16[0],
+        "id_rel_mse_nvfp4_w4a8_soar": id_nv_a8s,
+        "best_rel_mse_nvfp4_w4a8_soar": best_nv_a8s[0],
+        "id_rel_mse_nvfp4_w4a12_soar": id_nv_a12s,
+        "best_rel_mse_nvfp4_w4a12_soar": best_nv_a12s[0],
         "opt_tokens": int(h_sub.shape[0]),
     }
 
@@ -456,6 +590,7 @@ def optimize_group_alpha_torch(
     t_e2m1_thr,
     t_e2m1_mags,
     alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+    downstream_fn=None,
 ) -> Dict[str, Any]:
     """GPU-accelerated per-group SmoothQuant alpha optimization for W8A8 and NVFP4."""
     import torch
@@ -498,18 +633,71 @@ def optimize_group_alpha_torch(
         dq = torch.copysign(t_e2m1_mags[code], normed) * eff
         return dq.view(N, K)
 
-    # Use BF16 matmul for fast Tensor Core evaluation on RTX 5080, accumulating squared errors in FP32
+    def fq_nvfp4_soar(x, col_weights=None):
+        N, K = x.shape
+        gam = float(x.abs().max().item())
+        if gam == 0.0:
+            return torch.zeros_like(x)
+        outer = max(gam / (448.0 * 6.0), 1e-12)
+        blks = x.view(N, K // 16, 16)
+        cw = col_weights.view(1, K // 16, 16) if col_weights is not None else None
+        bam = blks.abs().amax(dim=2)
+        base_raw = bam / (6.0 * outer)
+        best_mse = torch.full(bam.shape, float("inf"), device=x.device, dtype=torch.float32)
+        best_dq = torch.zeros_like(blks)
+        for mult in (0.76, 0.84, 0.92, 1.00, 1.12, 1.25):
+            raw_sc = (base_raw * mult).clamp(0.0, 448.0)
+            idx = torch.searchsorted(t_e4m3_vals, raw_sc, right=False).clamp(0, 126)
+            prev = (idx - 1).clamp(min=0)
+            best = torch.where((raw_sc - t_e4m3_vals[prev]).abs() <= (t_e4m3_vals[idx] - raw_sc).abs(), prev, idx)
+            eff = (outer * t_e4m3_vals[best])[:, :, None]
+            normed = torch.where(eff > 0.0, blks / eff.clamp(min=1e-30), torch.zeros_like(blks))
+            code = torch.searchsorted(t_e2m1_thr, normed.abs(), right=True)
+            dq = torch.copysign(t_e2m1_mags[code], normed) * eff
+            diff2 = (blks - dq).pow(2)
+            mse = (diff2 * cw).sum(dim=2) if cw is not None else diff2.sum(dim=2)
+            better = mse < best_mse
+            best_mse = torch.where(better, mse, best_mse)
+            best_dq = torch.where(better[:, :, None], dq, best_dq)
+        return best_dq.view(N, K)
+
+    def fq_nvfp4_multi(x, levels: int):
+        N, K = x.shape
+        blks = x.view(N, K // 16, 16)
+        raw_sc = (blks.abs().amax(dim=2) * 0.25).clamp(0.0, 448.0)
+        idx = torch.searchsorted(t_e4m3_vals, raw_sc, right=False).clamp(0, 126)
+        prev = (idx - 1).clamp(min=0)
+        best = torch.where((raw_sc - t_e4m3_vals[prev]).abs() <= (t_e4m3_vals[idx] - raw_sc).abs(), prev, idx)
+        eff = t_e4m3_vals[best][:, :, None]
+        rem = torch.where(eff > 0.0, blks / eff.clamp(min=1e-30), torch.zeros_like(blks))
+        acc = torch.zeros_like(blks)
+        ps = 1.0
+        for lv in range(levels):
+            code = torch.searchsorted(t_e2m1_thr, rem.abs(), right=True)
+            dq = torch.copysign(t_e2m1_mags[code], rem)
+            acc = acc + dq * ps
+            if lv + 1 < levels:
+                rem = (rem - dq) * 8.0
+                ps *= 0.125
+        return (acc * eff).view(N, K)
+
+    # Use FP32/TC matmul; when downstream_fn is provided, evaluate actual downstream nonlinear block output!
     y_refs = [F.linear(h_sub, w) for w in w_list]
-    ref_energy = max(sum(float(y.pow(2).sum().item()) for y in y_refs), 1e-12)
+    d_ref = downstream_fn(y_refs) if downstream_fn is not None else None
+    ref_energy = max(float(d_ref.pow(2).sum().item()) if d_ref is not None else sum(float(y.pow(2).sum().item()) for y in y_refs), 1e-12)
 
     best_w8a8 = (float("inf"), 0.0)
     best_nv_bal = (float("inf"), 0.0)
     best_nv_a4 = (float("inf"), 0.0)
     best_nv_a16 = (float("inf"), 0.0)
+    best_nv_a8s = (float("inf"), 0.0)
+    best_nv_a12s = (float("inf"), 0.0)
     id_w8a8 = float("inf")
     id_nv_bal = float("inf")
     id_nv_a4 = float("inf")
     id_nv_a16 = float("inf")
+    id_nv_a8s = float("inf")
+    id_nv_a12s = float("inf")
 
     for alpha in alpha_grid:
         a_f = float(alpha)
@@ -521,26 +709,55 @@ def optimize_group_alpha_torch(
         h_s = h_sub / s[None, :]
         h_q8 = fq_i8_row(h_s)
         h_q4 = fq_nvfp4(h_s, per_row_outer=True) if can_nvfp4 else None
+        h_q8m = fq_nvfp4_multi(h_s, 2) if can_nvfp4 else None
+        h_q12m = fq_nvfp4_multi(h_s, 3) if can_nvfp4 else None
 
-        err_w8 = 0.0
-        err_a4 = 0.0
-        err_a16 = 0.0
-        for w, y_ref in zip(w_list, y_refs):
-            w_s = w * s[None, :]
-            w_q8 = fq_i8_row(w_s)
-            err_w8 += float((F.linear(h_q8, w_q8) - y_ref).pow(2).sum().item())
+        if d_ref is not None:
+            y_w8 = [F.linear(h_q8, fq_i8_row(w * s[None, :])) for w in w_list]
+            err_w8 = float((downstream_fn(y_w8) - d_ref).pow(2).sum().item())
             if can_nvfp4:
-                w_q4 = fq_nvfp4(w_s, per_row_outer=False)
-                err_a16 += float((F.linear(h_s, w_q4) - y_ref).pow(2).sum().item())
-                err_a4 += float((F.linear(h_q4, w_q4) - y_ref).pow(2).sum().item())
+                wq4s = [fq_nvfp4(w * s[None, :], per_row_outer=False) for w in w_list]
+                cw_t = h_s.pow(2).mean(dim=0)
+                wsoar = [fq_nvfp4_soar(w * s[None, :], col_weights=cw_t) for w in w_list]
+                y_a16 = [F.linear(h_s, wq) for wq in wq4s]
+                y_a4 = [F.linear(h_q4, wq) for wq in wq4s]
+                y_a8s = [F.linear(h_q8m, wq) for wq in wsoar]
+                y_a12s = [F.linear(h_q12m, wq) for wq in wsoar]
+                err_a16 = float((downstream_fn(y_a16) - d_ref).pow(2).sum().item())
+                err_a4 = float((downstream_fn(y_a4) - d_ref).pow(2).sum().item())
+                err_a8s = float((downstream_fn(y_a8s) - d_ref).pow(2).sum().item())
+                err_a12s = float((downstream_fn(y_a12s) - d_ref).pow(2).sum().item())
+            else:
+                err_a4 = err_a16 = err_a8s = err_a12s = err_w8
+        else:
+            err_w8 = 0.0
+            err_a4 = 0.0
+            err_a16 = 0.0
+            err_a8s = 0.0
+            err_a12s = 0.0
+            for w, y_ref in zip(w_list, y_refs):
+                w_s = w * s[None, :]
+                w_q8 = fq_i8_row(w_s)
+                err_w8 += float((F.linear(h_q8, w_q8) - y_ref).pow(2).sum().item())
+                if can_nvfp4:
+                    w_q4 = fq_nvfp4(w_s, per_row_outer=False)
+                    w_soar = fq_nvfp4_soar(w_s, col_weights=h_s.pow(2).mean(dim=0))
+                    err_a16 += float((F.linear(h_s, w_q4) - y_ref).pow(2).sum().item())
+                    err_a4 += float((F.linear(h_q4, w_q4) - y_ref).pow(2).sum().item())
+                    err_a8s += float((F.linear(h_q8m, w_soar) - y_ref).pow(2).sum().item())
+                    err_a12s += float((F.linear(h_q12m, w_soar) - y_ref).pow(2).sum().item())
 
         rel_w8 = err_w8 / ref_energy
         rel_a4 = err_a4 / ref_energy if can_nvfp4 else rel_w8
         rel_a16 = err_a16 / ref_energy if can_nvfp4 else rel_w8
+        rel_a8s = err_a8s / ref_energy if can_nvfp4 else rel_w8
+        rel_a12s = err_a12s / ref_energy if can_nvfp4 else rel_w8
         rel_bal = 0.65 * rel_a4 + 0.35 * rel_a16
 
         if a_f == 0.0:
-            id_w8a8, id_nv_bal, id_nv_a4, id_nv_a16 = rel_w8, rel_bal, rel_a4, rel_a16
+            id_w8a8, id_nv_bal, id_nv_a4, id_nv_a16, id_nv_a8s, id_nv_a12s = (
+                rel_w8, rel_bal, rel_a4, rel_a16, rel_a8s, rel_a12s
+            )
         if rel_w8 < best_w8a8[0]:
             best_w8a8 = (rel_w8, a_f)
         if rel_bal < best_nv_bal[0]:
@@ -549,12 +766,18 @@ def optimize_group_alpha_torch(
             best_nv_a4 = (rel_a4, a_f)
         if rel_a16 < best_nv_a16[0]:
             best_nv_a16 = (rel_a16, a_f)
+        if rel_a8s < best_nv_a8s[0]:
+            best_nv_a8s = (rel_a8s, a_f)
+        if rel_a12s < best_nv_a12s[0]:
+            best_nv_a12s = (rel_a12s, a_f)
 
     return {
         "best_alpha_w8a8": best_w8a8[1],
         "best_alpha_nvfp4": best_nv_bal[1],
         "best_alpha_nvfp4_w4a4": best_nv_a4[1],
         "best_alpha_nvfp4_w4a16": best_nv_a16[1],
+        "best_alpha_nvfp4_w4a8_soar": best_nv_a8s[1],
+        "best_alpha_nvfp4_w4a12_soar": best_nv_a12s[1],
         "id_rel_mse_w8a8": id_w8a8,
         "best_rel_mse_w8a8": best_w8a8[0],
         "id_rel_mse_nvfp4": id_nv_bal,
@@ -563,6 +786,10 @@ def optimize_group_alpha_torch(
         "best_rel_mse_nvfp4_w4a4": best_nv_a4[0],
         "id_rel_mse_nvfp4_w4a16": id_nv_a16,
         "best_rel_mse_nvfp4_w4a16": best_nv_a16[0],
+        "id_rel_mse_nvfp4_w4a8_soar": id_nv_a8s,
+        "best_rel_mse_nvfp4_w4a8_soar": best_nv_a8s[0],
+        "id_rel_mse_nvfp4_w4a12_soar": id_nv_a12s,
+        "best_rel_mse_nvfp4_w4a12_soar": best_nv_a12s[0],
         "opt_tokens": int(h_sub.shape[0]),
     }
 
@@ -754,6 +981,7 @@ def calibrate_numpy_llama(
     optimize_alpha: bool = False,
     opt_tokens: int = 1024,
     alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+    downstream_alpha: bool = False,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, float], int, Dict[str, Dict[str, Any]]]:
     """
     Deterministic FP32 eval-mode teacher-forced forward pass collecting:
@@ -1151,16 +1379,35 @@ def calibrate_torch_streaming(
                         idx = torch.linspace(0, h_cat.shape[0] - 1, steps=opt_tokens, device=dev).long()
                         h_cat = h_cat.index_select(0, idx)
                     attn_w = [wq, wk] + ([wv] if has_vp else [])
+                    attn_down_fn = None
+                    if downstream_alpha and qn is not None and kn is not None:
+                        def _attn_down(ys):
+                            qn_y = rmsnorm_t(ys[0].view(-1, head_dim), qn).view_as(ys[0])
+                            kn_y = rmsnorm_t(ys[1].view(-1, head_dim), kn).view_as(ys[1])
+                            parts = [qn_y, kn_y]
+                            if len(ys) > 2:
+                                parts.append(ys[2])
+                            return torch.cat(parts, dim=-1)
+                        attn_down_fn = _attn_down
                     per_group_alpha[aid] = optimize_group_alpha_torch(
-                        h_cat, act_max_t[aid], attn_w, t_e4m3_vals, t_e2m1_thr, t_e2m1_mags, alpha_grid
+                        h_cat, act_max_t[aid], attn_w, t_e4m3_vals, t_e2m1_thr, t_e2m1_mags, alpha_grid,
+                        downstream_fn=attn_down_fn,
                     )
                 if fid in act_max_t and ffn_h_chunks:
                     h2_cat = torch.cat(ffn_h_chunks, dim=0)
                     if h2_cat.shape[0] > opt_tokens:
                         idx = torch.linspace(0, h2_cat.shape[0] - 1, steps=opt_tokens, device=dev).long()
                         h2_cat = h2_cat.index_select(0, idx)
+                    ffn_down_fn = None
+                    if downstream_alpha:
+                        def _ffn_down(ys):
+                            act_y = (F.gelu(ys[0], approximate="tanh") if is_g4 else F.silu(ys[0])) * ys[1]
+                            out_y = F.linear(act_y, wd)
+                            return rmsnorm_t(out_y, post_ffn_n) if (is_g4 and post_ffn_n is not None) else out_y
+                        ffn_down_fn = _ffn_down
                     per_group_alpha[fid] = optimize_group_alpha_torch(
-                        h2_cat, act_max_t[fid], [wg, wu], t_e4m3_vals, t_e2m1_thr, t_e2m1_mags, alpha_grid
+                        h2_cat, act_max_t[fid], [wg, wu], t_e4m3_vals, t_e2m1_thr, t_e2m1_mags, alpha_grid,
+                        downstream_fn=ffn_down_fn,
                     )
 
             del in_norm, wq, wk, wv, wo, qn, kn, post_attn_n, pre_ffn_n, post_ffn_n, wg, wu, wd
@@ -1432,6 +1679,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
             optimize_alpha=bool(args.optimize_alpha),
             opt_tokens=int(args.opt_tokens),
             alpha_grid=alpha_grid,
+            downstream_alpha=bool(getattr(args, "downstream_alpha", False)),
             batch_size=int(args.batch_size),
         )
     else:
@@ -1570,7 +1818,11 @@ def cmd_fold(args: argparse.Namespace) -> int:
             "balanced": "best_alpha_nvfp4",
             "w4a4": "best_alpha_nvfp4_w4a4",
             "w4a16": "best_alpha_nvfp4_w4a16",
+            "w4a8-soar": "best_alpha_nvfp4_w4a8_soar",
+            "w4a12-soar": "best_alpha_nvfp4_w4a12_soar",
         }[args.nvfp4_alpha_objective]
+        if nv_key not in rec:
+            nv_key = "best_alpha_nvfp4_w4a16" if args.nvfp4_alpha_objective.endswith("-soar") else "best_alpha_nvfp4"
         if args.format == "w8a8":
             return float(rec["best_alpha_w8a8"])
         if args.format == "nvfp4":
@@ -1667,9 +1919,11 @@ def cmd_fold(args: argparse.Namespace) -> int:
         q = torch.clamp(torch.round(t * inv_s[:, None]), -127.0, 127.0).to(torch.int8)
         return np.ascontiguousarray(q.cpu().numpy()), np.ascontiguousarray(scales.cpu().numpy().astype(np.float32))
 
+    use_nvfp4_soar = not bool(getattr(args, "no_nvfp4_soar", False))
+
     def quant_nvfp4_fast(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         if not use_torch_q:
-            return quantize_weight_nvfp4(arr)
+            return quantize_weight_nvfp4(arr, use_soar=use_nvfp4_soar)
         N, K = arr.shape
         t = torch.from_numpy(arr).cuda()
         global_amax = float(t.abs().max().item())
@@ -1682,23 +1936,71 @@ def cmd_fold(args: argparse.Namespace) -> int:
         ws2 = float(max(global_amax / (448.0 * 6.0), 1e-12))
         blks = t.view(N, K // 16, 16)
         bam = blks.abs().amax(dim=2)
-        raw_sc = torch.clamp(bam / (6.0 * ws2), 0.0, 448.0)
-        idx = torch.searchsorted(_t_e4m3_vals, raw_sc, right=False).clamp(0, 126)
-        prev = (idx - 1).clamp(min=0)
-        d_hi = (_t_e4m3_vals[idx] - raw_sc).abs()
-        d_lo = (raw_sc - _t_e4m3_vals[prev]).abs()
-        best = torch.where(d_lo <= d_hi, prev, idx).to(torch.uint8)
-        sc_f32 = _t_e4m3_vals[best.long()]
-        eff_sc = (ws2 * sc_f32)[:, :, None]
-        normed = torch.where(eff_sc > 0.0, blks / eff_sc.clamp(min=1e-30), torch.zeros_like(blks))
-        sign = (normed < 0.0).to(torch.uint8) << 3
-        code = torch.searchsorted(_t_e2m1_thr, normed.abs(), right=True).to(torch.uint8)
-        nib = (sign | code).view(N, K)
+        if not use_nvfp4_soar:
+            raw_sc = torch.clamp(bam / (6.0 * ws2), 0.0, 448.0)
+            idx = torch.searchsorted(_t_e4m3_vals, raw_sc, right=False).clamp(0, 126)
+            prev = (idx - 1).clamp(min=0)
+            best = torch.where((raw_sc - _t_e4m3_vals[prev]).abs() <= (_t_e4m3_vals[idx] - raw_sc).abs(), prev, idx).to(torch.uint8)
+            sc_f32 = _t_e4m3_vals[best.long()]
+            eff_sc = (ws2 * sc_f32)[:, :, None]
+            normed = torch.where(eff_sc > 0.0, blks / eff_sc.clamp(min=1e-30), torch.zeros_like(blks))
+            sign = (normed < 0.0).to(torch.uint8) << 3
+            code = torch.searchsorted(_t_e2m1_thr, normed.abs(), right=True).to(torch.uint8)
+            nib = (sign | code).view(N, K)
+            packed = (nib[:, 0::2] & 0x0F) | ((nib[:, 1::2] & 0x0F) << 4)
+            return (
+                np.ascontiguousarray(packed.cpu().numpy(), dtype=np.uint8),
+                np.ascontiguousarray(best.cpu().numpy(), dtype=np.uint8),
+                np.array([ws2], dtype=np.float32),
+            )
+
+        # GPU zero-byte SOAR-LS v2 (6-candidate algebraic inner LS + closed-form FP32 outer LS)
+        raw6 = torch.clamp(bam / (6.0 * ws2), 0.0, 448.0)
+        raw4 = torch.clamp(bam / (4.0 * ws2), 0.0, 448.0)
+        i6_hi = torch.searchsorted(_t_e4m3_vals, raw6, right=False).clamp(0, 126)
+        i6_lo = (i6_hi - 1).clamp(min=0)
+        i6_nr = torch.where((raw6 - _t_e4m3_vals[i6_lo]).abs() <= (_t_e4m3_vals[i6_hi] - raw6).abs(), i6_lo, i6_hi)
+        i4_hi = torch.searchsorted(_t_e4m3_vals, raw4, right=False).clamp(0, 126)
+        i4_lo = (i4_hi - 1).clamp(min=0)
+        i4_nr = torch.where((raw4 - _t_e4m3_vals[i4_lo]).abs() <= (_t_e4m3_vals[i4_hi] - raw4).abs(), i4_lo, i4_hi)
+        cands = [i6_nr, i6_hi, i4_nr, i4_hi, (i6_nr - 1).clamp(min=1), (i4_nr - 1).clamp(min=1)]
+        _t_e2m1_mags = torch.tensor(_E2M1_MAGS, device=t.device, dtype=torch.float32)
+        best_obj = torch.full_like(bam, -1e30)
+        best_sc = torch.zeros_like(bam, dtype=torch.uint8)
+        best_sc_f = torch.zeros_like(bam)
+        best_nib = torch.zeros(blks.shape, device=t.device, dtype=torch.uint8)
+        best_qval = torch.zeros_like(blks)
+        for ci in cands:
+            eff_try = (ws2 * _t_e4m3_vals[ci])[:, :, None]
+            normed = torch.where(eff_try > 0.0, blks / eff_try.clamp(min=1e-30), torch.zeros_like(blks))
+            sign = (normed < 0.0).to(torch.uint8) << 3
+            code = torch.searchsorted(_t_e2m1_thr, normed.abs(), right=True)
+            qval = torch.copysign(_t_e2m1_mags[code], normed)
+            dot_xq = (blks * qval).sum(dim=2)
+            dot_qq = (qval * qval).sum(dim=2)
+            s_ls = torch.where(dot_qq > 0.0, dot_xq / (dot_qq * ws2).clamp(min=1e-30), torch.zeros_like(dot_qq)).clamp(0.0, 448.0)
+            li_hi = torch.searchsorted(_t_e4m3_vals, s_ls, right=False).clamp(0, 126)
+            li_lo = (li_hi - 1).clamp(min=0)
+            ls_u8 = torch.where((s_ls - _t_e4m3_vals[li_lo]).abs() <= (_t_e4m3_vals[li_hi] - s_ls).abs(), li_lo, li_hi)
+            ls_f = _t_e4m3_vals[ls_u8]
+            eff_ls = ws2 * ls_f
+            obj = 2.0 * eff_ls * dot_xq - (eff_ls * eff_ls) * dot_qq
+            better = obj > best_obj
+            best_obj = torch.where(better, obj, best_obj)
+            best_sc = torch.where(better, ls_u8.to(torch.uint8), best_sc)
+            best_sc_f = torch.where(better, ls_f, best_sc_f)
+            best_nib = torch.where(better[:, :, None], (sign | code.to(torch.uint8)), best_nib)
+            best_qval = torch.where(better[:, :, None], qval, best_qval)
+        dq_unit = best_qval * best_sc_f[:, :, None]
+        num = float((blks * dq_unit).sum(dtype=torch.float64).item())
+        den = float((dq_unit * dq_unit).sum(dtype=torch.float64).item())
+        ws2_ls = float(num / den) if den > 0.0 else ws2
+        nib = best_nib.view(N, K)
         packed = (nib[:, 0::2] & 0x0F) | ((nib[:, 1::2] & 0x0F) << 4)
         return (
             np.ascontiguousarray(packed.cpu().numpy(), dtype=np.uint8),
-            np.ascontiguousarray(best.cpu().numpy(), dtype=np.uint8),
-            np.array([ws2], dtype=np.float32),
+            np.ascontiguousarray(best_sc.cpu().numpy(), dtype=np.uint8),
+            np.array([ws2_ls], dtype=np.float32),
         )
 
     # Pass 2: Precompute exact output tensor specs for streaming write (zero RAM blow-up!)
@@ -1978,6 +2280,7 @@ def main() -> int:
     p_cal.add_argument("--exclude", action="append", default=[], help="Consumer substring to exclude (skips entire group)")
     p_cal.add_argument("--backend", choices=["auto", "numpy", "torch"], default="auto")
     p_cal.add_argument("--optimize-alpha", action="store_true", help="Optimize independent per-layer/per-group alpha for W8A8, NVFP4, and mixed")
+    p_cal.add_argument("--downstream-alpha", action="store_true", help="Optimize per-group alpha against downstream nonlinear block output (FFN GeGLU/SwiGLU->down_proj) instead of local linear MSE alone")
     p_cal.add_argument("--opt-tokens", type=int, default=1024, help="Max strided activation tokens per group used for alpha MSE optimization")
     p_cal.add_argument("--alpha-grid", type=str, default="", help="Comma-separated candidate alpha list (0.0 = identity s=1.0)")
     p_cal.add_argument("--batch-size", type=int, default=8, help="Mini-batch size for PyTorch streaming calibration")
@@ -1989,7 +2292,8 @@ def main() -> int:
     p_fold.add_argument("--output", required=True, help="Output checkpoint directory")
     p_fold.add_argument("--mode", choices=["identity", "smooth"], default="smooth")
     p_fold.add_argument("--alpha-mode", choices=["global", "per-group"], default="global")
-    p_fold.add_argument("--nvfp4-alpha-objective", choices=["balanced", "w4a4", "w4a16"], default="balanced")
+    p_fold.add_argument("--nvfp4-alpha-objective", choices=["balanced", "w4a4", "w4a16", "w4a8-soar", "w4a12-soar"], default="balanced")
+    p_fold.add_argument("--no-nvfp4-soar", action="store_true", help="Disable zero-byte SOAR-LS v2 NVFP4 weight packing (fallback to standard max/6 control)")
     p_fold.add_argument("--alpha", type=float, default=0.5)
     p_fold.add_argument("--format", choices=["float", "w8a8", "nvfp4", "mixed-w8a8-nvfp4"], default="float")
     p_fold.add_argument("--static-act", action="store_true", help="Emit calibrated static input_scale for W8A8")

@@ -645,7 +645,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
         }
                 // Native INT8 Tensor Core FA2 for I8 and NVFP4/FP8/MXFP8/MXFP4 KV caches (sm_80+ s8/u8 MMA, ZERO FP16 dequant!):
         static const bool disable_nvfp4_fa2_i8 = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
-        if (i8_smem_req <= max_optin_smem_ && (kv_dt == 2u || ((kv_dt >= 5u && kv_dt <= 9u) && !disable_nvfp4_fa2_i8)) &&
+        if (i8_smem_req <= max_optin_smem_ && (kv_dt == 2u || ((kv_dt >= 5u && kv_dt <= 9u) && !disable_nvfp4_fa2_i8 && !(kv_dt == 5u && scale > 0.25f))) &&
             p.seq_q >= 8u && (p.n_heads % p.n_kv_heads == 0u)) {
             uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                             : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u

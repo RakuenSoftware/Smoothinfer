@@ -606,7 +606,10 @@ CpuGemmAPreqCache& cpu_gemm_a_cache() noexcept {
 }
 
 #if SI_X86_64
+
 // Unified zero-alloc 4x4 Q8_1 x (NVFP4 / NVFP4_SPLIT / MXFP4 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ*) VNNI / AVX2 tiled GEMM.
+// For NVFP4 / NVFP4_SPLIT, defaults to fused 15-bit dual-plane native integer (W4A15_I8: q_hi + q_lo),
+// unpacking each 4-row NVFP4 weight tile ONCE in SIMD registers and reusing across both planes!
 bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
                            CpuGemmAPreqCache& a_cache,
                            const float* a, const uint8_t* b_bytes, float* c,
@@ -633,9 +636,35 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
     }
 
     const uint32_t nb_q8 = p.K >> 5u;
-    const BlockQ8_1* const a_q8_ptr = a_cache.ensure_q8(pool, a, p.M, p.K, p.max_threads, true);
+    const bool use_nvfp4_dual_15b =
+        (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) && cpu_nvfp4_hi_prec_enabled();
+    const uint32_t eff_M = use_nvfp4_dual_15b ? (p.M * 2u) : p.M;
+    thread_local std::vector<BlockQ8_1> a_q8_dual;
+    const BlockQ8_1* a_q8_ptr = nullptr;
+    if (use_nvfp4_dual_15b) {
+        const std::size_t need_blks = static_cast<std::size_t>(eff_M) * nb_q8;
+        if (a_q8_dual.size() < need_blks) a_q8_dual.resize(need_blks);
+        BlockQ8_1* dst_mut = a_q8_dual.data();
+        auto q_dual_rows = [&](std::size_t r_beg, std::size_t r_end) {
+            for (std::size_t i = r_beg; i < r_end; ++i) {
+                quantize_row_q8_1_dual_15bit(
+                    a + i * p.K,
+                    dst_mut + (2u * i + 0u) * nb_q8,
+                    dst_mut + (2u * i + 1u) * nb_q8,
+                    p.K);
+            }
+        };
+        if (p.M >= 4u && static_cast<std::size_t>(p.M) * nb_q8 >= 512u) {
+            pool.parallel_for_capped(p.M, p.max_threads, q_dual_rows);
+        } else {
+            q_dual_rows(0u, p.M);
+        }
+        a_q8_ptr = dst_mut;
+    } else {
+        a_q8_ptr = a_cache.ensure_q8(pool, a, p.M, p.K, p.max_threads, true);
+    }
     const bool use_q8_mx4 = (p.b_dtype == DType::Q8_0 && p.M >= 8u);
-    const bool use_nvfp4_mx4_packed = is_nvfp4_avx512_vnni && (p.M >= 2u);
+    const bool use_nvfp4_mx4_packed = is_nvfp4_avx512_vnni && (eff_M >= 2u);
     struct alignas(64) BlockNvQs64 { int8_t qs[64]; };
     struct alignas(32) BlockNvMeta64 { float d[4]; int32_t bias[4]; };
     thread_local std::vector<BlockNvQs64> a_nv_qs;
@@ -644,15 +673,15 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
     const float*  a_ds_ptr = nullptr;
     if (use_nvfp4_mx4_packed) {
         const uint32_t nb64 = p.K >> 6u;
-        const std::size_t need_nv = static_cast<std::size_t>(p.M) * nb64;
+        const std::size_t need_nv = static_cast<std::size_t>(eff_M) * nb64;
         if (a_nv_qs.size() < need_nv) a_nv_qs.resize(need_nv);
         if (a_nv_meta.size() < need_nv) a_nv_meta.resize(need_nv);
         BlockNvQs64* qs_mut = a_nv_qs.data();
         BlockNvMeta64* mt_mut = a_nv_meta.data();
         auto pack_nv_range = [&](std::size_t b_beg, std::size_t b_end) {
             for (std::size_t b = b_beg; b < b_end; ++b) {
-                const std::size_t dst_base = b * p.M;
-                for (uint32_t i = 0u; i < p.M; ++i) {
+                const std::size_t dst_base = b * eff_M;
+                for (uint32_t i = 0u; i < eff_M; ++i) {
                     const BlockQ8_1& aq0 = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b * 2u + 0u];
                     const BlockQ8_1& aq1 = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b * 2u + 1u];
                     int8_t* dq = qs_mut[dst_base + i].qs;
@@ -714,20 +743,36 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
                 const uint8_t* r1 = b_bytes + (j + 1u) * row_bytes;
                 const uint8_t* r2 = b_bytes + (j + 2u) * row_bytes;
                 const uint8_t* r3 = b_bytes + (j + 3u) * row_bytes;
-                for (uint32_t i0 = 0u; i0 < p.M; i0 += 12u) {
-                    const uint32_t mc = std::min<uint32_t>(12u, p.M - i0);
+                for (uint32_t i0 = 0u; i0 < eff_M; i0 += 12u) {
+                    const uint32_t mc = std::min<uint32_t>(12u, eff_M - i0);
                     float dmx4[12][4];
                     vec_dot_nvfp4_q8_1_mx4_packed(a_qs_ptr + static_cast<std::size_t>(i0) * 64u,
                                                   a_ds_ptr + static_cast<std::size_t>(i0) * 8u,
-                                                  p.M, mc, is_split, r0, r1, r2, r3, p.K, dmx4);
-                    for (uint32_t m = 0u; m < mc; ++m) {
-                        store_gemm_vec<4u>(c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j,
-                                           dmx4[m], p.alpha, p.beta);
+                                                  eff_M, mc, is_split, r0, r1, r2, r3, p.K, dmx4);
+                    if (use_nvfp4_dual_15b) {
+                        const uint32_t tok0 = i0 >> 1u;
+                        const uint32_t tc = mc >> 1u;
+                        for (uint32_t m = 0u; m < tc; ++m) {
+                            float sum4[4] = {
+                                dmx4[2u * m][0] + dmx4[2u * m + 1u][0],
+                                dmx4[2u * m][1] + dmx4[2u * m + 1u][1],
+                                dmx4[2u * m][2] + dmx4[2u * m + 1u][2],
+                                dmx4[2u * m][3] + dmx4[2u * m + 1u][3]
+                            };
+                            store_gemm_vec<4u>(c + static_cast<std::size_t>(tok0 + m) * out_ldc + p.c_col_offset + j,
+                                               sum4, p.alpha, p.beta);
+                        }
+                    } else {
+                        for (uint32_t m = 0u; m < mc; ++m) {
+                            store_gemm_vec<4u>(c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j,
+                                               dmx4[m], p.alpha, p.beta);
+                        }
                     }
                 }
             }
         }
-        const uint32_t mb_tile = std::max<uint32_t>(4u, q8_1_mx4_max_m(p.b_dtype, p.K));
+        const uint32_t mb_tile_raw = std::max<uint32_t>(4u, q8_1_mx4_max_m(p.b_dtype, p.K));
+        const uint32_t mb_tile = use_nvfp4_dual_15b ? (mb_tile_raw & ~1u) : mb_tile_raw;
         for (; j + 4u <= n_end; j += 4u) {
             if (j + 8u < n_end) {
                 __builtin_prefetch(b_bytes + (j + 4u) * row_bytes, 0, 1);
@@ -737,26 +782,48 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
             const uint8_t* r1 = b_bytes + (j + 1u) * row_bytes;
             const uint8_t* r2 = b_bytes + (j + 2u) * row_bytes;
             const uint8_t* r3 = b_bytes + (j + 3u) * row_bytes;
-            for (uint32_t i0 = 0u; i0 < p.M; i0 += mb_tile) {
-                const uint32_t mc = std::min<uint32_t>(mb_tile, p.M - i0);
+            for (uint32_t i0 = 0u; i0 < eff_M; i0 += mb_tile) {
+                const uint32_t mc = std::min<uint32_t>(mb_tile, eff_M - i0);
                 const BlockQ8_1* a_ptrs[16];
                 for (uint32_t m = 0u; m < mc; ++m) {
                     a_ptrs[m] = a_q8_ptr + static_cast<std::size_t>(i0 + m) * nb_q8;
                 }
                 float dmx4[16][4];
                 (void)vec_dot_q8_1_quant_mx4_simd(p.b_dtype, a_ptrs, mc, r0, r1, r2, r3, p.K, dmx4);
-                for (uint32_t m = 0u; m < mc; ++m) {
-                    store_gemm_vec<4u>(c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j,
-                                       dmx4[m], p.alpha, p.beta);
+                if (use_nvfp4_dual_15b) {
+                    const uint32_t tok0 = i0 >> 1u;
+                    const uint32_t tc = mc >> 1u;
+                    for (uint32_t m = 0u; m < tc; ++m) {
+                        float sum4[4] = {
+                            dmx4[2u * m][0] + dmx4[2u * m + 1u][0],
+                            dmx4[2u * m][1] + dmx4[2u * m + 1u][1],
+                            dmx4[2u * m][2] + dmx4[2u * m + 1u][2],
+                            dmx4[2u * m][3] + dmx4[2u * m + 1u][3]
+                        };
+                        store_gemm_vec<4u>(c + static_cast<std::size_t>(tok0 + m) * out_ldc + p.c_col_offset + j,
+                                           sum4, p.alpha, p.beta);
+                    }
+                } else {
+                    for (uint32_t m = 0u; m < mc; ++m) {
+                        store_gemm_vec<4u>(c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j,
+                                           dmx4[m], p.alpha, p.beta);
+                    }
                 }
             }
         }
         for (; j < n_end; ++j) {
             const uint8_t* brow = b_bytes + j * row_bytes;
             for (uint32_t i = 0u; i < p.M; ++i) {
-                const BlockQ8_1* aq = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
                 float dot_val = 0.0f;
-                (void)vec_dot_q8_1_quant_simd(p.b_dtype, aq, brow, p.K, dot_val);
+                if (use_nvfp4_dual_15b) {
+                    float d_hi = 0.0f, d_lo = 0.0f;
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(2u * i + 0u) * nb_q8, brow, p.K, d_hi);
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(2u * i + 1u) * nb_q8, brow, p.K, d_lo);
+                    dot_val = d_hi + d_lo;
+                } else {
+                    const BlockQ8_1* aq = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, aq, brow, p.K, dot_val);
+                }
                 const float prod = p.alpha * dot_val;
                 float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                 dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);

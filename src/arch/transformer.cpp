@@ -728,26 +728,63 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
 
     if (host_tok_embd_.valid()) {
         if (!pre_uploaded_decode_) {
-            std::vector<float> emb_host(static_cast<std::size_t>(seq_q) * H, 0.0f);
+            float* emb_ptr = nullptr;
+            std::vector<float> emb_fallback;
+            bool is_pinned = false;
+            if (!esc.emb_pin || esc.emb_pin->size_bytes() < h_bytes) {
+                auto pb = cur_dev->allocate(h_bytes, MemDomain::HostPinned);
+                if (pb && (*pb)->host_ptr()) esc.emb_pin = std::move(*pb);
+            }
+            if (esc.emb_pin && esc.emb_pin->size_bytes() >= h_bytes && esc.emb_pin->host_ptr()) {
+                emb_ptr = static_cast<float*>(esc.emb_pin->host_ptr());
+                is_pinned = true;
+            } else {
+                emb_fallback.resize(static_cast<std::size_t>(seq_q) * H);
+                emb_ptr = emb_fallback.data();
+            }
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                const int32_t tid = tokens[t];
-                float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
-                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
-                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-                    if (escale != 1.0f) {
-                        for (uint32_t d = 0; d < H; ++d) dst[d] *= escale;
-                    }
-                    if (cfg_.embed_norm) {
-                        float ss = 0.0f;
-                        for (uint32_t d = 0; d < H; ++d) ss += dst[d] * dst[d];
-                        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
-                        for (uint32_t d = 0; d < H; ++d) dst[d] *= inv_rms;
+            const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+            auto gather_range = [&](uint32_t t0, uint32_t t1) {
+                for (uint32_t t = t0; t < t1; ++t) {
+                    const int32_t tid = tokens[t];
+                    float* dst = emb_ptr + static_cast<std::size_t>(t) * H;
+                    if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
+                        dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
+                        if (escale != 1.0f) {
+                            for (uint32_t d = 0; d < H; ++d) dst[d] *= escale;
+                        }
+                        if (cfg_.embed_norm) {
+                            float ss = 0.0f;
+                            for (uint32_t d = 0; d < H; ++d) ss += dst[d] * dst[d];
+                            const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
+                            for (uint32_t d = 0; d < H; ++d) dst[d] *= inv_rms;
+                        }
+                    } else {
+                        std::memset(dst, 0, static_cast<std::size_t>(H) * sizeof(float));
                     }
                 }
+            };
+            if (seq_q >= 32u) {
+                const uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> ths;
+                ths.reserve(nt);
+                const uint32_t chunk = (seq_q + nt - 1u) / nt;
+                for (uint32_t i = 0u; i < nt; ++i) {
+                    const uint32_t a = i * chunk;
+                    const uint32_t b = std::min<uint32_t>(seq_q, a + chunk);
+                    if (a < b) ths.emplace_back(gather_range, a, b);
+                }
+                for (auto& th : ths) th.join();
+            } else {
+                gather_range(0u, seq_q);
             }
-            if (!(st = cur_dev->copy_to_device(*h_buf, 0, emb_host.data(), h_bytes))) return st;
+            if (is_pinned) {
+                if (!(st = cur_dev->copy_to_device_async(cur_dev->default_stream(), *h_buf, 0, emb_ptr, h_bytes))) {
+                    if (!(st = cur_dev->copy_to_device(*h_buf, 0, emb_ptr, h_bytes))) return st;
+                }
+            } else {
+                if (!(st = cur_dev->copy_to_device(*h_buf, 0, emb_ptr, h_bytes))) return st;
+            }
         }
     } else {
         auto ids_or = ensure_scratch(*cur_dev, esc.ids, tokens.size() * sizeof(int32_t));
@@ -1956,7 +1993,27 @@ StatusOr<std::vector<float>> TransformerModel::finalize_logits_from_device(
     if (!st) return st;
     if (cfg_.final_logit_softcapping > 0.0f) {
         const float cap = cfg_.final_logit_softcapping;
-        for (float& v : logits) v = cap * std::tanh(v / cap);
+        const float inv_cap = 1.0f / cap;
+        const std::size_t n = logits.size();
+        if (n >= 32768u) {
+            const uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> ths;
+            ths.reserve(nt);
+            const std::size_t chunk = (n + nt - 1u) / nt;
+            float* lp = logits.data();
+            for (uint32_t i = 0u; i < nt; ++i) {
+                const std::size_t a = i * chunk;
+                const std::size_t b = std::min<std::size_t>(n, a + chunk);
+                if (a < b) {
+                    ths.emplace_back([lp, a, b, cap, inv_cap]() {
+                        for (std::size_t j = a; j < b; ++j) lp[j] = cap * std::tanh(lp[j] * inv_cap);
+                    });
+                }
+            }
+            for (auto& th : ths) th.join();
+        } else {
+            for (float& v : logits) v = cap * std::tanh(v * inv_cap);
+        }
     }
     return logits;
 }
@@ -2150,9 +2207,22 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     // otherwise use single-GPU balanced chunk ladder (amortizing MoE/dense weight reads).
     uint32_t max_prefill_chunk = tp_cputail_active_ ? 128u : 512u;
     if (!tp_cputail_active_ && plan_.embed_device) {
-        const uint64_t fv = plan_.embed_device->query_free_mem_bytes();
+        // Account for already-allocated reusable prefill scratch on embed_device so a warm
+        // second call doesn't shrink max_prefill_chunk just because scratch is already resident!
+        uint64_t reuse_scratch_b = 0u;
+        if (auto sit = scratch_.find(plan_.embed_device); sit != scratch_.end()) {
+            const auto& sc = sit->second;
+            auto add_b = [&](const BufferPtr& bp) {
+                if (bp && bp->domain() == MemDomain::DeviceLocal) reuse_scratch_b += bp->size_bytes();
+            };
+            add_b(sc.h_a); add_b(sc.h_b); add_b(sc.norm); add_b(sc.proj_out); add_b(sc.post_norm);
+            add_b(sc.qg); add_b(sc.q); add_b(sc.q_gate); add_b(sc.k); add_b(sc.v); add_b(sc.attn_out);
+            add_b(sc.gate); add_b(sc.up); add_b(sc.act); add_b(sc.down); add_b(sc.gdn_out);
+        }
+        reuse_scratch_b += plan_.embed_device->reusable_scratch_bytes();
+        const uint64_t fv_raw = plan_.embed_device->query_free_mem_bytes();
+        const uint64_t fv = fv_raw + reuse_scratch_b;
         if (dense_prefill_gpu_ != nullptr) {
-            // Amortize PCIe weight sweeps across larger chunks while keeping >= 128 MiB staging headroom!
             if (fv >= (800ULL * 1024ULL * 1024ULL))       max_prefill_chunk = 1024u;
             else if (fv >= (450ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 512u;
             else if (fv >= (256ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 256u;
@@ -2161,13 +2231,11 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
             max_prefill_chunk = 6144u;
         } else if (fv >= (1536ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 2048u;
-        } else if (fv >= (420ULL * 1024ULL * 1024ULL)) {
-            max_prefill_chunk = 1536u;
-        } else if (fv >= (310ULL * 1024ULL * 1024ULL)) {
-            max_prefill_chunk = 1344u;
-        } else if (fv >= (256ULL * 1024ULL * 1024ULL)) {
+        } else if (fv >= (512ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 1024u;
-        } else if (fv >= (140ULL * 1024ULL * 1024ULL)) {
+        } else if (fv >= (320ULL * 1024ULL * 1024ULL)) {
+            max_prefill_chunk = 512u;
+        } else if (fv >= (180ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 256u;
         } else {
             max_prefill_chunk = 128u;

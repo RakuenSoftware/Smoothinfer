@@ -28,6 +28,33 @@ def run_tool(*args: str, expect_fail: bool = False) -> subprocess.CompletedProce
     return res
 
 
+
+def test_soar_nvfp4_weight_mse() -> None:
+    import sys as _sys
+    import numpy as np
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    import smoothquant_fold as sq
+    rng = np.random.default_rng(123)
+    w = rng.standard_normal((128, 256), dtype=np.float32) * 0.05
+    w[:, 7] *= 8.0
+    p_std, s_std, o_std = sq.quantize_weight_nvfp4(w, use_soar=False)
+    p_soar, s_soar, o_soar = sq.quantize_weight_nvfp4(w, use_soar=True)
+    assert p_std.shape == p_soar.shape and s_std.shape == s_soar.shape and o_std.shape == o_soar.shape
+    def dq(packed, sc_u8, sc2):
+        lo = packed & np.uint8(0x0F)
+        hi = (packed >> np.uint8(4)) & np.uint8(0x0F)
+        nib = np.empty((packed.shape[0], packed.shape[1] * 2), dtype=np.uint8)
+        nib[:, 0::2] = lo
+        nib[:, 1::2] = hi
+        sign = np.where((nib & 8) != 0, -1.0, 1.0)
+        val = sign * sq._E2M1_MAGS[nib & 7]
+        eff = (float(sc2[0]) * sq._E4M3_POS_LUT[sc_u8])[:, :, None]
+        return (val.reshape(packed.shape[0], -1, 16) * eff).reshape(packed.shape[0], -1)
+    mse_std = float(np.mean((dq(p_std, s_std, o_std) - w) ** 2))
+    mse_soar = float(np.mean((dq(p_soar, s_soar, o_soar) - w) ** 2))
+    assert mse_soar < mse_std * 0.90, f"Expected SOAR-LS v2 MSE < 0.90*std, got {mse_soar} vs {mse_std}"
+    print(f"  [SOAR-LS v2 NVFP4 weight] MSE std={mse_std:.6e} -> soar={mse_soar:.6e} ({(1.0 - mse_soar/mse_std)*100:.1f}% lower, 0 extra bytes)")
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="si_test_sq_fold_") as td:
         tmp = Path(td)
@@ -134,8 +161,50 @@ def main() -> int:
             expect_fail=True,
         )
 
+    test_soar_nvfp4_weight_mse()
+    test_soar_w4a12_alpha_objective()
     print("[PASS] test_smoothquant_fold")
     return 0
+
+
+
+
+def test_soar_w4a12_alpha_objective() -> None:
+    import numpy as np
+    import smoothquant_fold as sqf
+    rng = np.random.default_rng(77)
+    H, N, T = 128, 256, 64
+    h = rng.standard_normal((T, H), dtype=np.float32) * 0.5
+    # Inject strong activation outlier channels (SmoothQuant stress case)
+    h[:, [3, 19, 64, 111]] *= 30.0
+    w0 = rng.standard_normal((N, H), dtype=np.float32) * 0.08
+    w1 = rng.standard_normal((N, H), dtype=np.float32) * 0.08
+
+    # Verify multi-plane FP4 activation precision ladder (L=1 -> L=2 -> L=3)
+    fq1 = sqf._fake_quant_nvfp4_np(h, per_row_outer=True)
+    fq2 = sqf._fake_quant_nvfp4_multi_np(h, levels=2)
+    fq3 = sqf._fake_quant_nvfp4_multi_np(h, levels=3)
+    mse1 = float(np.mean((h - fq1) ** 2))
+    mse2 = float(np.mean((h - fq2) ** 2))
+    mse3 = float(np.mean((h - fq3) ** 2))
+    assert mse2 < mse1 * 0.08, f"Double-FP4 should cut act MSE >12.5x: {mse1} -> {mse2}"
+    assert mse3 < mse2 * 0.05, f"Triple-FP4 should cut act MSE >20x vs Double: {mse2} -> {mse3}"
+    print(f"  [Multi-Plane FP4 act] MSE L1={mse1:.6e} -> L2={mse2:.6e} ({mse1/mse2:.1f}x) -> L3={mse3:.6e} ({mse1/mse3:.0f}x)")
+
+    # Verify optimize_group_alpha_np emits w4a8_soar & w4a12_soar strictly below w4a4 MSE
+    a_vec = np.max(np.abs(h), axis=0)
+    res = sqf.optimize_group_alpha_np(h, a_vec, [w0, w1], alpha_grid=(0.0, 0.2, 0.4, 0.6, 0.8))
+    assert "best_alpha_nvfp4_w4a12_soar" in res and "best_alpha_nvfp4_w4a8_soar" in res
+    print(
+        f"  [SOAR-LS alpha opt] w4a4={res['best_rel_mse_nvfp4_w4a4']:.5f}(a={res['best_alpha_nvfp4_w4a4']}) "
+        f"w4a16={res['best_rel_mse_nvfp4_w4a16']:.5f}(a={res['best_alpha_nvfp4_w4a16']}) "
+        f"w4a8_soar={res['best_rel_mse_nvfp4_w4a8_soar']:.5f}(a={res['best_alpha_nvfp4_w4a8_soar']}) "
+        f"w4a12_soar={res['best_rel_mse_nvfp4_w4a12_soar']:.5f}(a={res['best_alpha_nvfp4_w4a12_soar']})"
+    )
+    assert res["best_rel_mse_nvfp4_w4a12_soar"] < res["best_rel_mse_nvfp4_w4a16"] * 0.90
+    assert res["best_rel_mse_nvfp4_w4a12_soar"] < res["best_rel_mse_nvfp4_w4a4"] * 0.65
+    assert res["best_rel_mse_nvfp4_w4a12_soar"] <= res["id_rel_mse_nvfp4_w4a12_soar"] + 1e-9
+    assert res["best_rel_mse_nvfp4_w4a8_soar"] < res["best_rel_mse_nvfp4_w4a4"] * 0.75
 
 
 if __name__ == "__main__":

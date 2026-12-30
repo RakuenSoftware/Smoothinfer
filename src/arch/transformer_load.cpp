@@ -730,9 +730,14 @@ struct ModelLoader {
                 }
             }
         }
-        dst.lora_target = LoraAdapter::canonical_target_name(wt->name);
-        if (wt->name.size() > 7 && wt->name.ends_with(".weight")) {
-            const std::string stem = wt->name.substr(0, wt->name.size() - 7);
+        attach_linear_metadata(*wt, dst);
+        return Status::ok();
+    }
+
+    void attach_linear_metadata(const WeightTensor& wt, WeightBuf& dst) {
+        dst.lora_target = LoraAdapter::canonical_target_name(wt.name);
+        if (wt.name.size() > 7 && wt.name.ends_with(".weight")) {
+            const std::string stem = wt.name.substr(0, wt.name.size() - 7);
             const WeightTensor* ta = archive.find_tensor(stem + ".lora_A");
             const WeightTensor* tb = archive.find_tensor(stem + ".lora_B");
             if (ta && tb && ta->shape.size() == 3 && tb->shape.size() == 3 &&
@@ -751,7 +756,49 @@ struct ModelLoader {
                 }
             }
         }
-        return Status::ok();
+    }
+
+    // Direct zero-temporary-GPU-allocation upload of 2..4 N%128==0 NVFP4 linear projections into one concatenated buffer.
+    bool try_load_concat_nvfp4_linear(const LayerPlacement& lp, Device& dev, Device* npu_dev,
+                                      const WeightTensor* const* wts, WeightBuf* const* dsts,
+                                      uint32_t count, uint64_t expected_cols,
+                                      BufferPtr& out_cat, float* out_rel, uint32_t* out_count = nullptr) {
+        if (npu_dev != nullptr || lp.co_prefill_device != nullptr || count < 2u || count > 4u ||
+            expected_cols == 0u || (expected_cols & 63u) != 0u) {
+            return false;
+        }
+        const void* srcs[4]{};
+        uint64_t rows[4]{};
+        for (uint32_t i = 0u; i < count; ++i) {
+            const WeightTensor* wt = wts[i];
+            if (!wt || !wt->data || wt->dtype != DType::NVFP4 || wt->tensor_scale != 1.0f ||
+                wt->shape.size() != 2u || static_cast<uint64_t>(wt->shape[1]) != expected_cols ||
+                wt->shape[0] <= 0 || (static_cast<uint64_t>(wt->shape[0]) & 127u) != 0u) {
+                return false;
+            }
+            srcs[i] = wt->data;
+            rows[i] = static_cast<uint64_t>(wt->shape[0]);
+        }
+        std::vector<BufferPtr> views;
+        std::vector<float> rel;
+        auto cat_or = dev.upload_concat_nvfp4_weights(srcs, rows, count, expected_cols,
+                                                      MemDomain::DeviceLocal, views, rel);
+        if (!cat_or.is_ok() || views.size() != count || rel.size() != count) {
+            return false;
+        }
+        out_cat = std::move(*cat_or);
+        for (uint32_t i = 0u; i < count; ++i) {
+            WeightBuf& d = *dsts[i];
+            d = WeightBuf{};
+            d.device = &dev;
+            d.buf = std::move(views[i]);
+            d.dtype = DType::NVFP4;
+            d.tensor_scale = 1.0f;
+            attach_linear_metadata(*wts[i], d);
+            out_rel[i] = rel[i];
+        }
+        if (out_count) *out_count = count;
+        return true;
     }
 
     Status init_model_and_kv() {
@@ -1388,20 +1435,42 @@ struct ModelLoader {
                 lw.attn_has_output_gate = true;
             }
         }
-        if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, lw.wq))) return st;
-        if (find_any(archive, {h_pre + "self_attn.gate_proj.weight"})) {
-            if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {h_pre + "self_attn.gate_proj.weight"}, lw.attn_gate))) return st;
-        }
+        const WeightTensor* wq_wt   = find_any(archive, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"});
+        const WeightTensor* gate_wt = find_any(archive, {h_pre + "self_attn.gate_proj.weight"});
+        const WeightTensor* wk_wt   = find_any(archive, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"});
+        const WeightTensor* wv_wt   = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
         lw.has_own_kv = cfg.layer_has_kv(l);
-        if (lw.has_own_kv) {
-            if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
-            const WeightTensor* wv_wt = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
-            if (wv_wt) {
-                if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
-            } else if (cfg.attn_k_eq_v) {
-                lw.attn_k_eq_v = true;
+
+        bool loaded_qkvg_cat = false;
+        if (lw.has_own_kv && !lw.attn_has_output_gate && wq_wt && wk_wt && wv_wt) {
+            if (gate_wt) {
+                const WeightTensor* wts4[4] = {wq_wt, gate_wt, wk_wt, wv_wt};
+                WeightBuf* dsts4[4] = {&lw.wq, &lw.attn_gate, &lw.wk, &lw.wv};
+                loaded_qkvg_cat = try_load_concat_nvfp4_linear(lp, *lw.attn_dev, lw.prefill_npu_dev,
+                                                               wts4, dsts4, 4u, cfg.hidden_size,
+                                                               lw.attn_qkvg_cat, lw.attn_qkvg_rel, &lw.attn_qkvg_count);
             } else {
-                return Status::not_found("Missing attn_v weight for layer " + std::to_string(l));
+                const WeightTensor* wts3[3] = {wq_wt, wk_wt, wv_wt};
+                WeightBuf* dsts3[3] = {&lw.wq, &lw.wk, &lw.wv};
+                loaded_qkvg_cat = try_load_concat_nvfp4_linear(lp, *lw.attn_dev, lw.prefill_npu_dev,
+                                                               wts3, dsts3, 3u, cfg.hidden_size,
+                                                               lw.attn_qkvg_cat, lw.attn_qkvg_rel, &lw.attn_qkvg_count);
+            }
+        }
+        if (!loaded_qkvg_cat) {
+            if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, lw.wq))) return st;
+            if (gate_wt) {
+                if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {h_pre + "self_attn.gate_proj.weight"}, lw.attn_gate))) return st;
+            }
+            if (lw.has_own_kv) {
+                if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
+                if (wv_wt) {
+                    if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
+                } else if (cfg.attn_k_eq_v) {
+                    lw.attn_k_eq_v = true;
+                } else {
+                    return Status::not_found("Missing attn_v weight for layer " + std::to_string(l));
+                }
             }
         }
         if (!(st = load_linear(l, lp, *lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, lw.wo))) return st;
@@ -1460,10 +1529,22 @@ struct ModelLoader {
         }
 
         if (!lw.is_moe_layer) {
-            if (find_any(archive, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"})) {
-                if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"}, lw.ffn_gate))) return st;
+            const WeightTensor* gate_wt = find_any(archive, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"});
+            const WeightTensor* up_wt   = find_any(archive, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"});
+            bool loaded_gu_cat = false;
+            if (gate_wt && up_wt) {
+                const WeightTensor* wts2[2] = {gate_wt, up_wt};
+                WeightBuf* dsts2[2] = {&lw.ffn_gate, &lw.ffn_up};
+                loaded_gu_cat = try_load_concat_nvfp4_linear(lp, *lw.ffn_dev, lw.prefill_npu_dev,
+                                                             wts2, dsts2, 2u, cfg.hidden_size,
+                                                             lw.ffn_gate_up_cat, lw.ffn_gu_rel);
             }
-            if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"}, lw.ffn_up))) return st;
+            if (!loaded_gu_cat) {
+                if (gate_wt) {
+                    if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"}, lw.ffn_gate))) return st;
+                }
+                if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"}, lw.ffn_up))) return st;
+            }
             if (!(st = load_linear(l, lp, *lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"}, lw.ffn_down))) return st;
             if (!(st = load_opt(*lw.ffn_dev, {g_pre + "ffn_gate.bias", h_pre + "mlp.gate_proj.bias"}, true, lw.b_ffn_gate))) return st;
             if (!(st = load_opt(*lw.ffn_dev, {g_pre + "ffn_up.bias", h_pre + "mlp.up_proj.bias"}, true, lw.b_ffn_up))) return st;

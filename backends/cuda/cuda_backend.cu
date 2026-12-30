@@ -690,6 +690,11 @@ Status CudaDevice::op_bias_add(Stream&, const Buffer& bias, Buffer& y, const Bia
 Status CudaDevice::op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y, const RmsNormParams& p) {
     if (p.rows == 0 || p.cols == 0) return Status::ok();
     q8_preq_invalidate(y);
+    if (p.rows >= 32u && (p.cols & 63u) == 0u && has_fp4_tc_ && has_nvfp4_planar_weights_ &&
+        !nvfp4_lt_disabled() && x.native_handle() != y.native_handle() &&
+        try_rmsnorm_nvfp4(x, w, y, p)) {
+        return check_launch();
+    }
     cudaSetDevice(dev_id_);
     const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
     RadGgmlQ8_1* y_q8 = nullptr;
@@ -714,6 +719,11 @@ Status CudaDevice::op_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b,
     if (p.rows == 0 || p.cols == 0) return Status::ok();
     q8_preq_invalidate(h_out);
     q8_preq_invalidate(y_norm);
+    if (p.rows >= 32u && (p.cols & 63u) == 0u && has_fp4_tc_ && has_nvfp4_planar_weights_ &&
+        !nvfp4_lt_disabled() && h_out.native_handle() != y_norm.native_handle() &&
+        try_add_rmsnorm_nvfp4(a, b, w, h_out, y_norm, p)) {
+        return check_launch();
+    }
     cudaSetDevice(dev_id_);
     const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
     RadGgmlQ8_1* y_q8 = nullptr;
@@ -743,6 +753,15 @@ Status CudaDevice::op_postnorm_add_rmsnorm(Stream&, const Buffer& a, const Buffe
                                float post_eps, bool post_add_one,
                                float next_eps, bool next_add_one) {
     if (rows == 0 || cols == 0) return Status::ok();
+    if (rows >= 32u && (cols & 63u) == 0u && has_fp4_tc_ && has_nvfp4_planar_weights_ &&
+        !nvfp4_lt_disabled() && h_out.native_handle() != y_norm.native_handle()) {
+        q8_preq_invalidate(h_out);
+        q8_preq_invalidate(y_norm);
+        if (try_postnorm_add_rmsnorm_nvfp4(a, b, w_post, w_next, h_out, y_norm,
+                                           rows, cols, post_eps, post_add_one, next_eps, next_add_one)) {
+            return check_launch();
+        }
+    }
     cudaSetDevice(dev_id_);
     const uint32_t blk = (cols >= 2048u) ? 512u : 256u;
     RadGgmlQ8_1* y_q8 = nullptr;

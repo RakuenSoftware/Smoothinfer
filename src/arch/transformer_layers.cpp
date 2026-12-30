@@ -1136,6 +1136,21 @@ struct StandardAttnRunner {
                                                 lw.wq.dtype, lw.wq.tensor_scale, lw.attn_gate.tensor_scale,
                                                 lw.wk.tensor_scale, lw.wv.tensor_scale, true).is_ok();
             }
+            if (!fused_qgkv && !disable_multi && !lw.prefill_npu_dev && !self.active_lora_ &&
+                self.active_task_id_ < 0 && lw.attn_qkvg_cat && lw.attn_qkvg_count == 4u && seq_q >= 32u) {
+                const uint32_t tot_n = Q_dim + Q_dim + layer_kv_dim + layer_kv_dim;
+                const uint32_t m_pad = (seq_q + 15u) & ~15u;
+                const bool f16_cat = !std::getenv("SI_CUDA_NVFP4_FFN_F16") || std::getenv("SI_CUDA_NVFP4_FFN_F16")[0] != '0';
+                const std::size_t cat_b = static_cast<std::size_t>(m_pad) * tot_n * (f16_cat ? 2u : 4u);
+                if (auto sc_or = self.ensure_scratch(adev, asc.gate, cat_b); sc_or.is_ok()) {
+                    Buffer* outs4[4] = {q_buf.get(), q_gate_buf.get(), k_buf.get(), v_buf.get()};
+                    const uint32_t ns4[4] = {Q_dim, Q_dim, layer_kv_dim, layer_kv_dim};
+                    if (adev.op_fused_qkvg_cat_nvfp4(as, norm_buf, *lw.attn_qkvg_cat, **sc_or,
+                                                     outs4, ns4, lw.attn_qkvg_rel, 4u, seq_q, H).is_ok()) {
+                        fused_qgkv = true;
+                    }
+                }
+            }
             if (!fused_qgkv && !disable_multi && !lw.prefill_npu_dev &&
                 lw.wq.dtype == lw.attn_gate.dtype && lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
                 ((lw.wq.dtype == DType::NVFP4 && seq_q >= 1u) ||
@@ -1197,6 +1212,21 @@ struct StandardAttnRunner {
                                       (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf));
             bool fused_qkv_done = stream_qkv_gpu && try_stream_qkv_gpu();
             if (!fused_qkv_done && !use_npu_qkv && self.active_task_id_ < 0) {
+                if (!disable_multi && !self.active_lora_ && lw.has_own_kv && !lw.attn_k_eq_v &&
+                    lw.attn_qkvg_cat && lw.attn_qkvg_count == 3u && seq_q >= 32u) {
+                    const uint32_t tot_n = Q_dim + layer_kv_dim + layer_kv_dim;
+                    const uint32_t m_pad = (seq_q + 15u) & ~15u;
+                    const bool f16_cat = !std::getenv("SI_CUDA_NVFP4_FFN_F16") || std::getenv("SI_CUDA_NVFP4_FFN_F16")[0] != '0';
+                    const std::size_t cat_b = static_cast<std::size_t>(m_pad) * tot_n * (f16_cat ? 2u : 4u);
+                    if (auto sc_or = self.ensure_scratch(adev, asc.gate, cat_b); sc_or.is_ok()) {
+                        Buffer* outs3[3] = {q_buf.get(), k_buf.get(), v_buf.get()};
+                        const uint32_t ns3[3] = {Q_dim, layer_kv_dim, layer_kv_dim};
+                        if (adev.op_fused_qkvg_cat_nvfp4(as, norm_buf, *lw.attn_qkvg_cat, **sc_or,
+                                                         outs3, ns3, lw.attn_qkvg_rel, 3u, seq_q, H).is_ok()) {
+                            fused_qkv_done = true;
+                        }
+                    }
+                }
                 if (!disable_multi && seq_q >= 1u && lw.has_own_kv && lw.attn_k_eq_v &&
                     lw.wq.dtype == lw.wk.dtype &&
                     (lw.wq.dtype == DType::NVFP4 || (lw.wq.dtype == DType::Q8_0 && seq_q <= 12u))) {
@@ -1627,11 +1657,23 @@ struct StandardAttnRunner {
         if (!(st = run_msa_sparse_attn(seq_kv))) return st;
         if (!(st = run_device_sdpa(seq_kv))) return st;
 
-        if (q_gate_buf) {
-            if (!(st = run_sigmoid_mul_or_host(adev, as, *q_gate_buf, *attn_out, seq_q, Q_dim))) return st;
+        bool fused_sig_wo = false;
+        if (q_gate_buf && !gpu_wo_done && !lw.prefill_npu_dev && !self.active_lora_ &&
+            self.active_task_id_ < 0 && seq_q >= 32u &&
+            lw.wo.dtype == DType::NVFP4 && lw.wo.w8a8_act_mode == W8A8ActMode::None) {
+            if (adev.op_sigmoid_mul_gemm(as, *q_gate_buf, *attn_out, *lw.wo.buf, proj_out,
+                                         seq_q, H, Q_dim, lw.wo.dtype, lw.wo.tensor_scale).is_ok()) {
+                self.record_gemm_telemetry(adev, lw.wo, seq_q);
+                fused_sig_wo = true;
+            }
         }
-        if (!gpu_wo_done) {
-            if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim))) return st;
+        if (!fused_sig_wo) {
+            if (q_gate_buf) {
+                if (!(st = run_sigmoid_mul_or_host(adev, as, *q_gate_buf, *attn_out, seq_q, Q_dim))) return st;
+            }
+            if (!gpu_wo_done) {
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim))) return st;
+            }
         }
         if (lw.bo.buf) {
             if (!(st = adev.op_bias_add(as, *lw.bo.buf, proj_out, {.rows = seq_q, .cols = H}))) return st;

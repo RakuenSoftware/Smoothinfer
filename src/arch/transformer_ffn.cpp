@@ -292,6 +292,29 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
                 record_gemm_telemetry(fdev, lw.ffn_up, seq_q);
             }
         }
+        if (!fused_ffn_done && lw.ffn_gate_up_cat && is_std_act && !cfg_.ffn_gelu_exact &&
+            !lw.b_ffn_gate.buf && !lw.b_ffn_up.buf && !lw.b_ffn_down.buf &&
+            !use_npu_ffn && !active_lora_ && active_task_id_ < 0 && !want_ffn_coh &&
+            seq_q >= 32u && lw.ffn_down.dtype == DType::NVFP4 &&
+            lw.ffn_down.w8a8_act_mode == W8A8ActMode::None) {
+            const uint32_t m_pad = (seq_q + 15u) & ~15u;
+            const bool f16_gu = !std::getenv("SI_CUDA_NVFP4_FFN_F16") || std::getenv("SI_CUDA_NVFP4_FFN_F16")[0] != '0';
+            const std::size_t gu_cat_b = static_cast<std::size_t>(m_pad) * (2u * FF) * (f16_gu ? 2u : 4u);
+            auto gu_or = ensure_scratch(fdev, fsc.gate, gu_cat_b);
+            if (gu_or) {
+                Status f_st = fdev.op_fused_ffn_nvfp4(
+                    fs, ffn_norm_out, *lw.ffn_gate_up_cat, *lw.ffn_down.buf,
+                    **gu_or, *down_buf, seq_q, FF, H,
+                    lw.ffn_gu_rel[0], lw.ffn_gu_rel[1], lw.ffn_down.tensor_scale, cfg_.use_gelu);
+                if (f_st.is_ok()) {
+                    record_gemm_telemetry(fdev, lw.ffn_gate, seq_q);
+                    record_gemm_telemetry(fdev, lw.ffn_up, seq_q);
+                    record_gemm_telemetry(fdev, lw.ffn_down, seq_q);
+                    fused_ffn_done = true;
+                    fused_down_done = true;
+                }
+            }
+        }
         if (!fused_ffn_done) {
             auto up_buf_or   = want_ffn_coh ? ensure_scratch_shared(fdev, fsc.co_up, ff_bytes)
                                             : ensure_scratch(fdev, fsc.up, ff_bytes);

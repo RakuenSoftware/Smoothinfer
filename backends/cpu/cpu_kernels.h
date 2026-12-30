@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include "smoothinfer/quant.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -231,5 +234,63 @@ inline void axpy_f32_avx2(float* __restrict y, const float* __restrict x, float 
 }
 
 #endif
+
+inline bool cpu_nvfp4_hi_prec_enabled() noexcept {
+    static const bool en = []() -> bool {
+        const char* v = std::getenv("SI_CPU_NVFP4_HI_PREC");
+        if (!v || !v[0]) return true; // Default ON: fused 15-bit dual-plane W4A15_I8 (reuses NVFP4 weights in regs!)
+        return v[0] != '0';
+    }();
+    return en;
+}
+
+inline void quantize_row_q8_1_dual_15bit(const float* src, BlockQ8_1* dst_hi,
+                                         BlockQ8_1* dst_lo, uint32_t k) noexcept {
+    const uint32_t nb = k >> 5u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const float* x = src + static_cast<std::size_t>(b) * 32u;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float ax = std::fabs(x[i]);
+            if (ax > amax) amax = ax;
+        }
+        BlockQ8_1& bh = dst_hi[b];
+        BlockQ8_1& bl = dst_lo[b];
+        if (amax == 0.0f) {
+            bh.d = 0.0f; bh.s = 0.0f; bh.sum_q0 = 0; bh.sum_q1 = 0;
+            bl.d = 0.0f; bl.s = 0.0f; bl.sum_q0 = 0; bl.sum_q1 = 0;
+            std::memset(bh.qs, 0, 32u);
+            std::memset(bl.qs, 0, 32u);
+            continue;
+        }
+        const float d_hi = amax * (1.0f / 127.0f);
+        const float inv_hi = 127.0f / amax;
+        const float d_lo = d_hi * (1.0f / 128.0f);
+        const float inv_lo = 128.0f / d_hi;
+        int32_t sh0 = 0, sh1 = 0, sl0 = 0, sl1 = 0;
+        for (int i = 0; i < 16; ++i) {
+            int qh = static_cast<int>(std::lrintf(x[i] * inv_hi));
+            if (qh > 127) qh = 127; else if (qh < -127) qh = -127;
+            const float rem = x[i] - static_cast<float>(qh) * d_hi;
+            int ql = static_cast<int>(std::lrintf(rem * inv_lo));
+            if (ql > 127) ql = 127; else if (ql < -127) ql = -127;
+            bh.qs[i] = static_cast<int8_t>(qh);
+            bl.qs[i] = static_cast<int8_t>(ql);
+            sh0 += qh; sl0 += ql;
+        }
+        for (int i = 16; i < 32; ++i) {
+            int qh = static_cast<int>(std::lrintf(x[i] * inv_hi));
+            if (qh > 127) qh = 127; else if (qh < -127) qh = -127;
+            const float rem = x[i] - static_cast<float>(qh) * d_hi;
+            int ql = static_cast<int>(std::lrintf(rem * inv_lo));
+            if (ql > 127) ql = 127; else if (ql < -127) ql = -127;
+            bh.qs[i] = static_cast<int8_t>(qh);
+            bl.qs[i] = static_cast<int8_t>(ql);
+            sh1 += qh; sl1 += ql;
+        }
+        bh.d = d_hi; bh.sum_q0 = sh0; bh.sum_q1 = sh1; bh.s = d_hi * static_cast<float>(sh0 + sh1);
+        bl.d = d_lo; bl.sum_q0 = sl0; bl.sum_q1 = sl1; bl.s = d_lo * static_cast<float>(sl0 + sl1);
+    }
+}
 
 } // namespace si::cpu

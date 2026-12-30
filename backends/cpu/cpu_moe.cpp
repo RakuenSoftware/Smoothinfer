@@ -61,6 +61,10 @@ struct MoeFusedCtx {
     const int32_t* ids_ptr = nullptr;
     const float* w_ptr = nullptr;
     const BlockQ8_1* x_q8_all = nullptr;
+    const BlockQ8_1* x_q8_lo_all = nullptr;
+    bool s1_nvfp4_dual = false;
+    bool s2_nvfp4_dual = false;
+    bool sh_s2_nvfp4_dual = false;
 };
 
 struct MoeCsrView {
@@ -85,12 +89,19 @@ inline bool moe_uses_q8_act(DType dt, uint32_t k) noexcept {
 
 inline void moe_dot_x4(DType dt, const float* af, const BlockQ8_1* aq,
                        const uint8_t* base, std::size_t rb, uint32_t r0, uint32_t k,
-                       float o4[4]) noexcept {
+                       float o4[4], const BlockQ8_1* aq_lo = nullptr) noexcept {
     const uint8_t* p0 = base + static_cast<std::size_t>(r0) * rb;
     const uint8_t* p1 = p0 + rb;
     const uint8_t* p2 = p1 + rb;
     const uint8_t* p3 = p2 + rb;
     if (aq && dt == DType::NVFP4 && (k & 63u) == 0u) {
+        if (aq_lo) {
+            const BlockQ8_1* a2[4] = {aq, aq_lo, nullptr, nullptr};
+            float o2[4][4];
+            vec_dot_nvfp4_q8_1_4x4(a2, 2u, p0, p1, p2, p3, k, o2);
+            for (int c = 0; c < 4; ++c) o4[c] = o2[0][c] + o2[1][c];
+            return;
+        }
         vec_dot_nvfp4_q8_1_x4(aq, p0, p1, p2, p3, k, o4);
         return;
     }
@@ -186,44 +197,62 @@ Status moe_route_topk(const MoeFusedParams& p, uint32_t M, uint32_t E, uint32_t 
     return Status::ok();
 }
 
-const BlockQ8_1* moe_quantize_input_q8_1(ThreadPool& pool, const float* x_f32,
-                                         uint32_t M, uint32_t H, uint32_t nb_h,
-                                         std::vector<BlockQ8_1>& tl_xq8) {
+void moe_quantize_input_q8_1(ThreadPool& pool, const float* x_f32,
+                             uint32_t M, uint32_t H, uint32_t nb_h,
+                             bool dual_15b,
+                             std::vector<BlockQ8_1>& tl_xq8,
+                             std::vector<BlockQ8_1>& tl_xq8_lo,
+                             const BlockQ8_1*& out_hi,
+                             const BlockQ8_1*& out_lo) {
     tl_xq8.resize(static_cast<std::size_t>(M) * nb_h);
-    BlockQ8_1* x_q8_mut = tl_xq8.data();
+    BlockQ8_1* hi_mut = tl_xq8.data();
+    BlockQ8_1* lo_mut = nullptr;
+    if (dual_15b) {
+        tl_xq8_lo.resize(static_cast<std::size_t>(M) * nb_h);
+        lo_mut = tl_xq8_lo.data();
+    }
+    auto q_row = [&](std::size_t m) {
+        if (dual_15b) {
+            quantize_row_q8_1_dual_15bit(x_f32 + m * H, hi_mut + m * nb_h, lo_mut + m * nb_h, H);
+        } else {
+            quantize_row_q8_1(x_f32 + m * H, hi_mut + m * nb_h, H);
+        }
+    };
     if (M >= 4u) {
         pool.parallel_for(M, [&](std::size_t b, std::size_t e) {
-            for (std::size_t m = b; m < e; ++m) {
-                quantize_row_q8_1(x_f32 + m * H, x_q8_mut + m * nb_h, H);
-            }
+            for (std::size_t m = b; m < e; ++m) q_row(m);
         });
     } else {
-        for (uint32_t m = 0u; m < M; ++m) {
-            quantize_row_q8_1(x_f32 + static_cast<std::size_t>(m) * H,
-                              x_q8_mut + static_cast<std::size_t>(m) * nb_h, H);
-        }
+        for (uint32_t m = 0u; m < M; ++m) q_row(m);
     }
-    return x_q8_mut;
+    out_hi = hi_mut;
+    out_lo = lo_mut;
 }
 
 // Decode / tiny-batch path (M <= 4): parallelize routed + shared expert 4-row tiles in 2 barriers with zero locks.
 void run_moe_decode_m4(ThreadPool& pool, const MoeFusedCtx& ctx) {
     static thread_local std::vector<float> tl_act;
     static thread_local std::vector<BlockQ8_1> tl_act_q8;
+    static thread_local std::vector<BlockQ8_1> tl_act_q8_lo;
     static thread_local std::vector<float> tl_sh_act;
     static thread_local std::vector<BlockQ8_1> tl_sh_act_q8;
+    static thread_local std::vector<BlockQ8_1> tl_sh_act_q8_lo;
 
     const auto& p = ctx.p;
     tl_act.resize(ctx.n_pairs * ctx.FF);
     if (ctx.s2_need_q8) tl_act_q8.resize(ctx.n_pairs * ctx.nb_ff);
+    if (ctx.s2_nvfp4_dual) tl_act_q8_lo.resize(ctx.n_pairs * ctx.nb_ff);
     if (ctx.has_shexp) {
         tl_sh_act.resize(static_cast<std::size_t>(ctx.M) * ctx.SFF);
         if (ctx.sh_s2_need_q8) tl_sh_act_q8.resize(static_cast<std::size_t>(ctx.M) * ctx.nb_sff);
+        if (ctx.sh_s2_nvfp4_dual) tl_sh_act_q8_lo.resize(static_cast<std::size_t>(ctx.M) * ctx.nb_sff);
     }
-    float*     act_ptr       = tl_act.data();
-    BlockQ8_1* act_q8_ptr    = ctx.s2_need_q8 ? tl_act_q8.data() : nullptr;
-    float*     sh_act_ptr    = ctx.has_shexp ? tl_sh_act.data() : nullptr;
-    BlockQ8_1* sh_act_q8_ptr = ctx.sh_s2_need_q8 ? tl_sh_act_q8.data() : nullptr;
+    float*     act_ptr          = tl_act.data();
+    BlockQ8_1* act_q8_ptr       = ctx.s2_need_q8 ? tl_act_q8.data() : nullptr;
+    BlockQ8_1* act_q8_lo_ptr    = ctx.s2_nvfp4_dual ? tl_act_q8_lo.data() : nullptr;
+    float*     sh_act_ptr       = ctx.has_shexp ? tl_sh_act.data() : nullptr;
+    BlockQ8_1* sh_act_q8_ptr    = ctx.sh_s2_need_q8 ? tl_sh_act_q8.data() : nullptr;
+    BlockQ8_1* sh_act_q8_lo_ptr = ctx.sh_s2_nvfp4_dual ? tl_sh_act_q8_lo.data() : nullptr;
 
     const std::size_t ff4 = (ctx.FF + 3u) >> 2u;
     const std::size_t sff4 = ctx.has_shexp ? ((ctx.SFF + 3u) >> 2u) : 0u;
@@ -240,17 +269,18 @@ void run_moe_decode_m4(ThreadPool& pool, const MoeFusedCtx& ctx) {
                 const uint32_t m = static_cast<uint32_t>(pi / ctx.K_top);
                 const float* af = ctx.x_f32 + static_cast<std::size_t>(m) * ctx.H;
                 const BlockQ8_1* aq = ctx.x_q8_all ? (ctx.x_q8_all + static_cast<std::size_t>(m) * ctx.nb_h) : nullptr;
+                const BlockQ8_1* aq_lo = ctx.x_q8_lo_all ? (ctx.x_q8_lo_all + static_cast<std::size_t>(m) * ctx.nb_h) : nullptr;
                 const uint8_t* u_e = ctx.up_raw + static_cast<std::size_t>(eid) * ctx.up_eb;
                 const uint8_t* g_e = p.non_gated ? nullptr : (ctx.gt_raw + static_cast<std::size_t>(eid) * ctx.gt_eb);
                 float* dst = act_ptr + pi * ctx.FF + r0;
                 if (r0 + 4u <= ctx.FF) {
                     float u4[4];
-                    moe_dot_x4(p.up_dtype, af, aq, u_e, ctx.up_rb, r0, ctx.H, u4);
+                    moe_dot_x4(p.up_dtype, af, aq, u_e, ctx.up_rb, r0, ctx.H, u4, aq_lo);
                     if (p.non_gated) {
                         for (int j = 0; j < 4; ++j) dst[j] = moe_apply_nongated(u4[j], p.relu_clamp);
                     } else {
                         float g4[4];
-                        moe_dot_x4(p.gate_dtype, af, aq, g_e, ctx.gt_rb, r0, ctx.H, g4);
+                        moe_dot_x4(p.gate_dtype, af, aq, g_e, ctx.gt_rb, r0, ctx.H, g4, aq_lo);
                         fast_silu_mul_x4(g4, u4, dst, p.gelu);
                     }
                 } else {
@@ -270,11 +300,12 @@ void run_moe_decode_m4(ThreadPool& pool, const MoeFusedCtx& ctx) {
                 const uint32_t r0 = static_cast<uint32_t>((stask % sff4) << 2u);
                 const float* af = ctx.x_f32 + static_cast<std::size_t>(m) * ctx.H;
                 const BlockQ8_1* aq = ctx.x_q8_all ? (ctx.x_q8_all + static_cast<std::size_t>(m) * ctx.nb_h) : nullptr;
+                const BlockQ8_1* aq_lo = ctx.x_q8_lo_all ? (ctx.x_q8_lo_all + static_cast<std::size_t>(m) * ctx.nb_h) : nullptr;
                 float* dst = sh_act_ptr + static_cast<std::size_t>(m) * ctx.SFF + r0;
                 if (r0 + 4u <= ctx.SFF) {
                     float u4[4], g4[4];
-                    moe_dot_x4(ctx.sh_dt, af, aq, ctx.sh_up_raw, ctx.sh_rb_h, r0, ctx.H, u4);
-                    moe_dot_x4(ctx.sh_dt, af, aq, ctx.sh_gt_raw, ctx.sh_rb_h, r0, ctx.H, g4);
+                    moe_dot_x4(ctx.sh_dt, af, aq, ctx.sh_up_raw, ctx.sh_rb_h, r0, ctx.H, u4, aq_lo);
+                    moe_dot_x4(ctx.sh_dt, af, aq, ctx.sh_gt_raw, ctx.sh_rb_h, r0, ctx.H, g4, aq_lo);
                     fast_silu_mul_x4(g4, u4, dst, p.gelu);
                 } else {
                     for (uint32_t r = r0; r < ctx.SFF; ++r) {
@@ -295,10 +326,22 @@ void run_moe_decode_m4(ThreadPool& pool, const MoeFusedCtx& ctx) {
         auto quant_one = [&](std::size_t qi) {
             if (qi < q_routed) {
                 if (ctx.ids_ptr[qi] < 0) return;
-                quantize_row_q8_1(act_ptr + qi * ctx.FF, act_q8_ptr + qi * ctx.nb_ff, ctx.FF);
+                if (act_q8_lo_ptr) {
+                    quantize_row_q8_1_dual_15bit(act_ptr + qi * ctx.FF,
+                                                 act_q8_ptr + qi * ctx.nb_ff,
+                                                 act_q8_lo_ptr + qi * ctx.nb_ff, ctx.FF);
+                } else {
+                    quantize_row_q8_1(act_ptr + qi * ctx.FF, act_q8_ptr + qi * ctx.nb_ff, ctx.FF);
+                }
             } else {
                 const std::size_t m = qi - q_routed;
-                quantize_row_q8_1(sh_act_ptr + m * ctx.SFF, sh_act_q8_ptr + m * ctx.nb_sff, ctx.SFF);
+                if (sh_act_q8_lo_ptr) {
+                    quantize_row_q8_1_dual_15bit(sh_act_ptr + m * ctx.SFF,
+                                                 sh_act_q8_ptr + m * ctx.nb_sff,
+                                                 sh_act_q8_lo_ptr + m * ctx.nb_sff, ctx.SFF);
+                } else {
+                    quantize_row_q8_1(sh_act_ptr + m * ctx.SFF, sh_act_q8_ptr + m * ctx.nb_sff, ctx.SFF);
+                }
             }
         };
         if (q_elems >= 16384u) {
@@ -325,9 +368,10 @@ void run_moe_decode_m4(ThreadPool& pool, const MoeFusedCtx& ctx) {
                 const uint8_t* d_e = ctx.dn_raw + static_cast<std::size_t>(eid) * ctx.dn_eb;
                 const float* af = act_ptr + pi * ctx.FF;
                 const BlockQ8_1* aq = act_q8_ptr ? (act_q8_ptr + pi * ctx.nb_ff) : nullptr;
+                const BlockQ8_1* aq_lo = act_q8_lo_ptr ? (act_q8_lo_ptr + pi * ctx.nb_ff) : nullptr;
                 if (full4) {
                     float o4[4];
-                    moe_dot_x4(p.down_dtype, af, aq, d_e, ctx.dn_rb, d0, ctx.FF, o4);
+                    moe_dot_x4(p.down_dtype, af, aq, d_e, ctx.dn_rb, d0, ctx.FF, o4, aq_lo);
                     acc[0] += w * o4[0]; acc[1] += w * o4[1];
                     acc[2] += w * o4[2]; acc[3] += w * o4[3];
                 } else {
@@ -340,9 +384,10 @@ void run_moe_decode_m4(ThreadPool& pool, const MoeFusedCtx& ctx) {
                 const float sw = ctx.sh_scale[m];
                 const float* sh_af = sh_act_ptr + static_cast<std::size_t>(m) * ctx.SFF;
                 const BlockQ8_1* sh_aq = sh_act_q8_ptr ? (sh_act_q8_ptr + static_cast<std::size_t>(m) * ctx.nb_sff) : nullptr;
+                const BlockQ8_1* sh_aq_lo = sh_act_q8_lo_ptr ? (sh_act_q8_lo_ptr + static_cast<std::size_t>(m) * ctx.nb_sff) : nullptr;
                 if (full4) {
                     float o4[4];
-                    moe_dot_x4(ctx.sh_dt, sh_af, sh_aq, ctx.sh_dn_raw, ctx.sh_rb_ff, d0, ctx.SFF, o4);
+                    moe_dot_x4(ctx.sh_dt, sh_af, sh_aq, ctx.sh_dn_raw, ctx.sh_rb_ff, d0, ctx.SFF, o4, sh_aq_lo);
                     acc[0] += sw * o4[0]; acc[1] += sw * o4[1];
                     acc[2] += sw * o4[2]; acc[3] += sw * o4[3];
                 } else {
@@ -421,7 +466,8 @@ void run_moe_expert_prefill(const MoeFusedCtx& ctx, uint32_t eid,
                             std::mutex& merge_mu) {
     const auto& p = ctx.p;
     if (act_buf.size() < nt * ctx.FF) act_buf.resize(nt * ctx.FF);
-    if (ctx.s2_need_q8 && act_q8_buf.size() < nt * ctx.nb_ff) act_q8_buf.resize(nt * ctx.nb_ff);
+    const std::size_t s2_stride = ctx.s2_nvfp4_dual ? (2u * ctx.nb_ff) : ctx.nb_ff;
+    if (ctx.s2_need_q8 && act_q8_buf.size() < nt * s2_stride) act_q8_buf.resize(nt * s2_stride);
     if (!my_accum && local_o.size() < nt * ctx.H) local_o.resize(nt * ctx.H);
 
     const uint8_t* u_e = ctx.up_raw + static_cast<std::size_t>(eid) * ctx.up_eb;
@@ -431,27 +477,52 @@ void run_moe_expert_prefill(const MoeFusedCtx& ctx, uint32_t eid,
     // Stage 1: Gate + Up + Act (unified mx4 weight reuse up to 16 tokens across quant dtypes when nt >= 2)
     uint32_t r0 = 0u;
     if (mb_s1 > 0u && nt >= 2u) {
+        const bool dual_s1 = ctx.s1_nvfp4_dual && (p.up_dtype == DType::NVFP4) && (p.non_gated || p.gate_dtype == DType::NVFP4);
+        const uint32_t step_s1 = dual_s1 ? std::max<uint32_t>(1u, mb_s1 >> 1u) : mb_s1;
         for (; r0 + 4u <= ctx.FF; r0 += 4u) {
             const uint8_t* u0 = u_e + static_cast<std::size_t>(r0) * ctx.up_rb;
             const uint8_t* g0 = p.non_gated ? nullptr : (g_e + static_cast<std::size_t>(r0) * ctx.gt_rb);
-            for (std::size_t tb = 0u; tb < nt; tb += mb_s1) {
-                const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(mb_s1, nt - tb));
+            for (std::size_t tb = 0u; tb < nt; tb += step_s1) {
+                const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(step_s1, nt - tb));
                 const BlockQ8_1* arows[16];
-                for (uint32_t j = 0u; j < mc; ++j) {
-                    arows[j] = ctx.x_q8_all + static_cast<std::size_t>(toks[tb + j].tok) * ctx.nb_h;
+                uint32_t eff_mc = mc;
+                if (dual_s1) {
+                    eff_mc = mc * 2u;
+                    for (uint32_t j = 0u; j < mc; ++j) {
+                        const std::size_t off = static_cast<std::size_t>(toks[tb + j].tok) * ctx.nb_h;
+                        arows[2u * j + 0u] = ctx.x_q8_all + off;
+                        arows[2u * j + 1u] = ctx.x_q8_lo_all + off;
+                    }
+                } else {
+                    for (uint32_t j = 0u; j < mc; ++j) {
+                        arows[j] = ctx.x_q8_all + static_cast<std::size_t>(toks[tb + j].tok) * ctx.nb_h;
+                    }
                 }
                 float umx[16][4];
-                vec_dot_q8_1_quant_mx4_simd(p.up_dtype, arows, mc, u0, u0 + ctx.up_rb, u0 + 2u * ctx.up_rb, u0 + 3u * ctx.up_rb, ctx.H, umx);
+                vec_dot_q8_1_quant_mx4_simd(p.up_dtype, arows, eff_mc, u0, u0 + ctx.up_rb, u0 + 2u * ctx.up_rb, u0 + 3u * ctx.up_rb, ctx.H, umx);
                 if (p.non_gated) {
                     for (uint32_t j = 0u; j < mc; ++j) {
                         float* dst = act_buf.data() + (tb + j) * ctx.FF + r0;
-                        for (int c = 0; c < 4; ++c) dst[c] = moe_apply_nongated(umx[j][c], p.relu_clamp);
+                        if (dual_s1) {
+                            for (int c = 0; c < 4; ++c) dst[c] = moe_apply_nongated(umx[2u * j][c] + umx[2u * j + 1u][c], p.relu_clamp);
+                        } else {
+                            for (int c = 0; c < 4; ++c) dst[c] = moe_apply_nongated(umx[j][c], p.relu_clamp);
+                        }
                     }
                 } else {
                     float gmx[16][4];
-                    vec_dot_q8_1_quant_mx4_simd(p.gate_dtype, arows, mc, g0, g0 + ctx.gt_rb, g0 + 2u * ctx.gt_rb, g0 + 3u * ctx.gt_rb, ctx.H, gmx);
+                    vec_dot_q8_1_quant_mx4_simd(p.gate_dtype, arows, eff_mc, g0, g0 + ctx.gt_rb, g0 + 2u * ctx.gt_rb, g0 + 3u * ctx.gt_rb, ctx.H, gmx);
                     for (uint32_t j = 0u; j < mc; ++j) {
-                        fast_silu_mul_x4(gmx[j], umx[j], act_buf.data() + (tb + j) * ctx.FF + r0, p.gelu);
+                        if (dual_s1) {
+                            float g4[4], u4[4];
+                            for (int c = 0; c < 4; ++c) {
+                                g4[c] = gmx[2u * j][c] + gmx[2u * j + 1u][c];
+                                u4[c] = umx[2u * j][c] + umx[2u * j + 1u][c];
+                            }
+                            fast_silu_mul_x4(g4, u4, act_buf.data() + (tb + j) * ctx.FF + r0, p.gelu);
+                        } else {
+                            fast_silu_mul_x4(gmx[j], umx[j], act_buf.data() + (tb + j) * ctx.FF + r0, p.gelu);
+                        }
                     }
                 }
             }
@@ -462,14 +533,15 @@ void run_moe_expert_prefill(const MoeFusedCtx& ctx, uint32_t eid,
                 const uint32_t m = toks[ti].tok;
                 const float* af = ctx.x_f32 + static_cast<std::size_t>(m) * ctx.H;
                 const BlockQ8_1* aq = ctx.x_q8_all ? (ctx.x_q8_all + static_cast<std::size_t>(m) * ctx.nb_h) : nullptr;
+                const BlockQ8_1* aq_lo = ctx.x_q8_lo_all ? (ctx.x_q8_lo_all + static_cast<std::size_t>(m) * ctx.nb_h) : nullptr;
                 float u4[4];
-                moe_dot_x4(p.up_dtype, af, aq, u_e, ctx.up_rb, r0, ctx.H, u4);
+                moe_dot_x4(p.up_dtype, af, aq, u_e, ctx.up_rb, r0, ctx.H, u4, aq_lo);
                 float* dst = act_buf.data() + ti * ctx.FF + r0;
                 if (p.non_gated) {
                     for (int c = 0; c < 4; ++c) dst[c] = moe_apply_nongated(u4[c], p.relu_clamp);
                 } else {
                     float g4[4];
-                    moe_dot_x4(p.gate_dtype, af, aq, g_e, ctx.gt_rb, r0, ctx.H, g4);
+                    moe_dot_x4(p.gate_dtype, af, aq, g_e, ctx.gt_rb, r0, ctx.H, g4, aq_lo);
                     fast_silu_mul_x4(g4, u4, dst, p.gelu);
                 }
             }
@@ -487,32 +559,56 @@ void run_moe_expert_prefill(const MoeFusedCtx& ctx, uint32_t eid,
 
     if (ctx.s2_need_q8) {
         for (std::size_t ti = 0u; ti < nt; ++ti) {
-            quantize_row_q8_1(act_buf.data() + ti * ctx.FF, act_q8_buf.data() + ti * ctx.nb_ff, ctx.FF);
+            if (ctx.s2_nvfp4_dual) {
+                quantize_row_q8_1_dual_15bit(act_buf.data() + ti * ctx.FF,
+                                             act_q8_buf.data() + ti * s2_stride,
+                                             act_q8_buf.data() + ti * s2_stride + ctx.nb_ff, ctx.FF);
+            } else {
+                quantize_row_q8_1(act_buf.data() + ti * ctx.FF, act_q8_buf.data() + ti * s2_stride, ctx.FF);
+            }
         }
     }
 
     // Stage 2: Down projection with unified mx4 weight reuse up to 16 tokens across all nt tokens
     uint32_t d0 = 0u;
     if (mb_s2 > 0u && nt >= 2u) {
+        const uint32_t step_s2 = ctx.s2_nvfp4_dual ? std::max<uint32_t>(1u, mb_s2 >> 1u) : mb_s2;
         for (; d0 + 4u <= ctx.H; d0 += 4u) {
             const uint8_t* p0 = d_e + static_cast<std::size_t>(d0) * ctx.dn_rb;
-            for (std::size_t tb = 0u; tb < nt; tb += mb_s2) {
-                const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(mb_s2, nt - tb));
+            for (std::size_t tb = 0u; tb < nt; tb += step_s2) {
+                const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(step_s2, nt - tb));
                 const BlockQ8_1* arows[16];
-                for (uint32_t j = 0u; j < mc; ++j) arows[j] = act_q8_buf.data() + (tb + j) * ctx.nb_ff;
+                uint32_t eff_mc = mc;
+                if (ctx.s2_nvfp4_dual) {
+                    eff_mc = mc * 2u;
+                    for (uint32_t j = 0u; j < mc; ++j) {
+                        arows[2u * j + 0u] = act_q8_buf.data() + (tb + j) * s2_stride;
+                        arows[2u * j + 1u] = act_q8_buf.data() + (tb + j) * s2_stride + ctx.nb_ff;
+                    }
+                } else {
+                    for (uint32_t j = 0u; j < mc; ++j) arows[j] = act_q8_buf.data() + (tb + j) * s2_stride;
+                }
                 float omx[16][4];
-                vec_dot_q8_1_quant_mx4_simd(p.down_dtype, arows, mc, p0, p0 + ctx.dn_rb, p0 + 2u * ctx.dn_rb, p0 + 3u * ctx.dn_rb, ctx.FF, omx);
+                vec_dot_q8_1_quant_mx4_simd(p.down_dtype, arows, eff_mc, p0, p0 + ctx.dn_rb, p0 + 2u * ctx.dn_rb, p0 + 3u * ctx.dn_rb, ctx.FF, omx);
                 if (my_accum) {
                     for (uint32_t j = 0u; j < mc; ++j) {
                         const float w = toks[tb + j].w;
                         float* dst = my_accum + static_cast<std::size_t>(toks[tb + j].tok) * ctx.H + d0;
-                        for (int c = 0; c < 4; ++c) dst[c] += omx[j][c] * w;
+                        if (ctx.s2_nvfp4_dual) {
+                            for (int c = 0; c < 4; ++c) dst[c] += (omx[2u * j][c] + omx[2u * j + 1u][c]) * w;
+                        } else {
+                            for (int c = 0; c < 4; ++c) dst[c] += omx[j][c] * w;
+                        }
                     }
                 } else {
                     for (uint32_t j = 0u; j < mc; ++j) {
                         const float w = toks[tb + j].w;
                         float* dst = local_o.data() + (tb + j) * ctx.H + d0;
-                        for (int c = 0; c < 4; ++c) dst[c] = omx[j][c] * w;
+                        if (ctx.s2_nvfp4_dual) {
+                            for (int c = 0; c < 4; ++c) dst[c] = (omx[2u * j][c] + omx[2u * j + 1u][c]) * w;
+                        } else {
+                            for (int c = 0; c < 4; ++c) dst[c] = omx[j][c] * w;
+                        }
                     }
                 }
             }
@@ -521,9 +617,10 @@ void run_moe_expert_prefill(const MoeFusedCtx& ctx, uint32_t eid,
         for (; d0 + 4u <= ctx.H; d0 += 4u) {
             for (std::size_t ti = 0u; ti < nt; ++ti) {
                 const float* af = act_buf.data() + ti * ctx.FF;
-                const BlockQ8_1* aq = ctx.s2_need_q8 ? (act_q8_buf.data() + ti * ctx.nb_ff) : nullptr;
+                const BlockQ8_1* aq = ctx.s2_need_q8 ? (act_q8_buf.data() + ti * s2_stride) : nullptr;
+                const BlockQ8_1* aq_lo = ctx.s2_nvfp4_dual ? (act_q8_buf.data() + ti * s2_stride + ctx.nb_ff) : nullptr;
                 float o4[4];
-                moe_dot_x4(p.down_dtype, af, aq, d_e, ctx.dn_rb, d0, ctx.FF, o4);
+                moe_dot_x4(p.down_dtype, af, aq, d_e, ctx.dn_rb, d0, ctx.FF, o4, aq_lo);
                 const float w = toks[ti].w;
                 if (my_accum) {
                     float* dst = my_accum + static_cast<std::size_t>(toks[ti].tok) * ctx.H + d0;
@@ -698,12 +795,20 @@ Status moe_fused_ffn_cpu(ThreadPool& pool,
                      (!p.non_gated && moe_uses_q8_act(p.gate_dtype, ctx.H)) ||
                      (has_shexp && moe_uses_q8_act(ctx.sh_dt, ctx.H));
     ctx.s2_need_q8 = moe_uses_q8_act(p.down_dtype, ctx.FF);
+    const bool nv_hi = cpu_nvfp4_hi_prec_enabled();
+    ctx.s1_nvfp4_dual = nv_hi && (ctx.H & 63u) == 0u &&
+                        (p.up_dtype == DType::NVFP4 || (!p.non_gated && p.gate_dtype == DType::NVFP4) ||
+                         (has_shexp && ctx.sh_dt == DType::NVFP4));
+    ctx.s2_nvfp4_dual = nv_hi && (ctx.FF & 63u) == 0u && (p.down_dtype == DType::NVFP4);
+    ctx.sh_s2_nvfp4_dual = nv_hi && has_shexp && (ctx.SFF & 63u) == 0u && (ctx.sh_dt == DType::NVFP4);
     ctx.nb_h = ctx.H >> 5u;
     ctx.nb_ff = ctx.FF >> 5u;
 
     static thread_local std::vector<BlockQ8_1> tl_xq8;
+    static thread_local std::vector<BlockQ8_1> tl_xq8_lo;
     if (ctx.s1_need_q8) {
-        ctx.x_q8_all = moe_quantize_input_q8_1(pool, ctx.x_f32, ctx.M, ctx.H, ctx.nb_h, tl_xq8);
+        moe_quantize_input_q8_1(pool, ctx.x_f32, ctx.M, ctx.H, ctx.nb_h, ctx.s1_nvfp4_dual,
+                                tl_xq8, tl_xq8_lo, ctx.x_q8_all, ctx.x_q8_lo_all);
     }
 
     if (!p.accumulate_out) {

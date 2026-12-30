@@ -562,6 +562,11 @@ private:
         WeightBuf b_ffn_gate, b_ffn_up, b_ffn_down;
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;
+        BufferPtr ffn_gate_up_cat;
+        float ffn_gu_rel[2] = {1.0f, 1.0f};
+        BufferPtr attn_qkvg_cat;
+        float attn_qkvg_rel[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        uint32_t attn_qkvg_count = 0u;
         // Optional pinned-RAM async-streamed planar NVFP4 FFN (for 16GB VRAM + DFlash2 headroom)
         struct StreamedFfn {
             bool active = false;
@@ -940,7 +945,7 @@ private:
         BufferPtr norm, proj_out, post_norm;
         BufferPtr qg, q, q_gate, k, v, attn_out;
         BufferPtr gate, up, act, down, co_norm, co_up;
-        BufferPtr ids, lm_h, lm_norm, logits;
+        BufferPtr ids, emb_pin, lm_h, lm_norm, logits;
         BufferPtr rr_seg_q, rr_seg_k_tail, rr_seg_k, rr_seg_v, rr_seg_o;
         BufferPtr npu_a, npu_c;
         BufferPtr npu_a_gpu, npu_c_gpu;
