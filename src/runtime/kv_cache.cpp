@@ -283,8 +283,63 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
                 if (!st) return st;
                 total_bytes += k_bytes + v_bytes;
             }
+        } else if (kv_dtype_ == src.kv_dtype_) {
+            // Same-dtype cross-TP-shard redistribution: bit-preserving raw packed head-slice gather/scatter
+            // (zero dequantization, zero requantization — preserves exact SIKV v2 packed bytes across TP topologies).
+            uint32_t src_total_kvh = 0u, dst_total_kvh = 0u;
+            for (const auto& ss : sl.shards) src_total_kvh += ss.n_kv_heads;
+            for (const auto& ds : dl.shards) dst_total_kvh += ds.n_kv_heads;
+            if (src_total_kvh != dst_total_kvh) {
+                return Status::invalid_argument("PagedKVCache::copy_from total KV head count mismatch");
+            }
+            const std::size_t layer_k_bytes = static_cast<std::size_t>(num_tokens) * src_total_kvh * dst_k_stride;
+            const std::size_t layer_v_bytes = static_cast<std::size_t>(num_tokens) * src_total_kvh * dst_v_stride;
+            std::vector<uint8_t> k_all(layer_k_bytes), v_all(layer_v_bytes);
+
+            uint32_t head_off = 0u;
+            for (const auto& ss : sl.shards) {
+                const std::size_t sk_bytes = static_cast<std::size_t>(num_tokens) * ss.n_kv_heads * src_k_stride;
+                const std::size_t sv_bytes = static_cast<std::size_t>(num_tokens) * ss.n_kv_heads * src_v_stride;
+                std::vector<uint8_t> sk(sk_bytes), sv(sv_bytes);
+                st = ss.device->synchronize();
+                if (!st) return st;
+                st = ss.device->copy_from_device(sk.data(), *ss.k_pool, 0, sk_bytes);
+                if (!st) return st;
+                st = ss.device->copy_from_device(sv.data(), *ss.v_pool, 0, sv_bytes);
+                if (!st) return st;
+                for (uint32_t t = 0u; t < num_tokens; ++t) {
+                    std::memcpy(k_all.data() + (static_cast<std::size_t>(t) * src_total_kvh + head_off) * dst_k_stride,
+                                sk.data() + static_cast<std::size_t>(t) * ss.n_kv_heads * src_k_stride,
+                                static_cast<std::size_t>(ss.n_kv_heads) * src_k_stride);
+                    std::memcpy(v_all.data() + (static_cast<std::size_t>(t) * src_total_kvh + head_off) * dst_v_stride,
+                                sv.data() + static_cast<std::size_t>(t) * ss.n_kv_heads * src_v_stride,
+                                static_cast<std::size_t>(ss.n_kv_heads) * src_v_stride);
+                }
+                head_off += ss.n_kv_heads;
+            }
+
+            head_off = 0u;
+            for (auto& ds : dl.shards) {
+                const std::size_t dk_bytes = static_cast<std::size_t>(num_tokens) * ds.n_kv_heads * dst_k_stride;
+                const std::size_t dv_bytes = static_cast<std::size_t>(num_tokens) * ds.n_kv_heads * dst_v_stride;
+                std::vector<uint8_t> dk(dk_bytes), dv(dv_bytes);
+                for (uint32_t t = 0u; t < num_tokens; ++t) {
+                    std::memcpy(dk.data() + static_cast<std::size_t>(t) * ds.n_kv_heads * dst_k_stride,
+                                k_all.data() + (static_cast<std::size_t>(t) * dst_total_kvh + head_off) * dst_k_stride,
+                                static_cast<std::size_t>(ds.n_kv_heads) * dst_k_stride);
+                    std::memcpy(dv.data() + static_cast<std::size_t>(t) * ds.n_kv_heads * dst_v_stride,
+                                v_all.data() + (static_cast<std::size_t>(t) * dst_total_kvh + head_off) * dst_v_stride,
+                                static_cast<std::size_t>(ds.n_kv_heads) * dst_v_stride);
+                }
+                st = ds.device->copy_to_device(*ds.k_pool, 0, dk.data(), dk_bytes);
+                if (!st) return st;
+                st = ds.device->copy_to_device(*ds.v_pool, 0, dv.data(), dv_bytes);
+                if (!st) return st;
+                total_bytes += dk_bytes + dv_bytes;
+                head_off += ds.n_kv_heads;
+            }
         } else {
-            // Cross-dtype or cross-TP-shard conversion path: gather source heads -> F32 -> re-encode to dst
+            // Cross-dtype conversion path: gather source heads -> F32 -> re-encode to dst
             const std::size_t total_heads = static_cast<std::size_t>(num_tokens) * n_kv_heads_;
             std::vector<float> k_f32(total_heads * lhd);
             std::vector<float> v_f32(total_heads * lhd);

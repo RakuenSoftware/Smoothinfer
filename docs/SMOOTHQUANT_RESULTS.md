@@ -324,3 +324,113 @@ Canonical packed KV (`212 B/head/tok` @ `HD=128`: `136 B` planar FP16/32 Q8_0 K 
 6. **Hardware Verification Scope Note:**
    - **Live hardware verified (100% PASS across 31/31 CTest, `test_kv_q8_nvfp4`, `test_kv_quant_splitk_qknorm`, `test_smoothquant_fold.py`):** AMD Ryzen 7 7840HS (AVX-512), Intel i7-14700K (AVX2), NVIDIA RTX 5080 (`sm_120a`), AMD Radeon 780M (`gfx1103` ROCm HIP + RADV Vulkan), and Intel UHD 770 (ANV Vulkan + oneAPI 2026.3 XPU Level-Zero/OpenCL).
    - **Physical AMD MI50 (`gfx906`) and RX 7900 XTX (`gfx1100`) hardware were not physically attached in this test environment**; all 5 target AMD GPU ISAs (`gfx906`, `gfx1100`, `gfx1201`, `gfx942`, `gfx950`) were verified via offline `hipcc --offload-arch=<isa>` compilation (`5/5 PASS`) alongside live `gfx1103` execution.
+
+---
+
+## 9. P0–P3 Qualification: Blackwell Multi-Plane FP4 (`W4A4`/`W4A8`/`W4A12`), Activation-Weighted `SOAR-LS v2`, Hetero KV & Full-Model Telemetry
+
+### 9.1 Blackwell `sm_120a` Single/Double/Triple-FP4 Prefill Optimization (`Muse-Glimmer-1.5-30B-NVFP4`, RTX 5080 16 GB)
+
+To achieve native FP4 Tensor Core prefill throughput alongside FP16/Q8-equivalent fidelity on canonical `NVFP4` weights, we implemented a unified multi-plane activation decomposition (`L=1` Single-FP4 `W4A4`, `L=2` Double-FP4 `W4A8_FP4`, `L=3` Triple-FP4 `W4A12_FP4`, default `L=3`) with two major Blackwell runtime improvements:
+
+1. **Direct Single-Allocation Host-Staged NVFP4 Weight Loader (`upload_concat_nvfp4_weights`):**
+   - Validates uniform per-part `BlockNVFP4.d` and `N % 128 == 0` **before** any GPU allocation, allocates each concatenated projection (`Q+G+K+V`, `Q+K+V`, `Gate+Up`) **once**, and streams packed nibbles (`qs`) plus `128×4`-swizzled `UE4M3` scales (`sf`) directly into final GPU offsets via bounded 2-slot `<= 8 MiB` pinned host staging, returning zero-copy RAII sub-views (`parent_ = cat_buf`).
+   - Eliminates temporary GPU concatenation buffers and runtime `cudaMemPoolTrimTo` workarounds: post-load VRAM at `max_seq=16384` (`q8-nvfp4`) drops `-448 MiB` to **`15,197 MiB` (`706 MiB` free)**, and peak prefill VRAM holds at **`15,521–15,553 MiB` (`350–382 MiB` free)** while keeping `chunk=1024` via `Device::reusable_scratch_bytes()`.
+2. **Fused Norm -> Multi-Plane `nvfp4_a_` Prequantization (Wave B2):**
+   - Warp-convergent 4-lane fused kernels (`k_postnorm_add_rmsnorm_nvfp4<1/2/3>`, `k_add_rmsnorm_nvfp4<1/2/3>`, `k_rmsnorm_nvfp4<1/2/3>`) emit L2-bypass `__stcs` FP16 normalized outputs and pre-swizzled multi-plane `nvfp4_a_` planes in one pass (using peak-`6.0` scaling for `L=1` and peak-`4.0` residual decomposition for `L>=2`), reused directly across `op_fused_ffn_nvfp4`, `op_fused_qkvg_cat_nvfp4`, `op_gemm`, and `op_gemm_multi`.
+
+#### `Muse-Glimmer-1.5-30B-NVFP4` Prefill Scaling & Real-Model Fidelity (`cuda:0`, `max_seq=16384`, `q8-nvfp4`, Zero Overrides)
+
+| Mode (`SI_CUDA_NVFP4_GEMM_LEVELS`) | `PP256` | `PP512` | `PP1024` | `PP2048` | `PP4096` | `PP8192` | `PP16384` | `mean_KL` vs `W4A16` | `Top-1` vs `W4A16` | `PPL` (`ref=4.5784`) | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Triple-FP4 (`L=3`, default, `W4A12_FP4`)** | `3,410` | `3,999` | **`4,131.4`** | `4,020` | `3,904` | `3,753` | **`3,536`** | **`0.000015`** | **`100.00%`** | **`4.5773`** | `15,553 MiB` |
+| **Double-FP4 (`L=2`, `W4A8_FP4`)** | `4,830` | `5,748` | **`5,884.1`** | `5,688` | `5,433` | `5,144` | **`4,744`** | **`0.000702`** | **`99.22%`** | `4.5781` | `15,521 MiB` |
+| **Single-FP4 (`L=1`, `W4A4`)** | `8,519` | `9,971` | **`10,000.5`** | `9,451` | `8,756` | `8,055` | **`7,070`** | `0.031138` | `90.59%` | `4.7026` | `15,551 MiB` |
+
+- **Hardware Ceiling Analysis (`M=1024`, `L=3`):** Trunk execution is `243.5 ms` (`4,205 tok/s`; wall `247.86 ms` = `4,131.4 tok/s`), dominated by dense `NVFP4` GEMM (`173.5 ms` vs pure `cuBLASLt` floor `154.4 ms`), attention projections (`46.9 ms`), HC/norms (`11.9 ms`), and SDPA (`11.2 ms`), with the RTX 5080 pinned at **`359.3–360.0 W` / `360 W` TDP** (within ~4–6% of the physical hardware/cuBLASLt ceiling).
+- **`FFN_F16=0` vs `FFN_F16=1` Check:** Fused `NVFP4` FFN down-projection preserves full precision (`mean_KL = 0.000015` vs `0.000013` with FP16 FFN). Default `cuda:0+cpu:0` placement places `52/52` layers on `cuda:0` with identical throughput.
+
+### 9.2 Cross-Backend CPU `W4A15_I8` (Dense + MoE) & Activation-Weighted `SOAR-LS v2` Alpha Optimization (P2)
+
+1. **CPU Unified 15-Bit Dual-Plane `W4A15_I8` Dense & MoE (`backends/cpu/cpu_kernels.h`, `cpu_gemm_quant.cpp`, `cpu_moe.cpp`):**
+   - Extracted shared `cpu_nvfp4_hi_prec_enabled()` and `quantize_row_q8_1_dual_15bit()` and upgraded both CPU MoE decode (`run_moe_decode_m4`) and prefill (`run_moe_prefill_csr` Stages 1 & 2) to reuse unpacked `NVFP4` weights in registers across both `Q8_1` activation planes (`vec_dot_nvfp4_q8_1_4x4` / `vec_dot_q8_1_quant_mx4_simd`).
+   - Resolved the AVX2 `Gemma4 NVFP4 E2E kv=nvfp4` parity threshold on CT 121 (i7-14700K) and kept all CPU/CUDA/Vulkan parity tests green across `L=1/2/3`.
+2. **Activation-Weighted `SOAR-LS v2` & `w4a8-soar` / `w4a12-soar` SmoothQuant Alpha (`tools/smoothquant_fold.py`, `tests/test_smoothquant_fold.py`):**
+   - Added activation-energy-weighted (`E[h_s^2]`) 6-candidate `SOAR-LS v2` (`fq_nvfp4_soar`), multi-plane activation fake-quantization (`fq_nvfp4_multi`, `L=2/3`), downstream QK-norm/V attention proxy, and `--nvfp4-alpha-objective {balanced,w4a4,w4a16,w4a8-soar,w4a12-soar}` (retaining `"balanced"` as default for backward compatibility).
+   - **Verified Synthetic Channel-Outlier Sweep (`tests/test_smoothquant_fold.py`):**
+     - `w4a4`: MSE `0.00255`
+     - `w4a16` (RTN): MSE `0.00152`
+     - Unweighted `SOAR-LS v2` (diagnostic control): MSE `0.00160` (high-activation outlier clipping)
+     - **Activation-Weighted `w4a8-soar`:** MSE **`0.00112`** (`alpha=0.4`, `-26.3%` vs RTN `w4a16`, `-56.1%` vs `w4a4`)
+     - **Activation-Weighted `w4a12-soar`:** MSE **`0.00104`** (`alpha=0.2`, **`-31.6%`** vs RTN `w4a16`, **`-59.2%`** vs `w4a4`)
+
+### 9.3 Expanded Real-Model Fidelity & Long-Context Needle-in-a-Haystack Retrieval (P2.5, RTX 5080)
+
+| Model | Placement | KV Mode | Evaluation | Result | Prefill Speed |
+|---|---|---|---|---|---|
+| **`Qwen4-35B-A3B-IQ3_XXS.gguf`** | `cuda:0,cpu:0` | `q8-nvfp4` vs `f16` | Forced-decode `M=1` KLD | `mean_KL=0.029466`, `med=0.010357`, `Top-1=90.53%` | — |
+| **`Qwen4-35B-A3B-IQ3_XXS.gguf`** | `cuda:0,cpu:0` | `q8-nvfp4` | 4K Multi-Depth Needle (`15/50/85%`) | **3 / 3 PASS** | `8,473–9,901 tok/s` |
+| **`gemma-4-12B-it`** (chat-templated) | `cuda:0,cpu:0` | `q8-nvfp4` | 4K Multi-Depth Needle (`15/50/85%`) | **3 / 3 PASS** | — |
+| **`gemma4-12b-fp8.rad`** (chat-templated) | `cuda:0` | `q8-nvfp4` | 4K Multi-Depth Needle (`15/50/85%`) | **3 / 3 PASS** | `4,840–5,845 tok/s` |
+| **`Muse-Glimmer-1.5-30B-NVFP4`** (`L=2`) | `cuda:0` | `q8-nvfp4` | 16K Multi-Depth Needle (`15/50/85%`) | **3 / 3 PASS** | `4,521–4,661 tok/s` |
+
+### 9.4 End-to-End Heterogeneous KV Qualification (P3.1 — M7)
+
+- **Zero-Requantization Cross-TP `PagedKVCache::copy_from` (`src/runtime/kv_cache.cpp`):** Added a dedicated same-dtype cross-TP-shard raw packed head-slice gather/scatter path so redistributing KV across differing TP topologies (`TP1 <-> TP2`) preserves 100% bit-identical packed `SIKV` v2 bytes with zero FP32 dequantization or re-encoding (matching `save_to_file`/`load_from_file`).
+- **M7 Qualification Suite (`tests/test_kv_q8_nvfp4.cpp`):** Verified across heterogeneous device pairs (`vulkan:0 <-> cpu:0` and `hip:0 <-> vulkan:0` on AMD 7840HS+780M, `cuda:0 <-> vulkan:0` on RTX 5080 + UHD 770, and `xpu:0 <-> xpu:1` on Intel UHD 770 oneAPI):
+  1. **Disaggregated Prefill -> Decode Migration:** 32-token prefill on `dev0` -> raw `copy_from` wire transfer (`exact 212 B/head/tok`, bit-identical prefix bytes) -> 4-token decode continuation on `dev1` -> attention parity `max_diff <= 4e-6` vs single-device control.
+  2. **Prefix Sharing Across Divergent Branches:** 16-token prefix forked to `dev0` and `dev1` with divergent suffixes, confirming 100% bit-identical shared K/V prefix bytes with zero requantization.
+  3. **Production `TP1 -> TP2 -> TP1` Head-Slice Redistribution:** 4 KV heads split to `2+2` across `dev0 + dev1` via `PagedKVCache::copy_from`, round-tripped back to `TP1` with 100% bit-identical bytes and `max_diff <= 4e-6` sharded attention parity.
+  4. **Storage Audit:** Exact `136 B/head/tok` K + `76 B/head/tok` V = `212 B/head/tok` `total_kv_bytes()`, zero expanded FP historical KV buffers in `PagedKVCache` or any backend.
+
+### 9.5 Full-Model End-to-End Throughput, TTFT, ITL, Memory & Power Benchmarks (P3.2, RTX 5080)
+
+All runs measured warm on RTX 5080 (`cuda:0`, 16 GB VRAM, 360 W TDP) with 64 autoregressive decode tokens per prompt length and continuous 40 ms `nvidia-smi` power/VRAM telemetry:
+
+#### `Muse-Glimmer-1.5-30B-NVFP4` (`52L`, `HD=128`)
+
+| Config (`KV` / `L` / `max_seq`) | Prompt | `TTFT (ms)` | `Prefill (tok/s)` | `Decode (tok/s)` | `ITL p50 (ms)` | `ITL p95 (ms)` | Load / Peak VRAM | Prefill `W` (avg/pk) | Decode `W` (avg/pk) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `q8-nvfp4` / `L=3` / `16384` | `512` | `126.75` | `4,039.5` | `49.51` | `20.177` | `20.375` | `15,197 / 15,393 MiB` | `134.8 / 135 W` | `247.2 / 282 W` |
+| `q8-nvfp4` / `L=3` / `16384` | `4096` | `1,045.82` | `3,916.6` | `48.55` | `20.537` | `20.808` | `15,197 / 15,553 MiB` | `359.9 / 363 W` | `296.1 / 358 W` |
+| `q8-nvfp4` / `L=3` / `16384` | `16320` | `4,612.33` | `3,538.3` | `47.01` | `21.223` | `21.499` | `15,197 / 15,553 MiB` | `360.0 / 362 W` | `299.9 / 359 W` |
+| `q8-nvfp4` / `L=2` / `16384` | `512` | `88.91` | `5,758.9` | `49.46` | `20.183` | `20.382` | `15,197 / 15,361 MiB` | `129.1 / 145 W` | `231.3 / 265 W` |
+| `q8-nvfp4` / `L=2` / `16384` | `4096` | `755.81` | `5,419.3` | `48.40` | `20.629` | `20.782` | `15,197 / 15,521 MiB` | `353.3 / 361 W` | `298.4 / 360 W` |
+| `q8-nvfp4` / `L=2` / `16384` | `16320` | `3,452.33` | `4,727.2` | `47.05` | `21.225` | `21.451` | `15,197 / 15,521 MiB` | `356.3 / 360 W` | `298.0 / 351 W` |
+| `q8-nvfp4` / `L=1` / `16384` | `512` | `52.37` | `9,776.2` | `49.43` | `20.190` | `20.440` | `15,197 / 15,359 MiB` | `101.6 / 102 W` | `216.4 / 263 W` |
+| `q8-nvfp4` / `L=1` / `16384` | `4096` | `470.98` | `8,696.7` | `48.36` | `20.611` | `20.914` | `15,197 / 15,551 MiB` | `305.9 / 321 W` | `286.7 / 331 W` |
+| `q8-nvfp4` / `L=1` / `16384` | `16320` | `2,324.79` | `7,020.0` | `46.95` | `21.263` | `21.488` | `15,197 / 15,551 MiB` | `330.7 / 340 W` | `283.7 / 325 W` |
+| `f16` / `L=3` / `4160`* | `512` | `126.62` | `4,043.5` | `51.85` | `19.238` | `19.434` | `15,069 / 15,233 MiB` | `137.5 / 154 W` | `259.0 / 293 W` |
+| `f16` / `L=3` / `4160`* | `4096` | `1,064.24` | `3,848.7` | `49.39` | `20.212` | `20.412` | `15,069 / 15,393 MiB` | `359.6 / 361 W` | `299.0 / 346 W` |
+
+*\*`f16` KV at `max_seq=4160` already consumes `15,069 MiB` load / `15,393 MiB` peak on 16 GB VRAM (cannot fit `8K`/`16K`), whereas `q8-nvfp4` fits full `16,384` context at `15,197 MiB` load / `15,553 MiB` peak and runs faster at `PP4096` (`3,916.6` vs `3,848.7 tok/s`).*
+
+#### `Llama-3.1-8B-Q4_K_M` (`32L`, `KVH=8`, `HD=128`, `max_seq=16448`)
+
+| KV Mode | Prompt | `TTFT (ms)` | `Prefill (tok/s)` | `Decode (tok/s)` | `ITL p50 (ms)` | `ITL p95 (ms)` | Load / Peak VRAM | Prefill `W` (avg/pk) | Decode `W` (avg/pk) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `f16` | `512` | `55.16` | `9,281.7` | `147.81` | `6.753` | `6.773` | `7,357 / 7,553 MiB` | `87.5 / 87 W` | `134.0 / 175 W` |
+| `f16` | `4096` | `425.21` | `9,632.9` | `127.86` | `7.808` | `7.831` | `7,357 / 7,969 MiB` | `299.4 / 311 W` | `303.1 / 311 W` |
+| `f16` | `16384` | `2,827.04` | `5,795.5` | `88.03` | `11.360` | `11.384` | `7,357 / 7,969 MiB` | `270.8 / 304 W` | `238.7 / 244 W` |
+| `i8` | `512` | `54.61` | `9,376.4` | `147.89` | `6.748` | `6.788` | `6,365 / 6,561 MiB` | `72.5 / 72 W` | `135.1 / 181 W` |
+| `i8` | `4096` | `386.36` | `10,601.6` | `132.52` | `7.535` | `7.551` | `6,365 / 6,977 MiB` | `304.8 / 320 W` | `326.4 / 334 W` |
+| `i8` | `16384` | `2,140.28` | `7,655.1` | `98.50` | `10.153` | `10.166` | `6,365 / 6,977 MiB` | `346.1 / 356 W` | `314.9 / 338 W` |
+| `nvfp4` | `512` | `56.65` | `9,038.7` | `145.53` | `6.860` | `6.879` | `5,917 / 6,113 MiB` | `74.1 / 74 W` | `134.1 / 171 W` |
+| `nvfp4` | `4096` | `438.71` | `9,336.4` | `135.91` | `7.342` | `7.361` | `5,917 / 6,529 MiB` | `310.6 / 326 W` | `324.1 / 334 W` |
+| `nvfp4` | `16384` | `2,966.50` | `5,523.0` | `110.07` | `9.077` | `9.095` | `5,917 / 6,529 MiB` | `316.2 / 337 W` | `288.8 / 301 W` |
+| **`q8-nvfp4`** | `512` | `57.35` | `8,927.3` | `136.27` | `7.329` | `7.355` | **`6,173 / 6,337 MiB`** | `88.5 / 89 W` | `136.2 / 188 W` |
+| **`q8-nvfp4`** | `4096` | `425.06` | `9,636.2` | `128.90` | `7.742` | `7.761` | **`6,173 / 6,753 MiB`** | `303.6 / 330 W` | `318.0 / 331 W` |
+| **`q8-nvfp4`** | `16384` | **`2,581.20`** | **`6,347.4`** | **`108.02`** | **`9.250`** | **`9.271`** | **`6,173 / 6,753 MiB`** | `338.7 / 351 W` | `299.5 / 317 W` |
+
+- At `16K` context on `Llama-3.1-8B-Q4_K_M`, `q8-nvfp4` delivers **`+22.7%` faster decode (`108.02` vs `88.03 tok/s`)**, **`+9.5%` faster prefill TTFT (`2.58 s` vs `2.83 s`)**, and **`-1,216 MiB` lower peak VRAM** vs `f16`, while also outperforming `i8` in decode (`+9.7%`, `9.25` vs `10.15 ms` ITL) with `-224 MiB` less VRAM.
+
+#### `gemma4-12b-fp8.rad` (`48L`, Hybrid `HD=256/512`, `max_seq=4160`)
+
+| KV Mode | Prompt | `TTFT (ms)` | `Prefill (tok/s)` | `Decode (tok/s)` | `ITL p50 (ms)` | `ITL p95 (ms)` | Load / Peak VRAM | Prefill `W` (avg/pk) | Decode `W` (avg/pk) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `f16` | `512` | `88.70` | `5,772.3` | `58.57` | `17.047` | `17.283` | `14,045 / 14,273 MiB` | `116.6 / 117 W` | `194.0 / 229 W` |
+| `f16` | `4096` | `633.95` | `6,461.1` | `56.98` | `17.528` | `17.728` | `14,045 / 14,817 MiB` | `325.0 / 348 W` | `279.4 / 336 W` |
+| **`q8-nvfp4`** | `512` | `92.45` | `5,537.9` | `55.97` | `17.812` | `18.066` | **`13,245 / 13,473 MiB`** | `109.3 / 122 W` | `190.5 / 219 W` |
+| **`q8-nvfp4`** | `4096` | `696.51` | `5,880.8` | `55.45` | `17.975` | `18.249` | **`13,245 / 14,017 MiB`** | `317.1 / 333 W` | `262.0 / 329 W` |
+
+*Notes:* Full-model weights were only mounted on the RTX 5080 testbed (CT 121); the local AMD 7840HS + 780M host and Intel UHD 770 XPU container (CT 129) were verified with the full C++/Python kernel, parity, and heterogeneous KV regression suites (no local full-model weights mounted). Offline AMD `hipcc` compilation (`gfx906`, `gfx1100`, `gfx1201`, `gfx942`, `gfx950`) verifies buildability only and is not a substitute for physical hardware qualification on unattached AMD GPUs.

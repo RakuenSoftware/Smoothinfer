@@ -1881,8 +1881,15 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
     const bool need_pad = !direct_c && (M_pad != M || N_pad != N);
     if (c_is_f16 && need_pad) return false;
     constexpr std::size_t kWsBytes = kNvfp4LtWsBytes;
+    const void* pre_a  = nvfp4_a_    ? nvfp4_a_->native_handle()    : nullptr;
+    const void* pre_sf = nvfp4_a_sf_ ? nvfp4_a_sf_->native_handle() : nullptr;
     if (!ensure_nvfp4_ab_scratch(M_pad, N_pad, K, need_pad, kWsBytes)) {
         return false;
+    }
+    if (a_already_nvfp4 &&
+        ((nvfp4_a_    ? nvfp4_a_->native_handle()    : nullptr) != pre_a ||
+         (nvfp4_a_sf_ ? nvfp4_a_sf_->native_handle() : nullptr) != pre_sf)) {
+        a_already_nvfp4 = false;
     }
     if (!si::gpu::launch_dequant_to_nvfp4(
             b_dtype, stream_->handle(),
@@ -1935,7 +1942,7 @@ bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t
 
 bool CudaDevice::ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
                                          bool need_pad, std::size_t ws_bytes) {
-    const std::size_t a_fp4_b = ((static_cast<std::size_t>(M_pad) * K) >> 1u) * nvfp4_gemm_act_levels();
+    const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
     const std::size_t b_fp4_b = (static_cast<std::size_t>(N_pad) * K) >> 1u;
     const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
     const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, K);

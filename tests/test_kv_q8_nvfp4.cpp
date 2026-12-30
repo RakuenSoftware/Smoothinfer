@@ -679,6 +679,182 @@ int main() {
                     dev0->info().id.c_str(), dev1->info().id.c_str(), hetero_diff);
     }
 
+
+    // M7: P3.1 End-to-End Heterogeneous KV Qualification:
+    //   (a) Disaggregated prefill (dev0) -> raw packed transfer -> decode continuation (dev1) with zero requantization
+    //   (b) Prefix sharing across divergent branches without requantization
+    //   (c) Production PagedKVCache::copy_from TP1 -> TP2 -> TP1 head-slice redistribution (dev0 -> dev0+dev1 -> dev0)
+    //       preserving bit-identical packed bytes with zero requantization
+    //   (d) Strict 212 B/head/tok storage audit (zero expanded FP historical KV)
+    {
+        si::Device* dev0 = gpus.empty() ? cpu : gpus[0];
+        si::Device* dev1 = (gpus.size() > 1u) ? gpus[1] : cpu;
+        constexpr uint32_t kMaxSeq = 64u, kKVH = 4u, kH = 16u, kHD = 128u;
+        constexpr uint32_t kKStride = 136u, kVStride = 76u;
+
+        si::ModelConfig cfg7{};
+        cfg7.num_layers = 1u;
+        cfg7.num_heads = kH;
+        cfg7.num_kv_heads = kKVH;
+        cfg7.head_dim = kHD;
+
+        auto make_single_plan = [](si::Device* d) {
+            si::PlacementPlan p{};
+            p.layers.resize(1u);
+            p.layers[0].attn_device = d;
+            p.layers[0].ffn_device = d;
+            return p;
+        };
+        auto make_tp2_plan = [](si::Device* d0, si::Device* d1) {
+            si::PlacementPlan p{};
+            p.layers.resize(1u);
+            p.layers[0].attn_device = d0;
+            p.layers[0].ffn_device = d0;
+            p.layers[0].tp_shards = {
+                si::TPShard{.device = d0, .kv_head_start = 0u, .kv_head_count = 2u, .q_head_start = 0u, .q_head_count = 8u},
+                si::TPShard{.device = d1, .kv_head_start = 2u, .kv_head_count = 2u, .q_head_start = 8u, .q_head_count = 8u},
+            };
+            return p;
+        };
+
+        // (a) Disaggregated prefill (32 toks on dev0) -> raw migrate -> decode (4 toks on dev1) vs all-dev0 control
+        si::PagedKVCache kv_ctrl, kv_prefill, kv_decode;
+        check(kv_ctrl.init(cfg7, make_single_plan(dev0), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 ctrl init");
+        check(kv_prefill.init(cfg7, make_single_plan(dev0), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 prefill init");
+        check(kv_decode.init(cfg7, make_single_plan(dev1), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 decode init");
+
+        // (d) Exact packed storage audit (zero expanded FP buffers)
+        check(kv_prefill.k_buffer(0).size_bytes() == static_cast<std::size_t>(kMaxSeq) * kKVH * kKStride,
+              "M7 K storage exact 136 B/head/tok");
+        check(kv_prefill.v_buffer(0).size_bytes() == static_cast<std::size_t>(kMaxSeq) * kKVH * kVStride,
+              "M7 V storage exact 76 B/head/tok");
+        check(kv_prefill.total_kv_bytes() == static_cast<uint64_t>(kMaxSeq) * kKVH * (kKStride + kVStride),
+              "M7 total_kv_bytes exact 212 B/head/tok");
+
+        std::vector<float> k_all(36u * kKVH * kHD), v_all(36u * kKVH * kHD);
+        for (std::size_t i = 0; i < k_all.size(); ++i) {
+            k_all[i] = std::sin(static_cast<float>(i) * 0.07f) * 1.3f;
+            v_all[i] = std::cos(static_cast<float>(i) * 0.13f) * 0.9f;
+        }
+        auto upload_append = [&](si::PagedKVCache& kv, si::Device* d, uint32_t pos, uint32_t n) {
+            const std::size_t elems = static_cast<std::size_t>(n) * kKVH * kHD;
+            const std::size_t off   = static_cast<std::size_t>(pos) * kKVH * kHD;
+            auto bk = d->allocate(elems * 4u, si::MemDomain::DeviceLocal);
+            auto bv = d->allocate(elems * 4u, si::MemDomain::DeviceLocal);
+            check(bk && bv, "M7 alloc");
+            check(d->copy_to_device(**bk, 0, k_all.data() + off, elems * 4u).is_ok(), "M7 h2d k");
+            check(d->copy_to_device(**bv, 0, v_all.data() + off, elems * 4u).is_ok(), "M7 h2d v");
+            check(kv.append(0u, pos, n, **bk, **bv).is_ok(), "M7 append");
+        };
+        upload_append(kv_ctrl, dev0, 0u, 36u);
+        kv_ctrl.advance(36u);
+
+        upload_append(kv_prefill, dev0, 0u, 32u);
+        kv_prefill.advance(32u);
+        uint64_t xfer_bytes = 0u;
+        check(kv_decode.copy_from(kv_prefill, 32u, &xfer_bytes).is_ok(), "M7 disaggregated copy_from dev0->dev1");
+        check(kv_decode.seq_len() == 32u, "M7 decode seq_len == 32");
+        check(xfer_bytes == static_cast<uint64_t>(32u) * kKVH * (kKStride + kVStride),
+              "M7 disaggregated wire bytes exact 212 B/head/tok");
+
+        // Verify raw prefix bytes are 100% bit-identical after migration (zero requantization)
+        const std::size_t pfx_kb = 32u * kKVH * kKStride;
+        const std::size_t pfx_vb = 32u * kKVH * kVStride;
+        std::vector<uint8_t> k_p0(pfx_kb), k_d0(pfx_kb), v_p0(pfx_vb), v_d0(pfx_vb);
+        check(dev0->copy_from_device(k_p0.data(), kv_prefill.k_buffer(0), 0, pfx_kb).is_ok(), "M7 read k_p0");
+        check(dev1->copy_from_device(k_d0.data(), kv_decode.k_buffer(0), 0, pfx_kb).is_ok(), "M7 read k_d0");
+        check(dev0->copy_from_device(v_p0.data(), kv_prefill.v_buffer(0), 0, pfx_vb).is_ok(), "M7 read v_p0");
+        check(dev1->copy_from_device(v_d0.data(), kv_decode.v_buffer(0), 0, pfx_vb).is_ok(), "M7 read v_d0");
+        check(k_p0 == k_d0 && v_p0 == v_d0, "M7 disaggregated prefix bytes bit-identical");
+
+        // Continue decoding tokens 32..35 on dev1 and compare attention output against all-dev0 control
+        for (uint32_t t = 32u; t < 36u; ++t) {
+            upload_append(kv_decode, dev1, t, 1u);
+            kv_decode.advance(1u);
+        }
+        std::vector<float> q1(kH * kHD);
+        for (std::size_t i = 0; i < q1.size(); ++i) q1[i] = std::sin(static_cast<float>(i) * 0.17f);
+        auto run_attn = [&](si::Device* d, const si::PagedKVCache& kv, uint32_t shard_idx,
+                            uint32_t nh, uint32_t nkvh, uint32_t sq_kv, const float* q_ptr) {
+            si::AttentionParams ap{};
+            ap.seq_q = 1u; ap.seq_kv = sq_kv; ap.n_heads = nh; ap.n_kv_heads = nkvh;
+            ap.head_dim = kHD; ap.pos_offset = sq_kv - 1u; ap.scale = 1.0f / std::sqrt(float(kHD));
+            ap.causal = true; ap.kv_dtype = si::KVDType::Q8_NVFP4;
+            auto bq = d->allocate(static_cast<std::size_t>(nh) * kHD * 4u, si::MemDomain::DeviceLocal);
+            auto bo = d->allocate(static_cast<std::size_t>(nh) * kHD * 4u, si::MemDomain::DeviceLocal);
+            check(bq && bo, "M7 attn alloc");
+            check(d->copy_to_device(**bq, 0, q_ptr, static_cast<std::size_t>(nh) * kHD * 4u).is_ok(), "M7 q h2d");
+            check(d->op_attention(d->default_stream(), **bq, kv.k_buffer(0, shard_idx), kv.v_buffer(0, shard_idx), **bo, ap).is_ok(),
+                  "M7 attn");
+            check(d->synchronize().is_ok(), "M7 sync");
+            std::vector<float> out(static_cast<std::size_t>(nh) * kHD);
+            check(d->copy_from_device(out.data(), **bo, 0, out.size() * 4u).is_ok(), "M7 o d2h");
+            return out;
+        };
+        const auto o_ctrl   = run_attn(dev0, kv_ctrl,   0u, kH, kKVH, 36u, q1.data());
+        const auto o_disagg = run_attn(dev1, kv_decode, 0u, kH, kKVH, 36u, q1.data());
+        const float disagg_diff = max_abs_diff(o_ctrl, o_disagg);
+        check(disagg_diff < 1e-2f, "M7 disaggregated prefill->decode attention parity");
+
+        // (b) Prefix sharing: fork 16-token prefix to two divergent branches without requantization
+        si::PagedKVCache kv_pfx, kv_br1, kv_br2;
+        check(kv_pfx.init(cfg7, make_single_plan(dev0), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 pfx init");
+        check(kv_br1.init(cfg7, make_single_plan(dev0), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 br1 init");
+        check(kv_br2.init(cfg7, make_single_plan(dev1), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 br2 init");
+        upload_append(kv_pfx, dev0, 0u, 16u);
+        kv_pfx.advance(16u);
+        check(kv_br1.copy_from(kv_pfx, 16u).is_ok() && kv_br2.copy_from(kv_pfx, 16u).is_ok(), "M7 prefix fork");
+        upload_append(kv_br1, dev0, 16u, 4u); kv_br1.advance(4u);
+        {
+            std::vector<float> k2(4u * kKVH * kHD), v2(4u * kKVH * kHD);
+            for (std::size_t i = 0; i < k2.size(); ++i) {
+                k2[i] = -k_all[16u * kKVH * kHD + i];
+                v2[i] = -v_all[16u * kKVH * kHD + i];
+            }
+            auto bk = dev1->allocate(k2.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bv = dev1->allocate(v2.size() * 4u, si::MemDomain::DeviceLocal);
+            check(bk && bv, "M7 br2 alloc");
+            check(dev1->copy_to_device(**bk, 0, k2.data(), k2.size() * 4u).is_ok(), "M7 br2 k");
+            check(dev1->copy_to_device(**bv, 0, v2.data(), v2.size() * 4u).is_ok(), "M7 br2 v");
+            check(kv_br2.append(0u, 16u, 4u, **bk, **bv).is_ok(), "M7 br2 append");
+            kv_br2.advance(4u);
+        }
+        std::vector<uint8_t> k_b1(16u * kKVH * kKStride), k_b2(16u * kKVH * kKStride);
+        std::vector<uint8_t> v_b1(16u * kKVH * kVStride), v_b2(16u * kKVH * kVStride);
+        check(dev0->copy_from_device(k_b1.data(), kv_br1.k_buffer(0), 0, k_b1.size()).is_ok(), "M7 read k_b1");
+        check(dev1->copy_from_device(k_b2.data(), kv_br2.k_buffer(0), 0, k_b2.size()).is_ok(), "M7 read k_b2");
+        check(dev0->copy_from_device(v_b1.data(), kv_br1.v_buffer(0), 0, v_b1.size()).is_ok(), "M7 read v_b1");
+        check(dev1->copy_from_device(v_b2.data(), kv_br2.v_buffer(0), 0, v_b2.size()).is_ok(), "M7 read v_b2");
+        check(k_b1 == k_b2 && v_b1 == v_b2, "M7 prefix-shared K/V bytes bit-identical across branches");
+
+        // (c) Production PagedKVCache::copy_from TP1 -> TP2 -> TP1 head-slice redistribution (zero requantization!)
+        si::PagedKVCache kv_tp2, kv_tp1_back;
+        check(kv_tp2.init(cfg7, make_tp2_plan(dev0, dev1), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 tp2 init");
+        check(kv_tp1_back.init(cfg7, make_single_plan(dev0), kMaxSeq, si::KVDType::Q8_NVFP4).is_ok(), "M7 tp1_back init");
+        uint64_t tp_xfer = 0u;
+        check(kv_tp2.copy_from(kv_ctrl, 36u, &tp_xfer).is_ok(), "M7 TP1->TP2 copy_from");
+        check(tp_xfer == static_cast<uint64_t>(36u) * kKVH * (kKStride + kVStride), "M7 TP2 xfer bytes exact");
+        check(kv_tp1_back.copy_from(kv_tp2, 36u).is_ok(), "M7 TP2->TP1 copy_from");
+
+        std::vector<uint8_t> k_orig(36u * kKVH * kKStride), k_rt(36u * kKVH * kKStride);
+        std::vector<uint8_t> v_orig(36u * kKVH * kVStride), v_rt(36u * kKVH * kVStride);
+        check(dev0->copy_from_device(k_orig.data(), kv_ctrl.k_buffer(0), 0, k_orig.size()).is_ok(), "M7 read k_orig");
+        check(dev0->copy_from_device(k_rt.data(), kv_tp1_back.k_buffer(0), 0, k_rt.size()).is_ok(), "M7 read k_rt");
+        check(dev0->copy_from_device(v_orig.data(), kv_ctrl.v_buffer(0), 0, v_orig.size()).is_ok(), "M7 read v_orig");
+        check(dev0->copy_from_device(v_rt.data(), kv_tp1_back.v_buffer(0), 0, v_rt.size()).is_ok(), "M7 read v_rt");
+        check(k_orig == k_rt && v_orig == v_rt, "M7 TP1->TP2->TP1 round-trip bytes 100% bit-identical (zero requant)");
+
+        const auto o_tp0 = run_attn(dev0, kv_tp2, 0u, 8u, 2u, 36u, q1.data());
+        const auto o_tp1 = run_attn(dev1, kv_tp2, 1u, 8u, 2u, 36u, q1.data() + 8u * kHD);
+        std::vector<float> o_tp_cat(kH * kHD);
+        std::memcpy(o_tp_cat.data(), o_tp0.data(), o_tp0.size() * 4u);
+        std::memcpy(o_tp_cat.data() + o_tp0.size(), o_tp1.data(), o_tp1.size() * 4u);
+        const float tp_diff = max_abs_diff(o_ctrl, o_tp_cat);
+        check(tp_diff < 1e-2f, "M7 TP2 head-slice redistribution attention parity");
+        std::printf("  [M7] Hetero KV disagg(%s->%s diff=%.6f) + prefix-share + TP1<->TP2 bit-exact(diff=%.6f) + 212B audit PASS\n",
+                    dev0->info().id.c_str(), dev1->info().id.c_str(), disagg_diff, tp_diff);
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_kv_q8_nvfp4\n");
         return 0;
