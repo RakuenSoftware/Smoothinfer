@@ -843,6 +843,22 @@ private:
     Status launch_f32_gemm(const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p);
     Status launch_mxfp8_gemm(const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p);
     Status launch_argmax_stage2(uint32_t k_cands);
+    bool try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, const Buffer& v,
+                                     Buffer& out, const AttentionParams& p,
+                                     float scale, uint32_t kv_dt, Status& out_st);
+    bool try_attention_decode_splitk(const Buffer& q, const Buffer& k, const Buffer& v,
+                                     Buffer& out, const AttentionParams& p,
+                                     float scale, uint32_t kv_dt, Status& out_st);
+    bool try_attention_prefill_hd512(const Buffer& q, const Buffer& k, const Buffer& v,
+                                     Buffer& out, const AttentionParams& p,
+                                     float scale, uint32_t kv_dt, Status& out_st);
+    bool try_attention_prefill_tc(const Buffer& q, const Buffer& k, const Buffer& v,
+                                  Buffer& out, const AttentionParams& p,
+                                  float scale, uint32_t kv_dt, Status& out_st);
+    Status launch_attention_reduce(const Buffer& po, const Buffer& ml, Buffer& out,
+                                   uint32_t n_heads, uint32_t seq_q, uint32_t head_dim,
+                                   uint32_t num_splits, uint32_t kv_dt,
+                                   uint32_t red_blk, bool use_pdl);
     std::unordered_map<uint64_t, Nvfp4Plan> nvfp4_plan_cache_;
     std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> nvfp4_algo_cache_;
     BufferPtr phase_arena_;

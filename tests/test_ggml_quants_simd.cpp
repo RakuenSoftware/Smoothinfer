@@ -245,6 +245,47 @@ int main() {
             std::printf("  [CPU Q8_1 4x4] %-8s m=1..4 max_rel=%.2e\n", si::dtype_name(dt), max_rel);
             check(max_rel < 1e-5f, "CPU Q8_1 4x4 matches 1-row across m=1..4 within 1e-5 rel");
         }
+        // Verify IQ3_XXS and IQ4_XS mx4 multi-token parity across m_cnt = {1, 2, 3, 4, 5, 8, 12, 16}
+        // (covers MC=2,3,4 register-scalarized specializations + MC=0 dynamic path + kIq3Sign8Lut sign decoding).
+        {
+            constexpr uint32_t kMaxM = 16u;
+            std::vector<float> act16(kMaxM * K);
+            std::vector<si::BlockQ8_1> act16_q8(kMaxM * (K / 32u));
+            const si::BlockQ8_1* a_rows16[kMaxM];
+            for (uint32_t m = 0u; m < kMaxM; ++m) {
+                for (uint32_t i = 0u; i < K; ++i) {
+                    act16[m * K + i] = std::sin(static_cast<float>(i * (m + 1u) + 11u * m) * 0.029f) * 1.15f;
+                }
+                si::quantize_row_q8_1(act16.data() + m * K, act16_q8.data() + m * (K / 32u), K);
+                a_rows16[m] = act16_q8.data() + m * (K / 32u);
+            }
+            for (si::DType dt : {si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
+                auto weights = make_valid_ggml_matrix(dt, 4, K);
+                const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+                float ref[kMaxM][4] = {};
+                for (uint32_t m = 0u; m < kMaxM; ++m) {
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        check(si::vec_dot_q8_1_quant_simd(dt, a_rows16[m], weights.data() + r * row_bytes, K, ref[m][r]),
+                              "vec_dot_q8_1_quant_simd mx4 ref");
+                    }
+                }
+                float max_rel = 0.0f;
+                for (uint32_t m_cnt : {1u, 2u, 3u, 4u, 5u, 8u, 12u, 16u}) {
+                    float got[kMaxM][4] = {};
+                    check(si::vec_dot_q8_1_quant_mx4_simd(dt, a_rows16, m_cnt,
+                          weights.data() + 0 * row_bytes, weights.data() + 1 * row_bytes,
+                          weights.data() + 2 * row_bytes, weights.data() + 3 * row_bytes, K, got),
+                          "vec_dot_q8_1_quant_mx4_simd succeeded");
+                    for (uint32_t m = 0u; m < m_cnt; ++m) {
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            max_rel = std::max(max_rel, std::fabs(ref[m][r] - got[m][r]) / std::max(1.0f, std::fabs(ref[m][r])));
+                        }
+                    }
+                }
+                std::printf("  [CPU Q8_1 mx4] %-8s m=1..16 max_rel=%.2e\n", si::dtype_name(dt), max_rel);
+                check(max_rel < 1e-5f, "CPU Q8_1 mx4 matches 1-row across m=1..16 within 1e-5 rel");
+            }
+        }
         for (si::DType dt : {si::DType::NVFP4, si::DType::NVFP4_SPLIT}) {
             const std::size_t row_bytes = si::dtype_nbytes(dt, K);
             std::vector<uint8_t> weights(4u * row_bytes);
