@@ -900,7 +900,7 @@ static inline void quantize_q_32_s16_avx512(const float* q, uint32_t hd, __m512i
 // Unpacks each K and V token ONCE into ZMM int16 registers and reuses across NB (up to 8) Q vectors!
 // ZERO FP16 or FP32 dequantization of K or V at any point!
 template <KVDType DT, bool HI_PREC_Q = false, uint32_t MAX_NB = 8u>
-__attribute__((target("avx512f,avx512bw,avx512vl,fma")))
+__attribute__((target("avx512f,avx512bw,avx512vl,fma,f16c")))
 static inline void attention_fp_batch_range_avx512(uint32_t nb,
                                                    const float* const* q_ptrs,
                                                    const uint32_t* q_min_kv,
@@ -959,6 +959,21 @@ static inline void attention_fp_batch_range_avx512(uint32_t nb,
         const float h_sc_s = h_sc * scale;
         float dots[MAX_NB];
         for (uint32_t j = 0u; j < nb; ++j) dots[j] = 0.0f;
+        alignas(32) float k_sc32[16];
+        if constexpr (DT == KVDType::Q8_NVFP4) {
+            uint32_t bi = 0u;
+            for (; bi + 8u <= n32; bi += 8u) {
+                _mm256_store_ps(k_sc32 + bi, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + bi * 2u))));
+            }
+            for (; bi + 4u <= n32; bi += 4u) {
+                _mm_store_ps(k_sc32 + bi, _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kp + bi * 2u))));
+            }
+            for (; bi < n32; ++bi) {
+                uint16_t sc_h = 0u;
+                std::memcpy(&sc_h, kp + bi * 2u, sizeof(uint16_t));
+                k_sc32[bi] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(sc_h))));
+            }
+        }
 
         for (uint32_t b32 = 0u; b32 < n32; ++b32) {
             if constexpr (DT == KVDType::NVFP4) {
@@ -999,9 +1014,7 @@ static inline void attention_fp_batch_range_avx512(uint32_t nb,
                 float sc32 = 1.0f;
                 __m512i k512;
                 if constexpr (DT == KVDType::Q8_NVFP4) {
-                    uint16_t sc_h = 0u;
-                    std::memcpy(&sc_h, kp + b32 * 2u, sizeof(uint16_t));
-                    sc32 = f16_to_f32(sc_h);
+                    sc32 = k_sc32[b32];
                     k512 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp + sc_b32_f16 + b32 * 32u)));
                 } else if constexpr (DT == KVDType::MXFP4) {
                     sc32 = cpu_kv_ue8m0_to_f32(kp[b32]);
@@ -1569,7 +1582,13 @@ static inline void attention_accum_v_fp_direct_int(float* __restrict o_vec,
 }
 
 #if SI_X86_64
-__attribute__((target("avx2,fma")))
+#if (defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 11)) || (defined(__clang__) && (__clang_major__ >= 12))
+#define SI_HAVE_AVXVNNI_TARGET 1
+#else
+#define SI_HAVE_AVXVNNI_TARGET 0
+#endif
+
+__attribute__((always_inline, target("avx2,fma")))
 static inline __m256i fp4_16_to_s16_avx2(const uint8_t* p8, const __m128i lut_s8, const __m128i m_lo) noexcept {
     const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p8));
     const __m128i lo  = _mm_and_si128(raw, m_lo);
@@ -1578,7 +1597,7 @@ static inline __m256i fp4_16_to_s16_avx2(const uint8_t* p8, const __m128i lut_s8
     return _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut_s8, nb));
 }
 
-__attribute__((target("avx2,fma")))
+__attribute__((always_inline, target("avx2,fma")))
 static inline int32_t hsum8_i32_avx2(__m256i v) noexcept {
     const __m128i lo = _mm256_castsi256_si128(v);
     const __m128i hi = _mm256_extracti128_si256(v, 1);
@@ -1588,246 +1607,394 @@ static inline int32_t hsum8_i32_avx2(__m256i v) noexcept {
     return _mm_cvtsi128_si32(s);
 }
 
-// Direct zero-FP16/FP32-dequant AVX2/FMA GQA-batched attention for FP8/MXFP8/MXFP4/NVFP4/Q8_NVFP4!
-// Unpacks each K and V token ONCE into YMM int16 registers across up to 8 Q heads (fixes scalar fallback on Intel 14700K!).
-template <KVDType DT, bool HI_PREC_Q>
-__attribute__((target("avx2,fma")))
-static void attention_fp_batch_range_avx2(uint32_t nb, const float* const* q_ptrs,
-                                          const uint32_t* q_min_kv, const uint32_t* q_max_kv,
-                                          const uint8_t* k_bytes, const uint8_t* v_bytes,
-                                          std::size_t k_stride, std::size_t v_stride,
-                                          uint32_t n_kv_heads, uint32_t kv_h,
-                                          uint32_t kv_beg, uint32_t kv_end,
-                                          uint32_t hd, float scale, float logit_softcap,
-                                          float* sc_buf, float* out_m, float* out_l,
-                                          float* const* out_o) noexcept {
-    constexpr uint32_t MAX_NB = 8u;
-    const uint32_t span = (kv_end > kv_beg) ? (kv_end - kv_beg) : 0u;
-    if (span == 0u || nb == 0u) {
-        for (uint32_t j = 0u; j < nb; ++j) {
-            out_m[j] = -std::numeric_limits<float>::infinity();
-            out_l[j] = 0.0f;
-            std::fill_n(out_o[j], hd, 0.0f);
-        }
-        return;
-    }
-    const uint32_t n16 = hd >> 4u;
-    const uint32_t n32 = hd >> 5u;
-    const std::size_t sc_b16 = (static_cast<std::size_t>(n16) + 3u) & ~std::size_t(3u);
-    const std::size_t sc_b32 = (static_cast<std::size_t>(n32) + 3u) & ~std::size_t(3u);
-    const std::size_t sc_b32_f16 = ((static_cast<std::size_t>(n32) * 2u) + 3u) & ~std::size_t(3u);
-
-    alignas(32) __m256i q_ymm[MAX_NB][32];
-    alignas(32) __m256i q_ymm_lo[HI_PREC_Q ? MAX_NB : 1u][HI_PREC_Q ? 32u : 1u];
-    alignas(32) float   q_d[MAX_NB][32];
-    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
-    for (uint32_t j = 0u; j < nb; ++j) {
-        out_m[j] = -std::numeric_limits<float>::infinity();
-        for (uint32_t b = 0u; b < n16; ++b) {
-            const float* qp = q_ptrs[j] + b * 16u;
-            const __m256 a0 = _mm256_loadu_ps(qp);
-            const __m256 a1 = _mm256_loadu_ps(qp + 8u);
-            __m256 am = _mm256_max_ps(_mm256_andnot_ps(sign_mask, a0), _mm256_andnot_ps(sign_mask, a1));
-            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
-            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-            m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
-            const float amax = _mm_cvtss_f32(m4);
-            const float d = amax * (1.0f / 32767.0f);
-            const float inv = (amax > 0.0f) ? (32767.0f / amax) : 0.0f;
-            q_d[j][b] = d;
-            const __m256 vinv = _mm256_set1_ps(inv);
-            const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(a0, vinv));
-            const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(a1, vinv));
-            const __m256i pk = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
-            q_ymm[j][b] = pk;
-            if constexpr (HI_PREC_Q) {
-                const __m256 vd = _mm256_set1_ps(d);
-                const __m256 r0 = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(i0), vd, a0);
-                const __m256 r1 = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(i1), vd, a1);
-                const __m256 inv_lo = _mm256_set1_ps(inv * 32768.0f);
-                const __m256i l0 = _mm256_cvtps_epi32(_mm256_mul_ps(r0, inv_lo));
-                const __m256i l1 = _mm256_cvtps_epi32(_mm256_mul_ps(r1, inv_lo));
-                q_ymm_lo[j][b] = _mm256_permute4x64_epi64(_mm256_packs_epi32(l0, l1), 0xD8);
-            }
-        }
-    }
-
-    const __m128i lut_s8 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i m_lo   = _mm_set1_epi8(0x0F);
-    const std::size_t k_tok_step = static_cast<std::size_t>(n_kv_heads) * k_stride;
-    const std::size_t v_tok_step = static_cast<std::size_t>(n_kv_heads) * v_stride;
-    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(kv_beg) * n_kv_heads + kv_h) * k_stride;
-
-    // Phase 1: Stream K ONCE per token, dot against all NB Q heads in YMM registers!
-    for (uint32_t si = 0u; si < span; ++si, kp += k_tok_step) {
-        const uint32_t tk = kv_beg + si;
-        float h_sc = 1.0f;
-        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8) {
-            std::memcpy(&h_sc, kp, sizeof(float));
-            if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;
-        } else if constexpr (DT == KVDType::MXFP4) {
-            h_sc = 0.5f;
-        }
-        const float h_sc_s = h_sc * scale;
-        float dots[MAX_NB];
-        for (uint32_t j = 0u; j < nb; ++j) dots[j] = 0.0f;
-
-        for (uint32_t b = 0u; b < n16; ++b) {
-            float bsc = 1.0f;
-            __m256i k256;
-            if constexpr (DT == KVDType::Q8_NVFP4) {
-                uint16_t sc_h = 0u;
-                std::memcpy(&sc_h, kp + (b >> 1u) * 2u, sizeof(uint16_t));
-                bsc = f16_to_f32(sc_h);
-                k256 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + sc_b32_f16 + b * 16u)));
-            } else if constexpr (DT == KVDType::NVFP4) {
-                bsc = cpu_kv_fp8_e4m3_pos_to_f32(kp[4u + b]);
-                k256 = fp4_16_to_s16_avx2(kp + 4u + sc_b16 + b * 8u, lut_s8, m_lo);
-            } else if constexpr (DT == KVDType::MXFP4) {
-                bsc = cpu_kv_ue8m0_to_f32(kp[b >> 1u]);
-                k256 = fp4_16_to_s16_avx2(kp + sc_b32 + b * 8u, lut_s8, m_lo);
-            } else {
-                const uint8_t* fp = (DT == KVDType::FP8) ? (kp + 4u + b * 16u) : (kp + sc_b32 + b * 16u);
-                alignas(32) int16_t tmp16[16];
-                bsc = cpu_fp8_16_to_s16_scalar(fp, tmp16);
-                k256 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp16));
-                if constexpr (DT == KVDType::MXFP8) bsc *= cpu_kv_ue8m0_to_f32(kp[b >> 1u]);
-            }
-            for (uint32_t j = 0u; j < nb; ++j) {
-                const int32_t dh = hsum8_i32_avx2(_mm256_madd_epi16(k256, q_ymm[j][b]));
-                float dtot = static_cast<float>(dh);
-                if constexpr (HI_PREC_Q) {
-                    dtot += static_cast<float>(hsum8_i32_avx2(_mm256_madd_epi16(k256, q_ymm_lo[j][b]))) * (1.0f / 32768.0f);
-                }
-                dots[j] += dtot * (q_d[j][b] * bsc);
-            }
-        }
-        for (uint32_t j = 0u; j < nb; ++j) {
-            if (tk >= q_min_kv[j] && tk < q_max_kv[j]) {
-                float s = dots[j] * h_sc_s;
-                if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);
-                sc_buf[j * span + si] = s;
-                if (s > out_m[j]) out_m[j] = s;
-            } else {
-                sc_buf[j * span + si] = -std::numeric_limits<float>::infinity();
-            }
-        }
-    }
-
-    // Softmax weights per Q head (tile <= 2048 -> 100% L1/L2 resident!)
-    for (uint32_t j = 0u; j < nb; ++j) {
-        float sum_e = 0.0f;
-        float* row = sc_buf + j * span;
-        const float mj = out_m[j];
-        if (std::isfinite(mj)) {
-            for (uint32_t si = 0u; si < span; ++si) {
-                const float v = (row[si] > -1e30f) ? std::exp(row[si] - mj) : 0.0f;
-                row[si] = v;
-                sum_e += v;
-            }
-        } else {
-            std::fill_n(row, span, 0.0f);
-        }
-        out_l[j] = sum_e;
-        std::fill_n(out_o[j], hd, 0.0f);
-    }
-
-    // Phase 2: Stream V ONCE per token pair, pure integer _mm256_madd_epi16 P@V across all NB Q heads!
-    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(kv_beg) * n_kv_heads + kv_h) * v_stride;
-    for (uint32_t si = 0u; si < span; si += 2u) {
-        const bool has2 = (si + 1u < span);
-        const uint8_t* vp0 = vp + static_cast<std::size_t>(si) * v_tok_step;
-        const uint8_t* vp1 = has2 ? (vp0 + v_tok_step) : vp0;
-        float h0 = 1.0f, h1 = 1.0f;
-        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4 || DT == KVDType::FP8) {
-            std::memcpy(&h0, vp0, sizeof(float));
-            if (has2) std::memcpy(&h1, vp1, sizeof(float));
-            if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4) { h0 *= 0.5f; h1 *= 0.5f; }
-        } else if constexpr (DT == KVDType::MXFP4) {
-            h0 = 0.5f; h1 = 0.5f;
-        }
-        float w0_arr[MAX_NB], w1_arr[MAX_NB];
-        bool any_nz = false;
-        for (uint32_t j = 0u; j < nb; ++j) {
-            w0_arr[j] = sc_buf[j * span + si] * h0;
-            w1_arr[j] = has2 ? (sc_buf[j * span + si + 1u] * h1) : 0.0f;
-            if (w0_arr[j] > 0.0f || w1_arr[j] > 0.0f) any_nz = true;
-        }
-        if (!any_nz) continue;
-
-        for (uint32_t b = 0u; b < n16; ++b) {
-            float b0 = 1.0f, b1 = 1.0f;
-            __m256i v0_s16, v1_s16;
-            if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4) {
-                b0 = cpu_kv_fp8_e4m3_pos_to_f32(vp0[4u + b]);
-                v0_s16 = fp4_16_to_s16_avx2(vp0 + 4u + sc_b16 + b * 8u, lut_s8, m_lo);
-                if (has2) {
-                    b1 = cpu_kv_fp8_e4m3_pos_to_f32(vp1[4u + b]);
-                    v1_s16 = fp4_16_to_s16_avx2(vp1 + 4u + sc_b16 + b * 8u, lut_s8, m_lo);
-                } else {
-                    v1_s16 = _mm256_setzero_si256();
-                }
-            } else if constexpr (DT == KVDType::MXFP4) {
-                b0 = cpu_kv_ue8m0_to_f32(vp0[b >> 1u]);
-                v0_s16 = fp4_16_to_s16_avx2(vp0 + sc_b32 + b * 8u, lut_s8, m_lo);
-                if (has2) {
-                    b1 = cpu_kv_ue8m0_to_f32(vp1[b >> 1u]);
-                    v1_s16 = fp4_16_to_s16_avx2(vp1 + sc_b32 + b * 8u, lut_s8, m_lo);
-                } else {
-                    v1_s16 = _mm256_setzero_si256();
-                }
-            } else {
-                alignas(32) int16_t tmp0[16], tmp1[16];
-                const uint8_t* fp0 = (DT == KVDType::FP8) ? (vp0 + 4u + b * 16u) : (vp0 + sc_b32 + b * 16u);
-                b0 = cpu_fp8_16_to_s16_scalar(fp0, tmp0);
-                if constexpr (DT == KVDType::MXFP8) b0 *= cpu_kv_ue8m0_to_f32(vp0[b >> 1u]);
-                v0_s16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp0));
-                if (has2) {
-                    const uint8_t* fp1 = (DT == KVDType::FP8) ? (vp1 + 4u + b * 16u) : (vp1 + sc_b32 + b * 16u);
-                    b1 = cpu_fp8_16_to_s16_scalar(fp1, tmp1);
-                    if constexpr (DT == KVDType::MXFP8) b1 *= cpu_kv_ue8m0_to_f32(vp1[b >> 1u]);
-                    v1_s16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp1));
-                } else {
-                    v1_s16 = _mm256_setzero_si256();
-                }
-            }
-            const __m256i vlo = _mm256_unpacklo_epi16(v0_s16, v1_s16);
-            const __m256i vhi = _mm256_unpackhi_epi16(v0_s16, v1_s16);
-            const __m256i pair0 = _mm256_permute2x128_si256(vlo, vhi, 0x20);
-            const __m256i pair1 = _mm256_permute2x128_si256(vlo, vhi, 0x31);
-            for (uint32_t j = 0u; j < nb; ++j) {
-                const float e0 = w0_arr[j] * b0;
-                const float e1 = w1_arr[j] * b1;
-                const float em = std::max(e0, e1);
-                if (!(em > 0.0f)) continue;
-                const float ws = em * (1.0f / 32767.0f);
-                const float inv_ws = 32767.0f / em;
-                const int32_t iw0 = std::clamp(static_cast<int32_t>(std::lrintf(e0 * inv_ws)), 0, 32767);
-                const int32_t iw1 = std::clamp(static_cast<int32_t>(std::lrintf(e1 * inv_ws)), 0, 32767);
-                const uint32_t wpk = (static_cast<uint32_t>(iw0) & 0xFFFFu) |
-                                     ((static_cast<uint32_t>(iw1) & 0xFFFFu) << 16u);
-                const __m256i vw = _mm256_set1_epi32(static_cast<int32_t>(wpk));
-                const __m256 vws = _mm256_set1_ps(ws);
-                float* dst = out_o[j] + b * 16u;
-                __m256 p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vw));
-                __m256 p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vw));
-                if constexpr (HI_PREC_Q) {
-                    // Match AVX-512 30-bit split weight precision for unscaled Gemma 4 attention
-                    const int32_t lw0 = std::clamp(static_cast<int32_t>(std::lrintf((e0 - static_cast<float>(iw0) * ws) * (inv_ws * 32768.0f))), -32767, 32767);
-                    const int32_t lw1 = std::clamp(static_cast<int32_t>(std::lrintf((e1 - static_cast<float>(iw1) * ws) * (inv_ws * 32768.0f))), -32767, 32767);
-                    const uint32_t lpk = (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(lw0)))) |
-                                         (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(lw1))) << 16u);
-                    const __m256i vwl = _mm256_set1_epi32(static_cast<int32_t>(lpk));
-                    const __m256 vinv32k = _mm256_set1_ps(1.0f / 32768.0f);
-                    p0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vwl)), vinv32k, p0);
-                    p1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vwl)), vinv32k, p1);
-                }
-                _mm256_storeu_ps(dst + 0u, _mm256_fmadd_ps(p0, vws, _mm256_loadu_ps(dst + 0u)));
-                _mm256_storeu_ps(dst + 8u, _mm256_fmadd_ps(p1, vws, _mm256_loadu_ps(dst + 8u)));
-            }
-        }
-    }
+__attribute__((always_inline, target("avx2,fma")))
+static inline __m128 hsum4_256_i32_to_ps_avx2(__m256i a0, __m256i a1, __m256i a2, __m256i a3) noexcept {
+    const __m256i h01 = _mm256_hadd_epi32(a0, a1);
+    const __m256i h23 = _mm256_hadd_epi32(a2, a3);
+    const __m256i h4  = _mm256_hadd_epi32(h01, h23);
+    const __m128i s4  = _mm_add_epi32(_mm256_castsi256_si128(h4), _mm256_extracti128_si256(h4, 1));
+    return _mm_cvtepi32_ps(s4);
 }
+
+// Vectorized 8-head 2-token weight quantization using _mm256_rcp_ps + 1 NR step (ZERO libm lrintf / scalar fdiv!)
+__attribute__((always_inline, target("avx2,fma")))
+static inline void pack_w2_batch8_avx2(const float* w0_tok, const float* w1_tok,
+                                       float s0, float s1,
+                                       int32_t* out_wpk, float* out_wsc) noexcept {
+    const __m256 we0 = _mm256_mul_ps(_mm256_loadu_ps(w0_tok), _mm256_set1_ps(s0));
+    const __m256 we1 = _mm256_mul_ps(_mm256_loadu_ps(w1_tok), _mm256_set1_ps(s1));
+    const __m256 wm  = _mm256_max_ps(we0, we1);
+    const __m256 nz  = _mm256_cmp_ps(wm, _mm256_setzero_ps(), _CMP_GT_OQ);
+    const __m256 r0  = _mm256_rcp_ps(wm);
+    const __m256 r1  = _mm256_mul_ps(r0, _mm256_fnmadd_ps(wm, r0, _mm256_set1_ps(2.0f)));
+    const __m256 inv = _mm256_and_ps(nz, _mm256_mul_ps(r1, _mm256_set1_ps(32767.0f)));
+    const __m256 v32k = _mm256_set1_ps(32767.0f);
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(v32k, _mm256_mul_ps(we0, inv)));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(v32k, _mm256_mul_ps(we1, inv)));
+    const __m256i pk = _mm256_or_si256(_mm256_and_si256(i0, _mm256_set1_epi32(0xFFFF)),
+                                       _mm256_slli_epi32(i1, 16));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_wpk), pk);
+    _mm256_storeu_ps(out_wsc, _mm256_and_ps(nz, _mm256_mul_ps(wm, _mm256_set1_ps(1.0f / 32767.0f))));
+}
+
+// Direct zero-FP16/FP32-dequant AVX2 / AVX-VNNI GQA-batched attention for FP8/MXFP8/MXFP4/NVFP4/Q8_NVFP4!
+// Unpacks each K and V token ONCE into YMM int16 registers across up to 8 Q heads.
+// Uses per-32-element Q/K blocks for Q8_NVFP4/MXFP4, hardware F16C scale decode, 4-head hsum4,
+// vectorized AVX2 softmax, and zero-libm pack_w2_batch8_avx2!
+#define SI_DEFINE_ATTN_FP_BATCH_AVX2(FN_NAME, TARGET_STR, DOT_ADD_EXPR)                                           \
+template <KVDType DT, bool HI_PREC_Q>                                                                             \
+__attribute__((target(TARGET_STR)))                                                                               \
+static void FN_NAME(uint32_t nb, const float* const* q_ptrs,                                                      \
+                    const uint32_t* q_min_kv, const uint32_t* q_max_kv,                                           \
+                    const uint8_t* k_bytes, const uint8_t* v_bytes,                                               \
+                    std::size_t k_stride, std::size_t v_stride,                                                   \
+                    uint32_t n_kv_heads, uint32_t kv_h,                                                           \
+                    uint32_t kv_beg, uint32_t kv_end,                                                             \
+                    uint32_t hd, float scale, float logit_softcap,                                                \
+                    float* sc_buf, float* out_m, float* out_l,                                                    \
+                    float* const* out_o) noexcept {                                                               \
+    constexpr uint32_t MAX_NB = 8u;                                                                               \
+    constexpr bool kPer32K = (DT == KVDType::Q8_NVFP4 || DT == KVDType::MXFP4);                                   \
+    const uint32_t span = (kv_end > kv_beg) ? (kv_end - kv_beg) : 0u;                                             \
+    if (span == 0u || nb == 0u) {                                                                                 \
+        for (uint32_t j = 0u; j < nb; ++j) {                                                                      \
+            out_m[j] = -std::numeric_limits<float>::infinity();                                                   \
+            out_l[j] = 0.0f;                                                                                      \
+            std::fill_n(out_o[j], hd, 0.0f);                                                                      \
+        }                                                                                                         \
+        return;                                                                                                   \
+    }                                                                                                             \
+    const uint32_t n16 = hd >> 4u;                                                                                \
+    const uint32_t n32 = hd >> 5u;                                                                                \
+    const std::size_t sc_b16 = (static_cast<std::size_t>(n16) + 3u) & ~std::size_t(3u);                           \
+    const std::size_t sc_b32 = (static_cast<std::size_t>(n32) + 3u) & ~std::size_t(3u);                           \
+    const std::size_t sc_b32_f16 = ((static_cast<std::size_t>(n32) * 2u) + 3u) & ~std::size_t(3u);                \
+                                                                                                                  \
+    alignas(32) __m256i q_ymm[MAX_NB][32];                                                                        \
+    alignas(32) __m256i q_ymm_lo[HI_PREC_Q ? MAX_NB : 1u][HI_PREC_Q ? 32u : 1u];                                  \
+    alignas(32) float   q_d[MAX_NB][32];                                                                          \
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);                                                               \
+    const __m256 v32k = _mm256_set1_ps(32767.0f);                                                                 \
+    const __m256 vn32k = _mm256_set1_ps(-32767.0f);                                                               \
+    for (uint32_t j = 0u; j < nb; ++j) {                                                                          \
+        out_m[j] = -std::numeric_limits<float>::infinity();                                                       \
+        if constexpr (kPer32K) {                                                                                  \
+            for (uint32_t b32 = 0u; b32 < n32; ++b32) {                                                           \
+                const float* qp = q_ptrs[j] + b32 * 32u;                                                          \
+                const __m256 a0 = _mm256_loadu_ps(qp +  0u);                                                      \
+                const __m256 a1 = _mm256_loadu_ps(qp +  8u);                                                      \
+                const __m256 a2 = _mm256_loadu_ps(qp + 16u);                                                      \
+                const __m256 a3 = _mm256_loadu_ps(qp + 24u);                                                      \
+                __m256 am = _mm256_max_ps(                                                                        \
+                    _mm256_max_ps(_mm256_andnot_ps(sign_mask, a0), _mm256_andnot_ps(sign_mask, a1)),              \
+                    _mm256_max_ps(_mm256_andnot_ps(sign_mask, a2), _mm256_andnot_ps(sign_mask, a3)));             \
+                __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));                 \
+                m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));                                                       \
+                m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));                                                   \
+                const float amax = _mm_cvtss_f32(m4);                                                             \
+                const float d = amax * (1.0f / 32767.0f);                                                         \
+                const float inv = (amax > 0.0f) ? (32767.0f / amax) : 0.0f;                                       \
+                q_d[j][b32] = d;                                                                                  \
+                const __m256 vinv = _mm256_set1_ps(inv);                                                          \
+                const __m256i i0 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(a0, vinv)))); \
+                const __m256i i1 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(a1, vinv)))); \
+                const __m256i i2 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(a2, vinv)))); \
+                const __m256i i3 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(a3, vinv)))); \
+                q_ymm[j][b32 * 2u + 0u] = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);             \
+                q_ymm[j][b32 * 2u + 1u] = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);             \
+                if constexpr (HI_PREC_Q) {                                                                        \
+                    const __m256 vd = _mm256_set1_ps(d);                                                          \
+                    const __m256 inv_lo = _mm256_set1_ps(inv * 32768.0f);                                         \
+                    const __m256i l0 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(i0), vd, a0), inv_lo)))); \
+                    const __m256i l1 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(i1), vd, a1), inv_lo)))); \
+                    const __m256i l2 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(i2), vd, a2), inv_lo)))); \
+                    const __m256i l3 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(i3), vd, a3), inv_lo)))); \
+                    q_ymm_lo[j][b32 * 2u + 0u] = _mm256_permute4x64_epi64(_mm256_packs_epi32(l0, l1), 0xD8);      \
+                    q_ymm_lo[j][b32 * 2u + 1u] = _mm256_permute4x64_epi64(_mm256_packs_epi32(l2, l3), 0xD8);      \
+                }                                                                                                 \
+            }                                                                                                     \
+        } else {                                                                                                  \
+            for (uint32_t b = 0u; b < n16; ++b) {                                                                 \
+                const float* qp = q_ptrs[j] + b * 16u;                                                            \
+                const __m256 a0 = _mm256_loadu_ps(qp);                                                            \
+                const __m256 a1 = _mm256_loadu_ps(qp + 8u);                                                       \
+                __m256 am = _mm256_max_ps(_mm256_andnot_ps(sign_mask, a0), _mm256_andnot_ps(sign_mask, a1));      \
+                __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));                 \
+                m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));                                                       \
+                m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));                                                   \
+                const float amax = _mm_cvtss_f32(m4);                                                             \
+                const float d = amax * (1.0f / 32767.0f);                                                         \
+                const float inv = (amax > 0.0f) ? (32767.0f / amax) : 0.0f;                                       \
+                q_d[j][b] = d;                                                                                    \
+                const __m256 vinv = _mm256_set1_ps(inv);                                                          \
+                const __m256i i0 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(a0, vinv)))); \
+                const __m256i i1 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(a1, vinv)))); \
+                q_ymm[j][b] = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);                          \
+                if constexpr (HI_PREC_Q) {                                                                        \
+                    const __m256 vd = _mm256_set1_ps(d);                                                          \
+                    const __m256 inv_lo = _mm256_set1_ps(inv * 32768.0f);                                         \
+                    const __m256i l0 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(i0), vd, a0), inv_lo)))); \
+                    const __m256i l1 = _mm256_cvtps_epi32(_mm256_max_ps(vn32k, _mm256_min_ps(v32k, _mm256_mul_ps(_mm256_fnmadd_ps(_mm256_cvtepi32_ps(i1), vd, a1), inv_lo)))); \
+                    q_ymm_lo[j][b] = _mm256_permute4x64_epi64(_mm256_packs_epi32(l0, l1), 0xD8);                   \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+    }                                                                                                             \
+                                                                                                                  \
+    const __m128i lut_s8 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);                \
+    const __m128i m_lo   = _mm_set1_epi8(0x0F);                                                                   \
+    const std::size_t k_tok_step = static_cast<std::size_t>(n_kv_heads) * k_stride;                               \
+    const std::size_t v_tok_step = static_cast<std::size_t>(n_kv_heads) * v_stride;                               \
+    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(kv_beg) * n_kv_heads + kv_h) * k_stride;              \
+                                                                                                                  \
+    /* Phase 1: Stream K ONCE per token, dot against all NB Q heads with 4-head hsum4 (+ vpdpwssd on VNNI)! */    \
+    for (uint32_t si = 0u; si < span; ++si, kp += k_tok_step) {                                                   \
+        const uint32_t tk = kv_beg + si;                                                                          \
+        float h_sc = 1.0f;                                                                                        \
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8) {                                               \
+            std::memcpy(&h_sc, kp, sizeof(float));                                                                \
+            if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;                                                     \
+        } else if constexpr (DT == KVDType::MXFP4) {                                                              \
+            h_sc = 0.5f;                                                                                          \
+        }                                                                                                         \
+        const float h_sc_s = h_sc * scale;                                                                        \
+        alignas(32) float dots[MAX_NB] = {};                                                                      \
+                                                                                                                  \
+        if constexpr (kPer32K) {                                                                                  \
+            alignas(32) float k_sc32[16];                                                                         \
+            if constexpr (DT == KVDType::Q8_NVFP4) {                                                              \
+                uint32_t bi = 0u;                                                                                 \
+                for (; bi + 8u <= n32; bi += 8u) {                                                                \
+                    _mm256_store_ps(k_sc32 + bi, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + bi * 2u)))); \
+                }                                                                                                 \
+                for (; bi + 4u <= n32; bi += 4u) {                                                                \
+                    _mm_store_ps(k_sc32 + bi, _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kp + bi * 2u)))); \
+                }                                                                                                 \
+                for (; bi < n32; ++bi) {                                                                          \
+                    uint16_t sc_h = 0u;                                                                           \
+                    std::memcpy(&sc_h, kp + bi * 2u, sizeof(uint16_t));                                           \
+                    k_sc32[bi] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(sc_h))));          \
+                }                                                                                                 \
+            }                                                                                                     \
+            for (uint32_t b32 = 0u; b32 < n32; ++b32) {                                                           \
+                float sc32 = 1.0f;                                                                                \
+                __m256i k0, k1;                                                                                   \
+                if constexpr (DT == KVDType::Q8_NVFP4) {                                                          \
+                    sc32 = k_sc32[b32];                                                                           \
+                    const uint8_t* dp = kp + sc_b32_f16 + b32 * 32u;                                              \
+                    k0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp +  0u)));       \
+                    k1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dp + 16u)));       \
+                } else {                                                                                          \
+                    sc32 = cpu_kv_ue8m0_to_f32(kp[b32]);                                                          \
+                    k0 = fp4_16_to_s16_avx2(kp + sc_b32 + b32 * 16u + 0u, lut_s8, m_lo);                          \
+                    k1 = fp4_16_to_s16_avx2(kp + sc_b32 + b32 * 16u + 8u, lut_s8, m_lo);                          \
+                }                                                                                                 \
+                const uint32_t b0 = b32 * 2u;                                                                     \
+                uint32_t j = 0u;                                                                                  \
+                if constexpr (!HI_PREC_Q) {                                                                       \
+                    const __m128 vsc = _mm_set1_ps(sc32);                                                         \
+                    for (; j + 4u <= nb; j += 4u) {                                                               \
+                        const __m256i p0 = DOT_ADD_EXPR(_mm256_madd_epi16(k0, q_ymm[j+0u][b0]), k1, q_ymm[j+0u][b0+1u]); \
+                        const __m256i p1 = DOT_ADD_EXPR(_mm256_madd_epi16(k0, q_ymm[j+1u][b0]), k1, q_ymm[j+1u][b0+1u]); \
+                        const __m256i p2 = DOT_ADD_EXPR(_mm256_madd_epi16(k0, q_ymm[j+2u][b0]), k1, q_ymm[j+2u][b0+1u]); \
+                        const __m256i p3 = DOT_ADD_EXPR(_mm256_madd_epi16(k0, q_ymm[j+3u][b0]), k1, q_ymm[j+3u][b0+1u]); \
+                        const __m128 dt = hsum4_256_i32_to_ps_avx2(p0, p1, p2, p3);                               \
+                        const __m128 qd = _mm_setr_ps(q_d[j+0u][b32], q_d[j+1u][b32], q_d[j+2u][b32], q_d[j+3u][b32]); \
+                        _mm_storeu_ps(dots + j, _mm_fmadd_ps(dt, _mm_mul_ps(qd, vsc), _mm_loadu_ps(dots + j)));   \
+                    }                                                                                             \
+                }                                                                                                 \
+                for (; j < nb; ++j) {                                                                             \
+                    const __m256i ph = DOT_ADD_EXPR(_mm256_madd_epi16(k0, q_ymm[j][b0]), k1, q_ymm[j][b0+1u]);    \
+                    float dtot = static_cast<float>(hsum8_i32_avx2(ph));                                          \
+                    if constexpr (HI_PREC_Q) {                                                                    \
+                        const __m256i pl = DOT_ADD_EXPR(_mm256_madd_epi16(k0, q_ymm_lo[j][b0]), k1, q_ymm_lo[j][b0+1u]); \
+                        dtot += static_cast<float>(hsum8_i32_avx2(pl)) * (1.0f / 32768.0f);                       \
+                    }                                                                                             \
+                    dots[j] += dtot * (q_d[j][b32] * sc32);                                                       \
+                }                                                                                                 \
+            }                                                                                                     \
+        } else {                                                                                                  \
+            for (uint32_t b = 0u; b < n16; ++b) {                                                                 \
+                float bsc = 1.0f;                                                                                 \
+                __m256i k256;                                                                                     \
+                if constexpr (DT == KVDType::NVFP4) {                                                             \
+                    bsc = cpu_kv_fp8_e4m3_pos_to_f32(kp[4u + b]);                                                 \
+                    k256 = fp4_16_to_s16_avx2(kp + 4u + sc_b16 + b * 8u, lut_s8, m_lo);                           \
+                } else {                                                                                          \
+                    const uint8_t* fp = (DT == KVDType::FP8) ? (kp + 4u + b * 16u) : (kp + sc_b32 + b * 16u);     \
+                    alignas(32) int16_t tmp16[16];                                                                \
+                    bsc = cpu_fp8_16_to_s16_scalar(fp, tmp16);                                                    \
+                    k256 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp16));                            \
+                    if constexpr (DT == KVDType::MXFP8) bsc *= cpu_kv_ue8m0_to_f32(kp[b >> 1u]);                  \
+                }                                                                                                 \
+                uint32_t j = 0u;                                                                                  \
+                if constexpr (!HI_PREC_Q) {                                                                       \
+                    const __m128 vsc = _mm_set1_ps(bsc);                                                          \
+                    for (; j + 4u <= nb; j += 4u) {                                                               \
+                        const __m128 dt = hsum4_256_i32_to_ps_avx2(                                               \
+                            _mm256_madd_epi16(k256, q_ymm[j+0u][b]), _mm256_madd_epi16(k256, q_ymm[j+1u][b]),     \
+                            _mm256_madd_epi16(k256, q_ymm[j+2u][b]), _mm256_madd_epi16(k256, q_ymm[j+3u][b]));    \
+                        const __m128 qd = _mm_setr_ps(q_d[j+0u][b], q_d[j+1u][b], q_d[j+2u][b], q_d[j+3u][b]);    \
+                        _mm_storeu_ps(dots + j, _mm_fmadd_ps(dt, _mm_mul_ps(qd, vsc), _mm_loadu_ps(dots + j)));   \
+                    }                                                                                             \
+                }                                                                                                 \
+                for (; j < nb; ++j) {                                                                             \
+                    float dtot = static_cast<float>(hsum8_i32_avx2(_mm256_madd_epi16(k256, q_ymm[j][b])));        \
+                    if constexpr (HI_PREC_Q) {                                                                    \
+                        dtot += static_cast<float>(hsum8_i32_avx2(_mm256_madd_epi16(k256, q_ymm_lo[j][b]))) * (1.0f / 32768.0f); \
+                    }                                                                                             \
+                    dots[j] += dtot * (q_d[j][b] * bsc);                                                          \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+        for (uint32_t j = 0u; j < nb; ++j) {                                                                      \
+            if (tk >= q_min_kv[j] && tk < q_max_kv[j]) {                                                          \
+                float s = dots[j] * h_sc_s;                                                                       \
+                if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);                       \
+                sc_buf[j * span + si] = s;                                                                        \
+                if (s > out_m[j]) out_m[j] = s;                                                                   \
+            } else {                                                                                              \
+                sc_buf[j * span + si] = -std::numeric_limits<float>::infinity();                                  \
+            }                                                                                                     \
+        }                                                                                                         \
+    }                                                                                                             \
+                                                                                                                  \
+    /* Vectorized AVX2 softmax per Q head */                                                                      \
+    for (uint32_t j = 0u; j < nb; ++j) {                                                                          \
+        float* row = sc_buf + j * span;                                                                           \
+        const float mj = out_m[j];                                                                                \
+        if (mj > -1.0e30f) {                                                                                      \
+            out_l[j] = exp_sum_sub_inplace(SimdLevel::Avx2Fma, row, span, mj);                                    \
+            for (uint32_t si = 0u; si < span; ++si) {                                                             \
+                const uint32_t tk = kv_beg + si;                                                                  \
+                if (tk < q_min_kv[j] || tk >= q_max_kv[j]) row[si] = 0.0f;                                        \
+            }                                                                                                     \
+        } else {                                                                                                  \
+            out_l[j] = 0.0f;                                                                                      \
+            std::fill_n(row, span, 0.0f);                                                                         \
+        }                                                                                                         \
+        std::fill_n(out_o[j], hd, 0.0f);                                                                          \
+    }                                                                                                             \
+                                                                                                                  \
+    /* Phase 2: Stream V ONCE per token pair, pure integer _mm256_madd_epi16 + vectorized pack_w2_batch8_avx2! */ \
+    alignas(32) float o_loc[MAX_NB][512];                                                                         \
+    for (uint32_t j = 0u; j < nb; ++j) std::fill_n(o_loc[j], hd, 0.0f);                                           \
+    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(kv_beg) * n_kv_heads + kv_h) * v_stride;              \
+    for (uint32_t si = 0u; si < span; si += 2u) {                                                                 \
+        const bool has2 = (si + 1u < span);                                                                       \
+        const uint8_t* vp0 = vp + static_cast<std::size_t>(si) * v_tok_step;                                      \
+        const uint8_t* vp1 = has2 ? (vp0 + v_tok_step) : vp0;                                                     \
+        float h0 = 1.0f, h1 = 1.0f;                                                                               \
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4 || DT == KVDType::FP8) {                    \
+            std::memcpy(&h0, vp0, sizeof(float));                                                                 \
+            if (has2) std::memcpy(&h1, vp1, sizeof(float));                                                       \
+            if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4) { h0 *= 0.5f; h1 *= 0.5f; }            \
+        } else if constexpr (DT == KVDType::MXFP4) {                                                              \
+            h0 = 0.5f; h1 = 0.5f;                                                                                 \
+        }                                                                                                         \
+        alignas(32) float w0_arr[MAX_NB] = {};                                                                    \
+        alignas(32) float w1_arr[MAX_NB] = {};                                                                    \
+        bool any_nz = false;                                                                                      \
+        for (uint32_t j = 0u; j < nb; ++j) {                                                                      \
+            w0_arr[j] = sc_buf[j * span + si] * h0;                                                               \
+            w1_arr[j] = has2 ? (sc_buf[j * span + si + 1u] * h1) : 0.0f;                                          \
+            if (w0_arr[j] > 0.0f || w1_arr[j] > 0.0f) any_nz = true;                                              \
+        }                                                                                                         \
+        if (!any_nz) continue;                                                                                    \
+                                                                                                                  \
+        for (uint32_t b = 0u; b < n16; ++b) {                                                                     \
+            float b0 = 1.0f, b1 = 1.0f;                                                                           \
+            __m256i v0_s16, v1_s16;                                                                               \
+            if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4) {                                      \
+                b0 = cpu_kv_fp8_e4m3_pos_to_f32(vp0[4u + b]);                                                     \
+                v0_s16 = fp4_16_to_s16_avx2(vp0 + 4u + sc_b16 + b * 8u, lut_s8, m_lo);                            \
+                if (has2) {                                                                                       \
+                    b1 = cpu_kv_fp8_e4m3_pos_to_f32(vp1[4u + b]);                                                 \
+                    v1_s16 = fp4_16_to_s16_avx2(vp1 + 4u + sc_b16 + b * 8u, lut_s8, m_lo);                        \
+                } else {                                                                                          \
+                    v1_s16 = _mm256_setzero_si256();                                                              \
+                }                                                                                                 \
+            } else if constexpr (DT == KVDType::MXFP4) {                                                          \
+                b0 = cpu_kv_ue8m0_to_f32(vp0[b >> 1u]);                                                           \
+                v0_s16 = fp4_16_to_s16_avx2(vp0 + sc_b32 + b * 8u, lut_s8, m_lo);                                 \
+                if (has2) {                                                                                       \
+                    b1 = cpu_kv_ue8m0_to_f32(vp1[b >> 1u]);                                                       \
+                    v1_s16 = fp4_16_to_s16_avx2(vp1 + sc_b32 + b * 8u, lut_s8, m_lo);                             \
+                } else {                                                                                          \
+                    v1_s16 = _mm256_setzero_si256();                                                              \
+                }                                                                                                 \
+            } else {                                                                                              \
+                alignas(32) int16_t tmp0[16], tmp1[16];                                                           \
+                const uint8_t* fp0 = (DT == KVDType::FP8) ? (vp0 + 4u + b * 16u) : (vp0 + sc_b32 + b * 16u);      \
+                b0 = cpu_fp8_16_to_s16_scalar(fp0, tmp0);                                                         \
+                if constexpr (DT == KVDType::MXFP8) b0 *= cpu_kv_ue8m0_to_f32(vp0[b >> 1u]);                      \
+                v0_s16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp0));                               \
+                if (has2) {                                                                                       \
+                    const uint8_t* fp1 = (DT == KVDType::FP8) ? (vp1 + 4u + b * 16u) : (vp1 + sc_b32 + b * 16u);  \
+                    b1 = cpu_fp8_16_to_s16_scalar(fp1, tmp1);                                                     \
+                    if constexpr (DT == KVDType::MXFP8) b1 *= cpu_kv_ue8m0_to_f32(vp1[b >> 1u]);                  \
+                    v1_s16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp1));                           \
+                } else {                                                                                          \
+                    v1_s16 = _mm256_setzero_si256();                                                              \
+                }                                                                                                 \
+            }                                                                                                     \
+            const __m256i vlo = _mm256_unpacklo_epi16(v0_s16, v1_s16);                                            \
+            const __m256i vhi = _mm256_unpackhi_epi16(v0_s16, v1_s16);                                            \
+            const __m256i pair0 = _mm256_permute2x128_si256(vlo, vhi, 0x20);                                      \
+            const __m256i pair1 = _mm256_permute2x128_si256(vlo, vhi, 0x31);                                      \
+            if constexpr (!HI_PREC_Q) {                                                                           \
+                alignas(32) int32_t wpk_arr[MAX_NB];                                                              \
+                alignas(32) float   wsc_arr[MAX_NB];                                                              \
+                pack_w2_batch8_avx2(w0_arr, w1_arr, b0, b1, wpk_arr, wsc_arr);                                    \
+                for (uint32_t j = 0u; j < nb; ++j) {                                                              \
+                    if (wsc_arr[j] <= 0.0f) continue;                                                             \
+                    const __m256i vw = _mm256_set1_epi32(wpk_arr[j]);                                             \
+                    const __m256 vws = _mm256_set1_ps(wsc_arr[j]);                                                \
+                    float* dst = o_loc[j] + b * 16u;                                                              \
+                    _mm256_store_ps(dst + 0u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vw)), vws, _mm256_load_ps(dst + 0u))); \
+                    _mm256_store_ps(dst + 8u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vw)), vws, _mm256_load_ps(dst + 8u))); \
+                }                                                                                                 \
+            } else {                                                                                              \
+                for (uint32_t j = 0u; j < nb; ++j) {                                                              \
+                    const float e0 = w0_arr[j] * b0;                                                              \
+                    const float e1 = w1_arr[j] * b1;                                                              \
+                    const float em = (e0 > e1) ? e0 : e1;                                                         \
+                    if (!(em > 0.0f)) continue;                                                                   \
+                    const float ws = em * (1.0f / 32767.0f);                                                      \
+                    const float inv_ws = 32767.0f / em;                                                           \
+                    const int32_t iw0 = _mm_cvtss_si32(_mm_set_ss(e0 * inv_ws));                                  \
+                    const int32_t iw1 = _mm_cvtss_si32(_mm_set_ss(e1 * inv_ws));                                  \
+                    const __m256i vw = _mm256_set1_epi32((iw0 & 0xFFFF) | (iw1 << 16));                           \
+                    const __m256 vws = _mm256_set1_ps(ws);                                                        \
+                    const int32_t lw0 = _mm_cvtss_si32(_mm_set_ss((e0 - static_cast<float>(iw0) * ws) * (inv_ws * 32768.0f))); \
+                    const int32_t lw1 = _mm_cvtss_si32(_mm_set_ss((e1 - static_cast<float>(iw1) * ws) * (inv_ws * 32768.0f))); \
+                    const __m256i vwl = _mm256_set1_epi32((lw0 & 0xFFFF) | (lw1 << 16));                          \
+                    const __m256 vinv32k = _mm256_set1_ps(1.0f / 32768.0f);                                       \
+                    float* dst = o_loc[j] + b * 16u;                                                              \
+                    __m256 p0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vwl)), vinv32k,       \
+                                                _mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vw)));                \
+                    __m256 p1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vwl)), vinv32k,       \
+                                                _mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vw)));                \
+                    _mm256_store_ps(dst + 0u, _mm256_fmadd_ps(p0, vws, _mm256_load_ps(dst + 0u)));                \
+                    _mm256_store_ps(dst + 8u, _mm256_fmadd_ps(p1, vws, _mm256_load_ps(dst + 8u)));                \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
+    }                                                                                                             \
+    for (uint32_t j = 0u; j < nb; ++j) {                                                                          \
+        std::memcpy(out_o[j], o_loc[j], static_cast<std::size_t>(hd) * sizeof(float));                            \
+    }                                                                                                             \
+}
+
+#define SI_AVX2_DOT_ADD(acc, a, b) _mm256_add_epi32((acc), _mm256_madd_epi16((a), (b)))
+SI_DEFINE_ATTN_FP_BATCH_AVX2(attention_fp_batch_range_avx2, "avx2,fma,f16c", SI_AVX2_DOT_ADD)
+#if SI_HAVE_AVXVNNI_TARGET
+#define SI_AVXVNNI_DOT_ADD(acc, a, b) _mm256_dpwssd_epi32((acc), (a), (b))
+SI_DEFINE_ATTN_FP_BATCH_AVX2(attention_fp_batch_range_avxvnni, "avx2,fma,f16c,avxvnni", SI_AVXVNNI_DOT_ADD)
+#undef SI_AVXVNNI_DOT_ADD
+#endif
+#undef SI_AVX2_DOT_ADD
+#undef SI_DEFINE_ATTN_FP_BATCH_AVX2
 #endif
 
 void attention_f32(ThreadPool& pool, SimdLevel simd,
@@ -1876,11 +2043,23 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             (__builtin_cpu_init(),
              __builtin_cpu_supports("avx512f") != 0 &&
              __builtin_cpu_supports("avx512bw") != 0 &&
-             __builtin_cpu_supports("avx512vl") != 0);
+             __builtin_cpu_supports("avx512vl") != 0 &&
+             __builtin_cpu_supports("f16c") != 0);
+        static const bool has_avxvnni_fp_kv =
+#if SI_HAVE_AVXVNNI_TARGET
+            (__builtin_cpu_init(),
+             __builtin_cpu_supports("avx2") != 0 &&
+             __builtin_cpu_supports("fma") != 0 &&
+             __builtin_cpu_supports("f16c") != 0 &&
+             __builtin_cpu_supports("avxvnni") != 0);
+#else
+            false;
+#endif
         static const bool has_avx2_fp_kv =
             (__builtin_cpu_init(),
              __builtin_cpu_supports("avx2") != 0 &&
-             __builtin_cpu_supports("fma") != 0);
+             __builtin_cpu_supports("fma") != 0 &&
+             __builtin_cpu_supports("f16c") != 0);
         if (has_avx512_fp_kv || has_avx2_fp_kv) {
             constexpr uint32_t kCpuTileKv = 2048u;
             auto run_tile_raw = [&](uint32_t nb, const float* const* q_ptrs,
@@ -1896,6 +2075,16 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                             case KVDType::FP8:      attention_fp_batch_range_avx512<KVDType::FP8,      HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
                             default:                attention_fp_batch_range_avx512<KVDType::MXFP8,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
                         }
+                    } else if (has_avxvnni_fp_kv) {
+#if SI_HAVE_AVXVNNI_TARGET
+                        switch (p.kv_dtype) {
+                            case KVDType::NVFP4:    attention_fp_batch_range_avxvnni<KVDType::NVFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::Q8_NVFP4: attention_fp_batch_range_avxvnni<KVDType::Q8_NVFP4, HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::MXFP4:    attention_fp_batch_range_avxvnni<KVDType::MXFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::FP8:      attention_fp_batch_range_avxvnni<KVDType::FP8,      HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            default:                attention_fp_batch_range_avxvnni<KVDType::MXFP8,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                        }
+#endif
                     } else {
                         switch (p.kv_dtype) {
                             case KVDType::NVFP4:    attention_fp_batch_range_avx2<KVDType::NVFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;

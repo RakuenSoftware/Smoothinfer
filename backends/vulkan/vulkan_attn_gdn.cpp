@@ -97,7 +97,7 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     // Handles seq_q <= 15 (decode & draft verify) AND seq_q >= 16 fallback when INT8 WMMA isn't available!
     const bool is_fp_micro = (kv_dt >= 5u && kv_dt <= 9u);
     const uint32_t hi_fp = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : ((p.head_dim == 256u) ? 2u : 3u));
-    const uint32_t hp_fp = (scale > 0.25f || kv_dt == 9u) ? 1u : 0u;
+    const uint32_t hp_fp = (scale > 0.25f) ? 1u : 0u;
     const bool can_wmma_i8 = (p.seq_q >= 16u) && is_fp_micro &&
                              (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
                              has_attn_wmma_i8_[hi_fp][hp_fp];
@@ -212,12 +212,24 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
          p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
     // Direct Zero-FP16/FP32-Dequant Hardware INT8 Cooperative Matrix Prefill for NVFP4/FP8/MXFP8/MXFP4!
     if (can_wmma_i8) {
-        auto pipe_or = get_or_create_attn_wmma_i8_pipe(p.head_dim, kv_dt, hp_fp != 0u);
+        const uint32_t br = (p.head_dim <= 128u) ? 64u : ((p.head_dim == 256u && hp_fp == 0u) ? 64u : 32u);
+        const uint32_t gqa = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
+        uint32_t g_pack = (gqa >= 8u && (gqa % 8u) == 0u && br >= 8u) ? 8u
+                        : ((gqa >= 4u && (gqa % 4u) == 0u && br >= 4u) ? 4u : 1u);
+        while (g_pack > 1u) {
+            const uint32_t qpb = br / g_pack;
+            const uint32_t gx_t = (p.seq_q + qpb - 1u) / qpb;
+            const uint32_t gy_t = p.n_kv_heads * (gqa / g_pack);
+            if (gx_t * gy_t >= 48u) break;
+            g_pack = (g_pack == 8u && (gqa % 4u) == 0u) ? 4u : 1u;
+        }
+        auto pipe_or = get_or_create_attn_wmma_i8_pipe(p.head_dim, kv_dt, hp_fp != 0u, g_pack);
         if (pipe_or) {
-            const uint32_t br = (p.head_dim <= 128u) ? 64u : ((p.head_dim == 256u && hp_fp == 0u) ? 64u : 32u);
-            const uint32_t gx = (p.seq_q + br - 1u) / br;
+            const uint32_t qpb = br / g_pack;
+            const uint32_t gx = (p.seq_q + qpb - 1u) / qpb;
+            const uint32_t gy = (g_pack == 1u) ? p.n_heads : (p.n_kv_heads * (gqa / g_pack));
             return dispatch_compute(**pipe_or, {&q, &k, &v, &out},
-                                    &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
+                                    &pc, sizeof(pc), gx, gy, 1, 1u << 3);
         }
     }
     // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16/I8 KV!

@@ -1870,17 +1870,18 @@ StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_attn_dp4a_pipe(uint3
     return &it->second;
 }
 
-StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_attn_wmma_i8_pipe(uint32_t hd, uint32_t kv_dt, bool hi_prec) {
+StatusOr<const PipelineBundle*> VulkanDevice::get_or_create_attn_wmma_i8_pipe(uint32_t hd, uint32_t kv_dt, bool hi_prec, uint32_t g_pack) {
     const uint32_t br   = (hd <= 128u) ? 64u : ((hd == 256u && !hi_prec) ? 64u : 32u);
-    const uint32_t wg_y = (hd == 256u && !hi_prec) ? 8u : 4u;
-    const uint64_t key  = (static_cast<uint64_t>(hd) << 16u) | (static_cast<uint64_t>(kv_dt) << 1u) | (hi_prec ? 1u : 0u);
+    const uint32_t wg_y = ((hd == 256u || hd == 512u) && !hi_prec) ? 8u : 4u;
+    const uint64_t key  = (static_cast<uint64_t>(hd) << 20u) | (static_cast<uint64_t>(g_pack) << 12u) |
+                          (static_cast<uint64_t>(kv_dt) << 1u) | (hi_prec ? 1u : 0u);
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (auto it = attn_wmma_i8_pipes_.find(key); it != attn_wmma_i8_pipes_.end()) return &it->second;
     auto [it, _] = attn_wmma_i8_pipes_.emplace(key, PipelineBundle{});
     const uint32_t* spv = hi_prec ? spirv::attention_prefill_wmma_i8_hi_spv : spirv::attention_prefill_wmma_i8_spv;
     const std::size_t words = hi_prec ? spirv::attention_prefill_wmma_i8_hi_spv_words : spirv::attention_prefill_wmma_i8_spv_words;
     Status st = create_pipeline(spv, words, 4, 44, it->second, 32u,
-                                {{0u, hd}, {1u, br}, {2u, kv_dt}, {3u, wg_y}});
+                                {{0u, hd}, {1u, br}, {2u, kv_dt}, {3u, wg_y}, {4u, g_pack}});
     if (!st) {
         attn_wmma_i8_pipes_.erase(it);
         return st;

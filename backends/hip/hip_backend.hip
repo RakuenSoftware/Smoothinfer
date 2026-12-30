@@ -2213,8 +2213,22 @@ public:
             (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma ||
              mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma || is_cdna_fp8)) {
             const uint32_t q_tile = is_cdna_fp8 ? 64u : ((p.head_dim <= 256u) ? 64u : 32u);
-            const uint32_t blk_sz = (is_cdna_fp8 || (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && p.head_dim == 256u)) ? 256u : 128u;
-            dim3 grd((p.seq_q + q_tile - 1u) / q_tile, p.n_heads);
+            const uint32_t blk_sz = (is_cdna_fp8 || (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && p.head_dim >= 256u)) ? 256u : 128u;
+            const uint32_t gqa_h  = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) ? (p.n_heads / p.n_kv_heads) : 1u;
+            uint32_t g_pack = 1u;
+            if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && p.seq_q >= 8u && gqa_h >= 4u) {
+                g_pack = ((gqa_h % 8u) == 0u && q_tile >= 32u) ? 8u : (((gqa_h % 4u) == 0u) ? 4u : 1u);
+                while (g_pack > 1u) {
+                    const uint32_t qpb = q_tile / g_pack;
+                    const uint32_t grps = gqa_h / g_pack;
+                    const uint32_t ctas = ((p.seq_q + qpb - 1u) / qpb) * p.n_kv_heads * grps;
+                    if (ctas >= 48u) break;
+                    g_pack = (g_pack == 8u && (gqa_h % 4u == 0u)) ? 4u : 1u;
+                }
+            }
+            const uint32_t q_per_blk = q_tile / g_pack;
+            const uint32_t y_blks = (g_pack == 1u) ? p.n_heads : (p.n_kv_heads * (gqa_h / g_pack));
+            dim3 grd((p.seq_q + q_per_blk - 1u) / q_per_blk, y_blks);
             auto launch_fp_pre = [&]<uint32_t HD_V, uint32_t DT_V>() {
                 if (mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma) {
                     si::gpu::k_attention_prefill_wmma_fp8_rdna4<HD_V, DT_V><<<grd, blk_sz, 0, stream_->handle()>>>(
@@ -2239,7 +2253,7 @@ public:
                         static_cast<const uint32_t*>(v.native_handle()),
                         static_cast<float*>(out.native_handle()),
                         p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                        p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                        p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
                 } else {
                     si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, DT_V, false><<<grd, blk_sz, 0, stream_->handle()>>>(
                         static_cast<const float*>(q.native_handle()),
@@ -2247,7 +2261,7 @@ public:
                         static_cast<const uint32_t*>(v.native_handle()),
                         static_cast<float*>(out.native_handle()),
                         p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                        p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                        p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
                 }
             };
             auto disp_fp_dt = [&]<uint32_t HD_V>() {
@@ -2263,7 +2277,7 @@ public:
                             static_cast<const uint32_t*>(v.native_handle()),
                             static_cast<float*>(out.native_handle()),
                             p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
                     } else {
                         si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, 9u, false><<<grd, blk_sz, 0, stream_->handle()>>>(
                             static_cast<const float*>(q.native_handle()),
@@ -2271,7 +2285,7 @@ public:
                             static_cast<const uint32_t*>(v.native_handle()),
                             static_cast<float*>(out.native_handle()),
                             p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
                     }
                 }
             };

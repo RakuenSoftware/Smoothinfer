@@ -6517,7 +6517,7 @@ __device__ __forceinline__ void kv_nvfp4_8_to_i8x8(uint32_t pk, uint32_t sc_u, f
 }
 
 template <uint32_t HD, uint32_t G_PACK, uint32_t KV_DT = 2u, bool SPLIT_K = false, bool HI_PREC_Q = false>
-__global__ void __launch_bounds__(256, 1)
+__global__ void __launch_bounds__(256, (HD <= 128u) ? 2 : 1)
 k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                               const uint32_t* __restrict__ V, float* __restrict__ O,
                               uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
@@ -7510,29 +7510,32 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
 // ============================================================================
 
 template <uint32_t HD, uint32_t KV_DT, bool HI_PREC_Q = false>
-__global__ void __launch_bounds__((HD == 256u) ? 256 : 128)
+__global__ void __launch_bounds__((HD >= 256u) ? 256 : 128)
 k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                                  const uint32_t* __restrict__ V, float* __restrict__ O,
                                  uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
                                  uint32_t n_kv_heads, uint32_t pos_offset,
                                  float scale, uint32_t causal, uint32_t sliding_window,
-                                 float logit_softcap) {
+                                 float logit_softcap, uint32_t g_pack = 1u) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     using v4i = int32_t __attribute__((ext_vector_type(4)));
     using v8i = int32_t __attribute__((ext_vector_type(8)));
     using v8f = float   __attribute__((ext_vector_type(8)));
 
-    // Optimal tile geometry on RDNA3 Wave32:
+    // Optimal tile geometry on RDNA3 Wave32 (+ GQA head packing for 4x-8x K/V reuse!):
     //   - HD=64/128: kBr=64, 128 threads (4 warps x 16 rows), kOTiles=4/8, 2 WGs/CU
-    //   - HD=256:    kBr=64, 256 threads (4x2 warps -> 2x fewer global K/V loads & unpacks!), kOTiles=8 (64 VGPRs, 0 spills!)
-    //   - HD=512:    kBr=32, 128 threads (2x2 warps), kOTiles=16
-    constexpr bool     kBlk32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
+    //   - HD=256:    kBr=64, 256 threads (4x2 warps), kOTiles=8 (64 VGPRs, 0 spills!)
+    //   - HD=512:    kBr=32, 256 threads (2x4 warps -> kOTiles=8, 0 spills, 2x parallel K/V unpack!)
+    constexpr bool     kKBlk32  = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u || KV_DT == 9u);
+    constexpr bool     kVBlk32  = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
     constexpr uint32_t kBr      = (HD <= 256u) ? 64u : 32u;
-    constexpr uint32_t kThreads = (HD == 256u) ? 256u : 128u;
+    constexpr uint32_t kThreads = (HD >= 256u) ? 256u : 128u;
     constexpr uint32_t kWarps   = kThreads >> 5u;
-    constexpr bool     kSplitN  = (HD >= 256u);
+    constexpr uint32_t kNWarps  = (HD == 512u) ? 4u : ((HD == 256u) ? 2u : 1u);
     constexpr uint32_t kQTiles  = HD >> 4u;  // 4, 8, 16, 32
-    constexpr uint32_t kScBlks  = kBlk32 ? (HD >> 5u) : kQTiles;
+    constexpr uint32_t kKBlks   = kKBlk32 ? (HD >> 5u) : kQTiles;
+    constexpr uint32_t kVBlks   = kVBlk32 ? (HD >> 5u) : kQTiles;
+    constexpr uint32_t kMaxBlks = (kKBlks > kVBlks) ? kKBlks : kVBlks;
     constexpr uint32_t kScW16   = (((HD + 15u) >> 4u) + 3u) >> 2u;
     constexpr uint32_t kScW32   = (((HD + 31u) >> 5u) + 3u) >> 2u;
     constexpr uint32_t kQLoR    = HI_PREC_Q ? kBr : 1u;
@@ -7545,13 +7548,19 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
     const uint32_t r16    = lane & 15u;
     const uint32_t half_w = lane >> 4u;
 
-    const uint32_t q0 = blockIdx.x * kBr;
-    const uint32_t h  = blockIdx.y;
-    if (q0 >= seq_q || h >= n_heads) return;
+    const uint32_t g_shift = (g_pack == 8u) ? 3u : ((g_pack == 4u) ? 2u : 0u);
+    const uint32_t g_mask  = g_pack - 1u;
+    const uint32_t q_per_blk = kBr >> g_shift;
+    const uint32_t q0     = blockIdx.x * q_per_blk;
+    const uint32_t gqa    = n_heads / n_kv_heads;
+    const uint32_t g_grps = (g_pack == 1u) ? gqa : (gqa >> g_shift);
+    const uint32_t kv_h   = (g_pack == 1u) ? (blockIdx.y / gqa) : (blockIdx.y / g_grps);
+    const uint32_t hg     = (g_pack == 1u) ? (blockIdx.y % gqa) : (blockIdx.y % g_grps);
+    const uint32_t h_base = kv_h * gqa + ((g_pack == 1u) ? hg : (hg << g_shift));
+    if (q0 >= seq_q || kv_h >= n_kv_heads) return;
 
     constexpr uint32_t kKDt = KV_DT;
     constexpr uint32_t kVDt = (KV_DT == 9u) ? 5u : KV_DT;
-    const uint32_t kv_h      = h / (n_heads / n_kv_heads);
     const uint32_t h_words_k = kv_head_words_dev(kKDt, HD);
     const uint32_t h_words_v = kv_head_words_dev(kVDt, HD);
 
@@ -7563,19 +7572,20 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
         int8_t vt[HD][kVtStr];
     } s_kv;
     __shared__ alignas(16) float s_P[kBr][32];
-    __shared__ float s_qblk[kBr][kScBlks];
-    __shared__ alignas(16) float s_kvblk[kScBlks][32];
+    __shared__ float s_qblk[kBr][kKBlks];
+    __shared__ alignas(16) float s_kvblk[kMaxBlks][32];
     __shared__ float s_m[kBr];
     __shared__ float s_l[kBr];
     __shared__ float s_alpha[kBr];
 
     // 1. Quantize Q[kBr][HD] -> int8 s_Q (+ optional s_Q_lo when HI_PREC_Q)
     for (uint32_t r = warp; r < kBr; r += kWarps) {
-        const uint32_t tq = q0 + r;
+        const uint32_t tq = q0 + (r >> g_shift);
+        const uint32_t hr = h_base + (r & g_mask);
         if (tq < seq_q) {
-            const float* qp = Q + (static_cast<std::size_t>(tq) * n_heads + h) * HD;
-            if constexpr (kBlk32) {
-                for (uint32_t b32 = 0u; b32 < kScBlks; ++b32) {
+            const float* qp = Q + (static_cast<std::size_t>(tq) * n_heads + hr) * HD;
+            if constexpr (kKBlk32) {
+                for (uint32_t b32 = 0u; b32 < kKBlks; ++b32) {
                     const float v = qp[(b32 << 5u) + lane];
                     float am = fabsf(v);
                     am = fmaxf(am, __shfl_xor(am, 16, 32));
@@ -7614,7 +7624,7 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
                 }
             }
         } else {
-            if (lane < kScBlks) s_qblk[r][lane] = 0.0f;
+            if (lane < kKBlks) s_qblk[r][lane] = 0.0f;
             constexpr uint32_t kWordsQ = HD >> 2u;
             for (uint32_t w = lane; w < kWordsQ; w += 32u) {
                 *reinterpret_cast<uint32_t*>(&s_Q[r][w << 2u]) = 0u;
@@ -7683,18 +7693,18 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
         } else if constexpr (DT_SRC == 9u) {
             constexpr uint32_t kNBlk32 = (HD + 31u) >> 5u;
             constexpr uint32_t kKScW9  = ((kNBlk32 * 2u) + 3u) >> 2u;
-            const uint32_t b32 = blk >> 1u;
-            const uint32_t sc_word = Src[kv_base_w + (b32 >> 1u)];
-            const uint16_t sc_h = static_cast<uint16_t>((sc_word >> ((b32 & 1u) * 16u)) & 0xFFFFu);
+            const uint32_t sc_word = Src[kv_base_w + (blk >> 1u)];
+            const uint16_t sc_h = static_cast<uint16_t>((sc_word >> ((blk & 1u) * 16u)) & 0xFFFFu);
             out_sc = kv_f16_to_f32(sc_h);
-            out_u4_a = *reinterpret_cast<const uint4*>(Src + kv_base_w + kKScW9 + (blk << 2u));
+            out_u4_a = *reinterpret_cast<const uint4*>(Src + kv_base_w + kKScW9 + (blk << 3u) + 0u);
+            out_u4_b = *reinterpret_cast<const uint4*>(Src + kv_base_w + kKScW9 + (blk << 3u) + 4u);
         } else {
             out_sc = __uint_as_float(Src[kv_base_w]);
             out_u4_a = *reinterpret_cast<const uint4*>(Src + kv_base_w + 1u + (blk << 2u));
         }
     };
 
-    const uint32_t q_last    = min(seq_q - 1u, q0 + kBr - 1u);
+    const uint32_t q_last    = min(seq_q - 1u, q0 + q_per_blk - 1u);
     const uint32_t wg_max_kv = causal ? min(seq_kv, pos_offset + q_last + 1u) : seq_kv;
     const uint32_t q0_max    = causal ? min(seq_kv, pos_offset + q0 + 1u) : seq_kv;
     const uint32_t wg_min_kv = (sliding_window > 0u && q0_max > sliding_window) ? (q0_max - sliding_window) : 0u;
@@ -7703,11 +7713,11 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
     const bool use_softcap = (logit_softcap > 0.0f);
     const float scale_l2 = use_softcap ? scale : (scale * kLog2E);
 
-    constexpr uint32_t kOTiles = kSplitN ? (kQTiles >> 1u) : kQTiles;
-    const uint32_t warp_m = kSplitN ? (warp >> 1u) : warp;
-    const uint32_t warp_n = kSplitN ? (warp & 1u)  : 0u;
+    constexpr uint32_t kOTiles = kQTiles / kNWarps;
+    const uint32_t warp_m = warp / kNWarps;
+    const uint32_t warp_n = warp % kNWarps;
     const uint32_t q_warp_base = warp_m * 16u;
-    const uint32_t nt_base     = kSplitN ? (warp_n * kOTiles) : 0u;
+    const uint32_t nt_base     = warp_n * kOTiles;
 
     v8f o_acc[kOTiles];
     #pragma unroll
@@ -7719,15 +7729,15 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
     for (uint32_t t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
         const uint32_t tile_n = min(32u, wg_max_kv - t0);
 
-        // 2a. Load K tile directly into int8 s_kv.k[32][HD] + transposed s_kvblk[kScBlks][32]
-        const uint32_t total_b = 32u * kScBlks;
-        for (uint32_t idx = tid; idx < total_b; idx += kThreads) {
-            const uint32_t kt  = idx / kScBlks;
-            const uint32_t blk = idx % kScBlks;
+        // 2a. Load K tile directly into int8 s_kv.k[32][HD] + transposed s_kvblk[kKBlks][32]
+        const uint32_t total_kb = 32u * kKBlks;
+        for (uint32_t idx = tid; idx < total_kb; idx += kThreads) {
+            const uint32_t kt  = idx / kKBlks;
+            const uint32_t blk = idx % kKBlks;
             if (kt < tile_n) {
                 uint4 ua, ub; float bsc;
                 unpack_blk_i8.template operator()<kKDt>(K, h_words_k, t0 + kt, blk, ua, ub, bsc);
-                if constexpr (kBlk32) {
+                if constexpr (kKBlk32) {
                     *reinterpret_cast<uint4*>(&s_kv.k[kt][(blk << 5u) +  0u]) = ua;
                     *reinterpret_cast<uint4*>(&s_kv.k[kt][(blk << 5u) + 16u]) = ub;
                 } else {
@@ -7735,7 +7745,7 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
                 }
                 s_kvblk[blk][kt] = bsc;
             } else {
-                if constexpr (kBlk32) {
+                if constexpr (kKBlk32) {
                     *reinterpret_cast<uint4*>(&s_kv.k[kt][(blk << 5u) +  0u]) = make_uint4(0u, 0u, 0u, 0u);
                     *reinterpret_cast<uint4*>(&s_kv.k[kt][(blk << 5u) + 16u]) = make_uint4(0u, 0u, 0u, 0u);
                 } else {
@@ -7746,15 +7756,15 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
         }
         __syncthreads();
 
-        // 2b. Native RDNA3 INT8 WMMA: S = Q_i8 @ K_i8^T (32-dim int32 accumulation for FP8/MXFP8/MXFP4!)
-        if constexpr (!kSplitN) {
+        // 2b. Native RDNA3 INT8 WMMA: S = Q_i8 @ K_i8^T (32-dim int32 accumulation for Q8_NVFP4/FP8/MXFP8/MXFP4!)
+        if constexpr (kNWarps == 1u) {
             v8f s0 = {0,0,0,0,0,0,0,0};
             v8f s1 = {0,0,0,0,0,0,0,0};
             const uint32_t q_row = q_warp_base + r16;
             #pragma unroll
-            for (uint32_t blk = 0u; blk < kScBlks; ++blk) {
+            for (uint32_t blk = 0u; blk < kKBlks; ++blk) {
                 v8i c0, c1, c0l = zero8, c1l = zero8;
-                if constexpr (kBlk32) {
+                if constexpr (kKBlk32) {
                     const uint32_t d0 = blk << 5u;
                     const v4i mq0 = ld_v4i(&s_Q[q_row][d0 + 0u]);
                     const v4i mq1 = ld_v4i(&s_Q[q_row][d0 + 16u]);
@@ -7806,14 +7816,14 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
                 s_kv.S[sr][16u + r16] = s1[e];
             }
             __threadfence_block();
-        } else {
+        } else if constexpr (kNWarps == 2u) {
             v8f s_half = {0,0,0,0,0,0,0,0};
             const uint32_t q_row = q_warp_base + r16;
             const uint32_t k_off = warp_n * 16u;
             #pragma unroll
-            for (uint32_t blk = 0u; blk < kScBlks; ++blk) {
+            for (uint32_t blk = 0u; blk < kKBlks; ++blk) {
                 v8i c, cl = zero8;
-                if constexpr (kBlk32) {
+                if constexpr (kKBlk32) {
                     const uint32_t d0 = blk << 5u;
                     const v4i mq0 = ld_v4i(&s_Q[q_row][d0 + 0u]);
                     const v4i mq1 = ld_v4i(&s_Q[q_row][d0 + 16u]);
@@ -7852,15 +7862,70 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
                 s_kv.S[sr][k_off + r16] = s_half[e];
             }
             __syncthreads();
+        } else {
+            // HD=512 (kNWarps=4): warp_n>>1 selects K-tile (0 or 16), warp_n&1 splits D-blocks in half!
+            v8f s_part = {0,0,0,0,0,0,0,0};
+            const uint32_t q_row = q_warp_base + r16;
+            const uint32_t k_off = (warp_n >> 1u) * 16u;
+            const uint32_t d_half = warp_n & 1u;
+            constexpr uint32_t kHalfBlks = kKBlks >> 1u;
+            const uint32_t b_beg = d_half * kHalfBlks;
+            #pragma unroll
+            for (uint32_t bi = 0u; bi < kHalfBlks; ++bi) {
+                const uint32_t blk = b_beg + bi;
+                v8i c, cl = zero8;
+                if constexpr (kKBlk32) {
+                    const uint32_t d0 = blk << 5u;
+                    const v4i mq0 = ld_v4i(&s_Q[q_row][d0 + 0u]);
+                    const v4i mq1 = ld_v4i(&s_Q[q_row][d0 + 16u]);
+                    const v4i mk0 = ld_v4i(&s_kv.k[k_off + r16][d0 + 0u]);
+                    const v4i mk1 = ld_v4i(&s_kv.k[k_off + r16][d0 + 16u]);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, mq0, true, mk0, zero8, false);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, mq1, true, mk1, c,     false);
+                    if constexpr (HI_PREC_Q) {
+                        const v4i mql0 = ld_v4i(&s_Q_lo[q_row][d0 + 0u]);
+                        const v4i mql1 = ld_v4i(&s_Q_lo[q_row][d0 + 16u]);
+                        cl = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, mql0, true, mk0, zero8, false);
+                        cl = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, mql1, true, mk1, cl,    false);
+                    }
+                } else {
+                    const uint32_t d0 = blk << 4u;
+                    const v4i mq = ld_v4i(&s_Q[q_row][d0]);
+                    const v4i mk = ld_v4i(&s_kv.k[k_off + r16][d0]);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, mq, true, mk, zero8, false);
+                    if constexpr (HI_PREC_Q) {
+                        const v4i mql = ld_v4i(&s_Q_lo[q_row][d0]);
+                        cl = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, mql, true, mk, zero8, false);
+                    }
+                }
+                const float ks = s_kvblk[blk][k_off + r16];
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const float qsc = s_qblk[q_warp_base + 2u * e + half_w][blk];
+                    const float fc = HI_PREC_Q ? (static_cast<float>(c[e]) + static_cast<float>(cl[e]) * (1.0f / 128.0f)) : static_cast<float>(c[e]);
+                    s_part[e] = fmaf(fc, qsc * ks, s_part[e]);
+                }
+            }
+            __syncthreads();
+            if (d_half == 0u) {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) s_kv.S[q_warp_base + 2u * e + half_w][k_off + r16] = s_part[e];
+            }
+            __syncthreads();
+            if (d_half == 1u) {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) s_kv.S[q_warp_base + 2u * e + half_w][k_off + r16] += s_part[e];
+            }
+            __syncthreads();
         }
 
-        // 3. Exact FP32 Online Softmax -> store __fp16 s_P[kBr][32] (4 KB LDS, direct HW half->float!)
+        // 3. Exact FP32 Online Softmax -> store s_P[kBr][32]
         constexpr uint32_t kRowsPerWarp = kBr / kWarps;
         const uint32_t sm_r0 = warp * kRowsPerWarp;
         #pragma unroll
         for (uint32_t i = 0u; i < kRowsPerWarp; ++i) {
             const uint32_t r  = sm_r0 + i;
-            const uint32_t tq = q0 + r;
+            const uint32_t tq = q0 + (r >> g_shift);
             const uint32_t tk = t0 + lane;
             const uint32_t my_max = causal ? min(seq_kv, pos_offset + tq + 1u) : seq_kv;
             const uint32_t my_min = (sliding_window > 0u && my_max > sliding_window) ? (my_max - sliding_window) : 0u;
@@ -7921,11 +7986,12 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
                 *reinterpret_cast<uint32_t*>(&s_kv.vt[d0 + wi * 4u + kt_sub][kt_grp << 2u]) = col;
             }
         };
-        for (uint32_t idx = tid; idx < total_b; idx += kThreads) {
+        const uint32_t total_vb = 32u * kVBlks;
+        for (uint32_t idx = tid; idx < total_vb; idx += kThreads) {
             const uint32_t kt_sub = idx & 3u;
             const uint32_t rem    = idx >> 2u;
-            const uint32_t blk    = rem % kScBlks;
-            const uint32_t kt_grp = rem / kScBlks;
+            const uint32_t blk    = rem % kVBlks;
+            const uint32_t kt_grp = rem / kVBlks;
             const uint32_t kt     = (kt_grp << 2u) | kt_sub;
             uint4 ua = make_uint4(0u, 0u, 0u, 0u), ub = make_uint4(0u, 0u, 0u, 0u);
             float bsc = 0.0f;
@@ -7933,7 +7999,7 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
                 unpack_blk_i8.template operator()<kVDt>(V, h_words_v, t0 + kt, blk, ua, ub, bsc);
             }
             s_kvblk[blk][kt] = bsc;
-            if constexpr (kBlk32) {
+            if constexpr (kVBlk32) {
                 store_vt16_words((blk << 5u) +  0u, kt_grp, kt_sub, ua);
                 store_vt16_words((blk << 5u) + 16u, kt_grp, kt_sub, ub);
             } else {
@@ -7952,8 +8018,6 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
         }
 
         // 5. Native RDNA3 INT8 WMMA (u8 * s8 -> i32): O += P_u8 @ V_i8
-        //    Split k=0..15 (half_w=0) and k=16..31 (half_w=1) so s_P is loaded ONCE into 16 VGPRs,
-        //    s_kvblk[blk] is read as 4 coalesced float4s (0 bank conflicts!), and pack_p32 does 2x less ALU!
         const uint32_t p_row  = q_warp_base + r16;
         const uint32_t k_half = half_w * 16u;
         const float4 pl0 = *reinterpret_cast<const float4*>(&s_P[p_row][k_half +  0u]);
@@ -7998,7 +8062,7 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
             mp0 = (half_w == 0u) ? mp_mine  : mp_other;
             mp1 = (half_w == 0u) ? mp_other : mp_mine;
         };
-        if constexpr (kBlk32) {
+        if constexpr (kVBlk32) {
             #pragma unroll
             for (uint32_t nt = 0u; nt < kOTiles; nt += 2u) {
                 const uint32_t b16_0 = nt_base + nt;
@@ -8046,11 +8110,12 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
     #pragma unroll
     for (uint32_t e = 0u; e < 8u; ++e) {
         const uint32_t r  = q_warp_base + 2u * e + half_w;
-        const uint32_t tq = q0 + r;
+        const uint32_t tq = q0 + (r >> g_shift);
+        const uint32_t hr = h_base + (r & g_mask);
         if (tq < seq_q) {
             const float l_v = s_l[r];
             const float inv_l = (l_v > 0.0f) ? (1.0f / l_v) : 0.0f;
-            float* o_dst = O + (static_cast<std::size_t>(tq) * n_heads + h) * HD;
+            float* o_dst = O + (static_cast<std::size_t>(tq) * n_heads + hr) * HD;
             #pragma unroll
             for (uint32_t nt = 0u; nt < kOTiles; ++nt) {
                 o_dst[((nt_base + nt) << 4u) + r16] = o_acc[nt][e] * inv_l;
@@ -8059,7 +8124,7 @@ k_attention_prefill_wmma_i8_rdna(const float* __restrict__ Q, const uint32_t* __
     }
 #else
     (void)Q; (void)K; (void)V; (void)O; (void)seq_q; (void)seq_kv; (void)n_heads;
-    (void)n_kv_heads; (void)pos_offset; (void)scale; (void)causal; (void)sliding_window; (void)logit_softcap;
+    (void)n_kv_heads; (void)pos_offset; (void)scale; (void)causal; (void)sliding_window; (void)logit_softcap; (void)g_pack;
 #endif
 }
 

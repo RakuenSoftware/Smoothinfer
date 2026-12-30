@@ -7,16 +7,18 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 // Direct Zero-FP16/FP32-Dequant Hardware INT8 Cooperative Matrix FlashAttention-2 Prefill
-// Supports NVFP4 (5), FP8 (6), MXFP8 (7), MXFP4 (8), and I8 (2) across HD = 64/128/256/512!
-// - Specialized on (HD, BR, KV_DT, WG_Y) for dead-code-eliminated format unpackers & optimal VGPRs.
+// Supports NVFP4 (5), FP8 (6), MXFP8 (7), MXFP4 (8), Q8_NVFP4 (9), and I8 (2) across HD = 64/128/256/512!
+// - Specialized on (HD, BR, KV_DT, WG_Y, G_PACK) for dead-code-eliminated format unpackers & GQA head packing.
+// - Separates K_BLK32 (includes Q8_NVFP4!) from V_BLK32 to halve Q8_NVFP4 QK coopMatStore/FMA overhead.
+// - HD=512 (std) uses WG_Y=8 (SPLIT_D=4, OTILES=8) for 2x parallel K/V unpack and zero VGPR spills.
 // - All int8/uint8 shared tiles use word-aligned `shared uint[]` (4x fewer LDS writes vs byte stores!).
 // - 4-lane subgroupShuffle 4x4 transpose writes transposed V as 32-bit words (ZERO ds_write_b8!).
-// - Transposed s_kvblk[SC_BLKS][32] + register-cached p_row_loc[16] -> 4x faster P_u8 packing!
 layout(local_size_x = 32, local_size_y_id = 3, local_size_z = 1) in;
 
-layout(constant_id = 0) const uint HD    = 128u;
-layout(constant_id = 1) const uint BR    = 64u;   // 64 for HD<=256 (std), 32 for HD=512 / HD=256 hi_prec
-layout(constant_id = 2) const uint KV_DT = 5u;
+layout(constant_id = 0) const uint HD     = 128u;
+layout(constant_id = 1) const uint BR     = 64u;   // 64 for HD<=256 (std), 32 for HD=512 / HD=256 hi_prec
+layout(constant_id = 2) const uint KV_DT  = 5u;
+layout(constant_id = 4) const uint G_PACK = 1u;    // 1, 4, or 8 GQA Q heads packed per workgroup
 #ifndef SI_VK_HI_PREC_Q
 #define SI_VK_HI_PREC_Q 0
 #endif
@@ -42,18 +44,23 @@ layout(push_constant) uniform Push {
 
 #include "quant_common.glsl"
 
-const uint WG_Y    = gl_WorkGroupSize.y;                       // 4 (HD64/128/512) or 8 (HD256 BR64)
-const uint THREADS = 32u * WG_Y;
-const bool SPLIT_N = (HD >= 256u);
-const uint K_DT    = KV_DT;
-const uint V_DT    = (KV_DT == 9u) ? 5u : KV_DT;
-const bool BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
-const uint HD_U32  = HD >> 2u;                                 // 16, 32, 64, 128
-const uint QTILES  = HD >> 4u;                                 // 4, 8, 16, 32
-const uint SC_BLKS = BLK32 ? (HD >> 5u) : QTILES;
-const uint OTILES  = SPLIT_N ? (QTILES >> 1u) : QTILES;        // 4, 8, 8, 16
-const uint SC_W16  = (((HD + 15u) >> 4u) + 3u) >> 2u;
-const uint SC_W32  = (((HD + 31u) >> 5u) + 3u) >> 2u;
+const uint WG_Y      = gl_WorkGroupSize.y;                     // 4 (HD64/128/512-hi) or 8 (HD256/512-std)
+const uint THREADS   = 32u * WG_Y;
+const uint SPLIT_D   = (HD == 512u && WG_Y == 8u) ? 4u : ((HD >= 256u) ? 2u : 1u);
+const uint K_DT      = KV_DT;
+const uint V_DT      = (KV_DT == 9u) ? 5u : KV_DT;
+const bool K_BLK32   = (KV_DT >= 6u && KV_DT <= 9u);
+const bool V_BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
+const uint HD_U32    = HD >> 2u;                               // 16, 32, 64, 128
+const uint QTILES    = HD >> 4u;                               // 4, 8, 16, 32
+const uint K_SC_BLKS = K_BLK32 ? (HD >> 5u) : QTILES;
+const uint V_SC_BLKS = V_BLK32 ? (HD >> 5u) : QTILES;
+const uint OTILES    = QTILES / SPLIT_D;                       // 4, 8, 8, 8 (std) / 16 (hi)
+const uint SC_W16    = (((HD + 15u) >> 4u) + 3u) >> 2u;
+const uint SC_W32    = (((HD + 31u) >> 5u) + 3u) >> 2u;
+const uint Q_PER_BLK = BR / G_PACK;
+const uint G_SHIFT   = (G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u);
+const uint G_MASK    = G_PACK - 1u;
 
 shared uint  s_Q[BR * HD_U32];
 #if SI_VK_HI_PREC_Q
@@ -67,10 +74,10 @@ shared uint  s_P_u8[WG_Y * 128u];    // per-subgroup 16x32 uint8 P staging (8 ui
 shared float s_qsc[BR];
 #define QSC_AT(sr, blk) s_qsc[(sr)]
 #else
-shared float s_qblk[BR * SC_BLKS];
-#define QSC_AT(sr, blk) s_qblk[(sr) * SC_BLKS + (blk)]
+shared float s_qblk[BR * K_SC_BLKS];
+#define QSC_AT(sr, blk) s_qblk[(sr) * K_SC_BLKS + (blk)]
 #endif
-shared float s_kvblk[SC_BLKS * 32u]; // transposed [blk][kt] -> coalesced, 0 bank conflicts!
+shared float s_kvblk[QTILES * 32u];  // transposed [blk][kt] -> coalesced, 0 bank conflicts!
 shared float s_m[BR];
 shared float s_l[BR];
 shared float s_alpha[BR];
@@ -125,13 +132,14 @@ void unpack_blk_k(uint tok_idx, uint kv_h, uint h_words, uint blk, uint kt) {
     } else if (K_DT == 9u) {
         const uint n_blk32 = (HD + 31u) >> 5u;
         const uint k_sc_w9 = ((n_blk32 * 2u) + 3u) >> 2u;
-        uint b32 = blk >> 1u;
-        vec2 sc2 = unpackHalf2x16(K[base_w + (b32 >> 1u)]);
-        s_kvblk[blk * 32u + kt] = ((b32 & 1u) == 0u) ? sc2.x : sc2.y;
-        uint dat = base_w + k_sc_w9 + (blk << 2u);
-        uint dst = kt * HD_U32 + (blk << 2u);
+        vec2 sc2 = unpackHalf2x16(K[base_w + (blk >> 1u)]);
+        s_kvblk[blk * 32u + kt] = ((blk & 1u) == 0u) ? sc2.x : sc2.y;
+        uint dat = base_w + k_sc_w9 + (blk << 3u);
+        uint dst = kt * HD_U32 + (blk << 3u);
         s_KV[dst + 0u] = K[dat + 0u]; s_KV[dst + 1u] = K[dat + 1u];
         s_KV[dst + 2u] = K[dat + 2u]; s_KV[dst + 3u] = K[dat + 3u];
+        s_KV[dst + 4u] = K[dat + 4u]; s_KV[dst + 5u] = K[dat + 5u];
+        s_KV[dst + 6u] = K[dat + 6u]; s_KV[dst + 7u] = K[dat + 7u];
     } else {
         s_kvblk[blk * 32u + kt] = uintBitsToFloat(K[base_w]);
         uint dat = base_w + 1u + (blk << 2u);
@@ -208,7 +216,7 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
         }
     }
     s_kvblk[blk * 32u + kt] = sc;
-    if (BLK32) {
+    if (V_BLK32) {
         store_vt16_words((blk << 5u) +  0u, kt_grp, kt_sub, lane_base, w0, w1, w2, w3);
         store_vt16_words((blk << 5u) + 16u, kt_grp, kt_sub, lane_base, w4, w5, w6, w7);
     } else {
@@ -224,18 +232,22 @@ void main() {
     uint hw   = lane >> 4u;
     uint lane_base4 = lane & ~3u;
 
-    uint q0 = gl_WorkGroupID.x * BR;
-    uint h  = gl_WorkGroupID.y;
-    if (q0 >= pc.seq_q || h >= pc.n_heads) return;
+    uint q0     = gl_WorkGroupID.x * Q_PER_BLK;
+    uint gqa    = pc.n_heads / pc.n_kv_heads;
+    uint g_grps = (G_PACK == 1u) ? gqa : (gqa >> G_SHIFT);
+    uint kv_h   = (G_PACK == 1u) ? (gl_WorkGroupID.y / gqa) : (gl_WorkGroupID.y / g_grps);
+    uint hg     = (G_PACK == 1u) ? (gl_WorkGroupID.y % gqa) : (gl_WorkGroupID.y % g_grps);
+    uint h_base = kv_h * gqa + ((G_PACK == 1u) ? hg : (hg << G_SHIFT));
+    if (q0 >= pc.seq_q || kv_h >= pc.n_kv_heads) return;
 
-    uint kv_h      = h / (pc.n_heads / pc.n_kv_heads);
     uint h_words_k = kv_head_words(K_DT, HD);
     uint h_words_v = kv_head_words(V_DT, HD);
 
     // 1. Quantize Q[BR][HD] -> packed word-aligned s_Q[BR * HD_U32] (+ s_Q_lo when HI_PREC_Q)
     for (uint r = warp; r < BR; r += WG_Y) {
-        uint tq = q0 + r;
-        if (tq < pc.seq_q) {
+        uint tq = q0 + (r >> G_SHIFT);
+        uint h  = h_base + (r & G_MASK);
+        if (tq < pc.seq_q && h < pc.n_heads) {
             uint q_base = (tq * pc.n_heads + h) * HD;
 #if SI_VK_HI_PREC_Q
             float am = 0.0;
@@ -264,14 +276,14 @@ void main() {
                 }
             }
 #else
-            if (BLK32) {
-                for (uint b32 = 0u; b32 < SC_BLKS; ++b32) {
+            if (K_BLK32) {
+                for (uint b32 = 0u; b32 < K_SC_BLKS; ++b32) {
                     uint d = (b32 << 5u) + lane;
                     float v = Q[q_base + d];
                     float am = subgroupMax(abs(v));
                     float qsc = am * (1.0 / 127.0);
                     float inv = (qsc > 0.0) ? (1.0 / qsc) : 0.0;
-                    if (lane == 0u) s_qblk[r * SC_BLKS + b32] = qsc;
+                    if (lane == 0u) s_qblk[r * K_SC_BLKS + b32] = qsc;
                     uint hb = uint(clamp(int(round(v * inv)), -127, 127)) & 0xFFu;
                     uint hpk = hb | (subgroupShuffle(hb, lane_base4 + 1u) << 8u)
                                   | (subgroupShuffle(hb, lane_base4 + 2u) << 16u)
@@ -290,7 +302,7 @@ void main() {
                     am = max(am, subgroupShuffleXor(am, 1u));
                     float qsc = am * (1.0 / 127.0);
                     float inv = (qsc > 0.0) ? (1.0 / qsc) : 0.0;
-                    if (r16 == 0u) s_qblk[r * SC_BLKS + b16] = qsc;
+                    if (r16 == 0u) s_qblk[r * K_SC_BLKS + b16] = qsc;
                     uint hb = uint(clamp(int(round(v * inv)), -127, 127)) & 0xFFu;
                     uint hpk = hb | (subgroupShuffle(hb, lane_base4 + 1u) << 8u)
                                   | (subgroupShuffle(hb, lane_base4 + 2u) << 16u)
@@ -304,7 +316,7 @@ void main() {
             if (lane == 0u) s_qsc[r] = 0.0;
             for (uint w = lane; w < HD_U32; w += 32u) { s_Q[r * HD_U32 + w] = 0u; s_Q_lo[r * HD_U32 + w] = 0u; }
 #else
-            if (lane < SC_BLKS) s_qblk[r * SC_BLKS + lane] = 0.0;
+            if (lane < K_SC_BLKS) s_qblk[r * K_SC_BLKS + lane] = 0.0;
             for (uint w = lane; w < HD_U32; w += 32u) s_Q[r * HD_U32 + w] = 0u;
 #endif
         }
@@ -312,15 +324,15 @@ void main() {
     if (tid < BR) { s_m[tid] = -3.402823466e+38; s_l[tid] = 0.0; }
     barrier();
 
-    uint q_last    = min(pc.seq_q - 1u, q0 + BR - 1u);
+    uint q_last    = min(pc.seq_q - 1u, q0 + Q_PER_BLK - 1u);
     uint wg_max_kv = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + q_last + 1u) : pc.seq_kv;
     uint q0_max    = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv;
     uint wg_min_kv = (pc.sliding_window > 0u && q0_max > pc.sliding_window) ? (q0_max - pc.sliding_window) : 0u;
 
-    uint warp_m = SPLIT_N ? (warp >> 1u) : warp;
-    uint warp_n = SPLIT_N ? (warp & 1u)  : 0u;
+    uint warp_m      = (SPLIT_D == 4u) ? (warp >> 2u) : ((SPLIT_D == 2u) ? (warp >> 1u) : warp);
+    uint warp_n      = (SPLIT_D == 4u) ? (warp & 3u)  : ((SPLIT_D == 2u) ? (warp & 1u)  : 0u);
     uint q_warp_base = warp_m * 16u;
-    uint nt_base     = SPLIT_N ? (warp_n * OTILES) : 0u;
+    uint nt_base     = warp_n * OTILES;
 
     float o_acc[OTILES][8];
     for (uint nt = 0u; nt < OTILES; ++nt) {
@@ -337,15 +349,15 @@ void main() {
     for (uint t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
         uint tile_n = min(32u, wg_max_kv - t0);
 
-        // 2a. Load K tile directly into word-aligned s_KV[32][HD_U32] + transposed s_kvblk[SC_BLKS][32]
-        uint total_b = 32u * SC_BLKS;
-        for (uint idx = tid; idx < total_b; idx += THREADS) {
-            uint kt = idx / SC_BLKS, blk = idx % SC_BLKS;
+        // 2a. Load K tile directly into word-aligned s_KV[32][HD_U32] + transposed s_kvblk[K_SC_BLKS][32]
+        uint total_kb = 32u * K_SC_BLKS;
+        for (uint idx = tid; idx < total_kb; idx += THREADS) {
+            uint kt = idx / K_SC_BLKS, blk = idx % K_SC_BLKS;
             if (kt < tile_n) {
                 unpack_blk_k(t0 + kt, kv_h, h_words_k, blk, kt);
             } else {
                 s_kvblk[blk * 32u + kt] = 0.0;
-                if (BLK32) {
+                if (K_BLK32) {
                     uint dst = kt * HD_U32 + (blk << 3u);
                     s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
                     s_KV[dst + 4u] = 0u; s_KV[dst + 5u] = 0u; s_KV[dst + 6u] = 0u; s_KV[dst + 7u] = 0u;
@@ -358,12 +370,12 @@ void main() {
         barrier();
 
         // 2b. Native INT8 Cooperative Matrix S = Q_i8 @ K_i8^T
-        if (!SPLIT_N) {
+        if (SPLIT_D == 1u) {
             float s0[8], s1[8];
             for (uint e = 0u; e < 8u; ++e) { s0[e] = 0.0; s1[e] = 0.0; }
-            for (uint blk = 0u; blk < SC_BLKS; ++blk) {
+            for (uint blk = 0u; blk < K_SC_BLKS; ++blk) {
                 coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC0, mC1;
-                if (BLK32) {
+                if (K_BLK32) {
                     uint dw = blk << 3u;
                     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQ0, mQ1;
                     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mK0a, mK0b, mK1a, mK1b;
@@ -404,7 +416,7 @@ void main() {
 #if SI_VK_HI_PREC_Q
                 {
                     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC0l, mC1l;
-                    if (BLK32) {
+                    if (K_BLK32) {
                         uint dw = blk << 3u;
                         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQl0, mQl1;
                         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mK0a, mK0b, mK1a, mK1b;
@@ -452,10 +464,13 @@ void main() {
         } else {
             float sh[8];
             for (uint e = 0u; e < 8u; ++e) sh[e] = 0.0;
-            uint k_off = warp_n * 16u;
-            for (uint blk = 0u; blk < SC_BLKS; ++blk) {
+            uint k_off    = (warp_n & 1u) * 16u;
+            uint d_half   = (SPLIT_D == 4u) ? (warp_n >> 1u) : 0u;
+            uint blk_beg  = (SPLIT_D == 4u) ? (d_half * (K_SC_BLKS >> 1u)) : 0u;
+            uint blk_end  = (SPLIT_D == 4u) ? (blk_beg + (K_SC_BLKS >> 1u)) : K_SC_BLKS;
+            for (uint blk = blk_beg; blk < blk_end; ++blk) {
                 coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC;
-                if (BLK32) {
+                if (K_BLK32) {
                     uint dw = blk << 3u;
                     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQ0, mQ1;
                     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mK0, mK1;
@@ -483,7 +498,7 @@ void main() {
 #if SI_VK_HI_PREC_Q
                 {
                     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mCl;
-                    if (BLK32) {
+                    if (K_BLK32) {
                         uint dw = blk << 3u;
                         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQl0, mQl1;
                         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mK0, mK1;
@@ -510,11 +525,28 @@ void main() {
                 }
 #endif
             }
-            for (uint e = 0u; e < 8u; ++e) {
-                uint sr = q_warp_base + 2u * e + hw;
-                s_S[sr * 32u + k_off + r16] = sh[e];
+            if (SPLIT_D == 4u) {
+                if (d_half == 0u) {
+                    for (uint e = 0u; e < 8u; ++e) {
+                        uint sr = q_warp_base + 2u * e + hw;
+                        s_S[sr * 32u + k_off + r16] = sh[e];
+                    }
+                }
+                barrier();
+                if (d_half == 1u) {
+                    for (uint e = 0u; e < 8u; ++e) {
+                        uint sr = q_warp_base + 2u * e + hw;
+                        s_S[sr * 32u + k_off + r16] += sh[e];
+                    }
+                }
+                barrier();
+            } else {
+                for (uint e = 0u; e < 8u; ++e) {
+                    uint sr = q_warp_base + 2u * e + hw;
+                    s_S[sr * 32u + k_off + r16] = sh[e];
+                }
+                barrier();
             }
-            barrier();
         }
 
         // 3. Exact FP32 Online Softmax -> store P[BR][32] back into s_S!
@@ -522,11 +554,12 @@ void main() {
         uint sm_r0 = warp * rows_per_w;
         for (uint i = 0u; i < rows_per_w; ++i) {
             uint r  = sm_r0 + i;
-            uint tq = q0 + r;
+            uint tq = q0 + (r >> G_SHIFT);
+            uint h  = h_base + (r & G_MASK);
             uint tk = t0 + lane;
             uint my_max = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + tq + 1u) : pc.seq_kv;
             uint my_min = (pc.sliding_window > 0u && my_max > pc.sliding_window) ? (my_max - pc.sliding_window) : 0u;
-            bool is_active = (tq < pc.seq_q) && (lane < tile_n) && (tk >= my_min) && (tk < my_max);
+            bool is_active = (tq < pc.seq_q) && (h < pc.n_heads) && (lane < tile_n) && (tk >= my_min) && (tk < my_max);
             float score = -3.402823466e+38;
             if (is_active) {
                 score = s_S[r * 32u + lane] * scale_l2;
@@ -553,11 +586,12 @@ void main() {
         barrier();
 
         // 4. Load V directly into transposed word-aligned s_KV[HD][8] via 4-lane subgroupShuffle!
-        for (uint idx = tid; idx < total_b; idx += THREADS) {
+        uint total_vb = 32u * V_SC_BLKS;
+        for (uint idx = tid; idx < total_vb; idx += THREADS) {
             uint kt_sub = idx & 3u;
             uint rem    = idx >> 2u;
-            uint blk    = rem % SC_BLKS;
-            uint kt_grp = rem / SC_BLKS;
+            uint blk    = rem % V_SC_BLKS;
+            uint kt_grp = rem / V_SC_BLKS;
             uint kt     = (kt_grp << 2u) | kt_sub;
             unpack_blk_v_vt(t0 + kt, kt < tile_n, kv_h, h_words_v, blk, kt, kt_grp, kt_sub, lane_base4);
         }
@@ -570,13 +604,12 @@ void main() {
         }
 
         // 5. Native INT8 Cooperative Matrix (uint8 * int8 -> int32): O += P_u8 @ V_i8!
-        //    Load s_S[pr][k_half..k_half+15] ONCE into registers before the nt loop, and pack word-aligned s_P_u8!
         uint k_half = hw * 16u;
         uint pr = q_warp_base + r16;
         float p_row_loc[16];
         for (uint k = 0u; k < 16u; ++k) p_row_loc[k] = s_S[pr * 32u + k_half + k];
 
-        if (BLK32) {
+        if (V_BLK32) {
             for (uint nt = 0u; nt < OTILES; nt += 2u) {
                 uint b16_0 = nt_base + nt;
                 uint blk   = b16_0 >> 1u;
@@ -668,8 +701,9 @@ void main() {
     // 6. Normalize and store O[BR][HD]
     for (uint e = 0u; e < 8u; ++e) {
         uint r  = q_warp_base + 2u * e + hw;
-        uint tq = q0 + r;
-        if (tq < pc.seq_q) {
+        uint tq = q0 + (r >> G_SHIFT);
+        uint h  = h_base + (r & G_MASK);
+        if (tq < pc.seq_q && h < pc.n_heads) {
             float lv = s_l[r];
             float inv_l = (lv > 0.0) ? (1.0 / lv) : 0.0;
             uint o_base = (tq * pc.n_heads + h) * HD;

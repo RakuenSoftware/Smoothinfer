@@ -625,7 +625,7 @@ private:
 
     StatusOr<const PipelineBundle*> get_or_create_moe_dn_grp_dp4a_pipe(uint32_t d_dt);
     StatusOr<const PipelineBundle*> get_or_create_attn_dp4a_pipe(uint32_t hd, uint32_t kv_dt, bool gt8);
-    StatusOr<const PipelineBundle*> get_or_create_attn_wmma_i8_pipe(uint32_t hd, uint32_t kv_dt, bool hi_prec);
+    StatusOr<const PipelineBundle*> get_or_create_attn_wmma_i8_pipe(uint32_t hd, uint32_t kv_dt, bool hi_prec, uint32_t g_pack = 1u);
     bool has_moe_nvfp4_ = false;
     bool has_moe_nvfp4_wmma_ = false;
     bool has_moe_quant_ = false;

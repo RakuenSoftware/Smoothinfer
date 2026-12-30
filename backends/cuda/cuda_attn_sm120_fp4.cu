@@ -251,14 +251,14 @@ __device__ __forceinline__ void fa2_transpose_p4_lanes(
 
 template <uint32_t HD, uint32_t KV_DT, bool HI_PREC_Q>
 __host__ __device__ constexpr uint32_t sm120_fp4_d_warps() {
-    if constexpr (HD == 64u)        return 1u; // kBr=128, kNTiles=8  (2 CTAs/SM)
-    else if constexpr (HD == 128u)  return 1u; // kBr=128, kNTiles=16 (2 CTAs/SM for !HQ, max KV reuse)
-    else if constexpr (HD == 256u)  return (KV_DT == 9u && HI_PREC_Q) ? 2u : 1u; // kBr=64 fits 15-bit Q in 68 KB; kBr=128 fastest for !HQ!
-    else                            return 4u; // HD=512: kBr=32, kNTiles=16 (fits 15-bit Q in 98 KB)
+    if constexpr (HD == 64u)        return 1u; // kBr=128, kNTiles=8  (2 CTAs/SM even w/ HI_PREC_Q!)
+    else if constexpr (HD == 128u)  return 1u; // kBr=128, kNTiles=16 (2 CTAs/SM via s_K/s_VT union!)
+    else if constexpr (HD == 256u)  return 1u; // kBr=128, kNTiles=32 (fits 15-bit Q in 93 KB via s_K/s_VT union!)
+    else                            return 4u; // HD=512: kBr=32, kNTiles=16 (fits 15-bit Q in 80 KB)
 }
 
-template <uint32_t HD, uint32_t KV_DT, bool SPLIT_K = false, bool HI_PREC_Q = false, bool DUAL_P = false>
-__global__ void __launch_bounds__(256, (HD <= 128u && !HI_PREC_Q) ? 2 : 1)
+template <uint32_t HD, uint32_t KV_DT, bool SPLIT_K = false, bool HI_PREC_Q = false, int P_LEVELS = 2>
+__global__ void __launch_bounds__(256, (HD <= 128u) ? 2 : 1)
 k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                                   const uint32_t* __restrict__ V, float* __restrict__ O,
                                   uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
@@ -357,10 +357,12 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
     constexpr std::size_t kKBytes = (KV_DT == 9u)
         ? (static_cast<std::size_t>(kBc) * kLdmB)
         : (static_cast<std::size_t>(kBc) * kFp4LdmW * sizeof(uint32_t));
-    // Dead s_K smem is reused for cross-D-warp QK reduction (16384 B covers kDWarps=2/4/8 with 0 bank conflicts)
+    // For HD >= 128, alias s_VT_fp4 with dead s_K (saves 4.6-18.4 KB smem -> unlocks 2 CTAs/SM @ HD=128 & kBr=128 @ HD=256!)
+    constexpr bool kAliasKV = (HD == 128u || HD == 256u);
     constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
-    // Align s_VT_fp4 to 16 bytes
-    constexpr std::size_t kVtOff = (kQBytes + kKRegionBytes + 15u) & ~std::size_t{15u};
+    constexpr std::size_t kVtOff = kAliasKV
+        ? ((kQBytes + 15u) & ~std::size_t{15u})
+        : ((kQBytes + kKRegionBytes + 15u) & ~std::size_t{15u});
 
     int8_t   (*s_Qi8)[kLdmB]        = reinterpret_cast<int8_t (*)[kLdmB]>(fa2_fp4_smem);
     int8_t   (*s_Qi8_lo)[kLdmB]     = reinterpret_cast<int8_t (*)[kLdmB]>(fa2_fp4_smem + (HI_PREC_Q ? (kBr * kLdmB) : 0u));
@@ -654,7 +656,7 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                 }
             }
 
-            // Load V scales s_vsc[b][kt0 + t] = g_t * ue4m3(s_{t,b})
+            // Load V scales s_vsc[b][kt0 + t] = g_t * ue4m3(s_{t,b}) (always independent of s_K)
             if (lane < kNBlk16) {
                 const uint32_t sc_w = lane >> 2u;
                 const uint32_t sc_sh = (lane & 3u) * 8u;
@@ -671,21 +673,23 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                 }
             }
 
-            // Load raw canonical NVFP4 V nibbles & transpose 8x8 -> s_VT_fp4[d][warp] (ZERO re-quantization!)
-            for (uint32_t dw_base = 0u; dw_base < kVDataW; dw_base += 32u) {
-                const uint32_t dw = dw_base + lane;
-                if (dw < kVDataW) {
-                    uint32_t r[8];
-                    #pragma unroll
-                    for (uint32_t t = 0u; t < 8u; ++t) {
-                        r[t] = ok[t] ? __ldg(V + vb[t] + 1u + kVScW + dw) : 0u;
-                    }
-                    uint32_t c[8];
-                    fa2_transpose_8x8_nibbles(r, c);
-                    const uint32_t d0 = dw << 3u;
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        s_VT_fp4[d0 + j][warp] = c[j];
+            // For non-aliased HD=64, load V nibbles overlapped with K (zero extra sync!)
+            if constexpr (!kAliasKV) {
+                for (uint32_t dw_base = 0u; dw_base < kVDataW; dw_base += 32u) {
+                    const uint32_t dw = dw_base + lane;
+                    if (dw < kVDataW) {
+                        uint32_t r[8];
+                        #pragma unroll
+                        for (uint32_t t = 0u; t < 8u; ++t) {
+                            r[t] = ok[t] ? __ldg(V + vb[t] + 1u + kVScW + dw) : 0u;
+                        }
+                        uint32_t c[8];
+                        fa2_transpose_8x8_nibbles(r, c);
+                        const uint32_t d0 = dw << 3u;
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            s_VT_fp4[d0 + j][warp] = c[j];
+                        }
                     }
                 }
             }
@@ -1002,19 +1006,52 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
         fa2_transpose_p4_lanes(sf_acc[4][2], sf_acc[4][3], sf_acc[5][2], sf_acc[5][3],
                                sf_acc[6][2], sf_acc[6][3], sf_acc[7][2], sf_acc[7][3], tig, p1_hi);
 
+        // For aliased HD>=128, s_K is now dead -> load raw canonical V nibbles into s_VT_fp4 (reusing s_K smem!)
+        if constexpr (kAliasKV) {
+            __syncthreads();
+            const uint32_t kt0 = warp * 8u;
+            uint32_t vb[8];
+            bool ok[8];
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                const uint32_t tk = t0 + kt0 + t;
+                ok[t] = (tk < loop_max);
+                vb[t] = (tk * n_kv_heads + kv_h) * h_words_v;
+            }
+            for (uint32_t dw_base = 0u; dw_base < kVDataW; dw_base += 32u) {
+                const uint32_t dw = dw_base + lane;
+                if (dw < kVDataW) {
+                    uint32_t r[8];
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 8u; ++t) {
+                        r[t] = ok[t] ? __ldg(V + vb[t] + 1u + kVScW + dw) : 0u;
+                    }
+                    uint32_t c[8];
+                    fa2_transpose_8x8_nibbles(r, c);
+                    const uint32_t d0 = dw << 3u;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        s_VT_fp4[d0 + j][warp] = c[j];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
         // 6. Native SM120 FP4 Tensor Core PV (OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X)!
         //    Raw canonical V nibbles (sfb = 1.0 = 0x38383838u); exact per-block V scale folded into P!
         constexpr uint32_t kUnitSfb = 0x38383838u; // 4 x UE4M3(1.0)
         const uint32_t v_lo_off = tig << 3u;
         const uint32_t v_hi_off = 32u + (tig << 3u);
 
-        // Peak-4.0 E2M1 + micro-block-exact Dual-P with shared outer scale (outer_sc * 0.125f):
-        // Since |x - dq| <= 0.50, s_res = q * (2 * e_max) <= q <= 448.0f -> ZERO 2nd row_max / outer_sc,
-        // full peak-4.0 precision per 16-token micro-block, AND shared d00..d13 accumulator (0 extra r00..r13 regs)!
+        // Peak-4.0 E2M1 + fast zero-overhead shared-sfa 8x residual Dual-P (P_LEVELS=2) and Triple-P (P_LEVELS=3):
+        // Because |x - dq| <= 0.50 on [-4, 4], 8*(x - dq) fits [-4, 4] with the EXACT SAME sfa_row ->
+        // ZERO extra shfl_xor_sync, ZERO extra e4m3x2, ZERO extra __frcp_rn, ZERO sfa_row_res regs!
         auto quant_row_x09 = [&](const float u_lo[8], const float u_hi[8],
                                  uint32_t& a_lo, uint32_t& a_hi,
-                                 uint32_t& a_lo_res, uint32_t& a_hi_res,
-                                 uint32_t& sfa_row, uint32_t& sfa_row_res,
+                                 uint32_t& a_lo1, uint32_t& a_hi1,
+                                 uint32_t& a_lo2, uint32_t& a_hi2,
+                                 uint32_t& sfa_row,
                                  float& outer_sc) {
             float m_lo = 0.0f, m_hi = 0.0f;
             #pragma unroll
@@ -1039,58 +1076,35 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
 
             const float qmul_lo = (q_lo > 0.0f) ? (4.0f * inv_row * __frcp_rn(q_lo)) : 0.0f;
             const float qmul_hi = (q_hi > 0.0f) ? (4.0f * inv_row * __frcp_rn(q_hi)) : 0.0f;
-            if constexpr (!DUAL_P) {
+            if constexpr (P_LEVELS == 1) {
                 a_lo = fa2_pack8_e2m1(u_lo[0]*qmul_lo, u_lo[1]*qmul_lo, u_lo[2]*qmul_lo, u_lo[3]*qmul_lo,
                                       u_lo[4]*qmul_lo, u_lo[5]*qmul_lo, u_lo[6]*qmul_lo, u_lo[7]*qmul_lo);
                 a_hi = fa2_pack8_e2m1(u_hi[0]*qmul_hi, u_hi[1]*qmul_hi, u_hi[2]*qmul_hi, u_hi[3]*qmul_hi,
                                       u_hi[4]*qmul_hi, u_hi[5]*qmul_hi, u_hi[6]*qmul_hi, u_hi[7]*qmul_hi);
             } else {
-                float e_lo[8], e_hi[8];
-                float em_lo = 0.0f, em_hi = 0.0f;
-                {
+                auto quant_half = [&](const float u[8], float qmul, uint32_t& p0, uint32_t& p1, uint32_t& p2) {
                     float x[8], dq[8];
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) x[i] = u_lo[i] * qmul_lo;
-                    a_lo = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
-                    fa2_unpack8_e2m1(a_lo, dq);
+                    for (int i = 0; i < 8; ++i) x[i] = u[i] * qmul;
+                    p0 = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+                    fa2_unpack8_e2m1(p0, dq);
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        e_lo[i] = x[i] - dq[i];
-                        em_lo = fmaxf(em_lo, fabsf(e_lo[i]));
+                    for (int i = 0; i < 8; ++i) x[i] = fmaf(dq[i], -8.0f, x[i] * 8.0f);
+                    p1 = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+                    if constexpr (P_LEVELS >= 3) {
+                        fa2_unpack8_e2m1(p1, dq);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) x[i] = fmaf(dq[i], -8.0f, x[i] * 8.0f);
+                        p2 = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
                     }
-                }
-                {
-                    float x[8], dq[8];
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) x[i] = u_hi[i] * qmul_hi;
-                    a_hi = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
-                    fa2_unpack8_e2m1(a_hi, dq);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        e_hi[i] = x[i] - dq[i];
-                        em_hi = fmaxf(em_hi, fabsf(e_hi[i]));
-                    }
-                }
-                em_lo = fmaxf(em_lo, __shfl_xor_sync(0xFFFFFFFFu, em_lo, 1));
-                em_hi = fmaxf(em_hi, __shfl_xor_sync(0xFFFFFFFFu, em_hi, 1));
-                uint32_t br_lo = 0u, br_hi = 0u;
-                float qr_lo = 0.0f, qr_hi = 0.0f;
-                fa2_pack2_ue4m3_decode(q_lo * (2.0f * em_lo), q_hi * (2.0f * em_hi), br_lo, br_hi, qr_lo, qr_hi);
-                const float rmul_lo = (qr_lo > 0.0f) ? (8.0f * q_lo * __frcp_rn(qr_lo)) : 0.0f;
-                const float rmul_hi = (qr_hi > 0.0f) ? (8.0f * q_hi * __frcp_rn(qr_hi)) : 0.0f;
-                a_lo_res = fa2_pack8_e2m1(
-                    e_lo[0]*rmul_lo, e_lo[1]*rmul_lo, e_lo[2]*rmul_lo, e_lo[3]*rmul_lo,
-                    e_lo[4]*rmul_lo, e_lo[5]*rmul_lo, e_lo[6]*rmul_lo, e_lo[7]*rmul_lo);
-                a_hi_res = fa2_pack8_e2m1(
-                    e_hi[0]*rmul_hi, e_hi[1]*rmul_hi, e_hi[2]*rmul_hi, e_hi[3]*rmul_hi,
-                    e_hi[4]*rmul_hi, e_hi[5]*rmul_hi, e_hi[6]*rmul_hi, e_hi[7]*rmul_hi);
-                const uint32_t spr_me = br_lo | (br_hi << 16u);
-                const uint32_t spr_ot = __shfl_xor_sync(0xFFFFFFFFu, spr_me, 2);
-                sfa_row_res = (tig < 2u) ? (spr_me | (spr_ot << 8u)) : (spr_ot | (spr_me << 8u));
+                };
+                quant_half(u_lo, qmul_lo, a_lo, a_lo1, a_lo2);
+                quant_half(u_hi, qmul_hi, a_hi, a_hi1, a_hi2);
             }
         };
 
-        #pragma unroll
+        constexpr int kPvUnroll = (HD == 128u || HD == 256u) ? 1 : 8;
+        #pragma unroll kPvUnroll
         for (uint32_t bi = 0u; bi < kBPerWarp; ++bi) {
             const uint32_t b_blk = b_base + bi;
             // Coalesced broadcast LDS.128 of 16 V scales for block b_blk
@@ -1100,23 +1114,24 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             const float4 vh1 = *reinterpret_cast<const float4*>(&s_vsc[b_blk][v_hi_off + 4u]);
 
             uint32_t a0, a1, a2, a3, sfa_r0, sfa_r1;
-            uint32_t a0l = 0u, a1l = 0u, a2l = 0u, a3l = 0u, sfa_r0l = 0u, sfa_r1l = 0u;
+            uint32_t a0l = 0u, a1l = 0u, a2l = 0u, a3l = 0u;
+            uint32_t a0t = 0u, a1t = 0u, a2t = 0u, a3t = 0u;
             float out_sc0, out_sc1;
 
-            // Register-recycled row quantization: quantize r0 -> release 16 float regs -> quantize r1!
+            // Register-recycled row quantization: quantize r0 -> release temp regs -> quantize r1!
             {
                 const float u_lo[8] = {p0_lo[0]*vl0.x, p0_lo[1]*vl0.y, p0_lo[2]*vl0.z, p0_lo[3]*vl0.w,
                                        p0_lo[4]*vl1.x, p0_lo[5]*vl1.y, p0_lo[6]*vl1.z, p0_lo[7]*vl1.w};
                 const float u_hi[8] = {p0_hi[0]*vh0.x, p0_hi[1]*vh0.y, p0_hi[2]*vh0.z, p0_hi[3]*vh0.w,
                                        p0_hi[4]*vh1.x, p0_hi[5]*vh1.y, p0_hi[6]*vh1.z, p0_hi[7]*vh1.w};
-                quant_row_x09(u_lo, u_hi, a0, a2, a0l, a2l, sfa_r0, sfa_r0l, out_sc0);
+                quant_row_x09(u_lo, u_hi, a0, a2, a0l, a2l, a0t, a2t, sfa_r0, out_sc0);
             }
             {
                 const float u_lo[8] = {p1_lo[0]*vl0.x, p1_lo[1]*vl0.y, p1_lo[2]*vl0.z, p1_lo[3]*vl0.w,
                                        p1_lo[4]*vl1.x, p1_lo[5]*vl1.y, p1_lo[6]*vl1.z, p1_lo[7]*vl1.w};
                 const float u_hi[8] = {p1_hi[0]*vh0.x, p1_hi[1]*vh0.y, p1_hi[2]*vh0.z, p1_hi[3]*vh0.w,
                                        p1_hi[4]*vh1.x, p1_hi[5]*vh1.y, p1_hi[6]*vh1.z, p1_hi[7]*vh1.w};
-                quant_row_x09(u_lo, u_hi, a1, a3, a1l, a3l, sfa_r1, sfa_r1l, out_sc1);
+                quant_row_x09(u_lo, u_hi, a1, a3, a1l, a3l, a1t, a3t, sfa_r1, out_sc1);
             }
             const uint32_t sfa = (tig & 1u) ? sfa_r1 : sfa_r0;
 
@@ -1130,14 +1145,18 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             const uint32_t b10 = s_VT_fp4[dc1][tig];
             const uint32_t b11 = s_VT_fp4[dc1][4u + tig];
 
-            // Accumulate residual pass FIRST (d = 0.125 * P_res*V), then primary pass (d += P_hi*V):
-            // saves 8 accumulator registers AND 8 FMA instructions!
+            // Reverse Horner accumulation: (((P2*V)*0.125 + P1*V)*0.125 + P0*V) in the SAME 8 registers & SAME sfa!
             float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
             float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
-            if constexpr (DUAL_P) {
-                const uint32_t sfa_res = (tig & 1u) ? sfa_r1l : sfa_r0l;
-                fa2_mma_m16n8k64_e2m1(d00, d01, d02, d03, a0l, a1l, a2l, a3l, b00, b01, sfa_res, kUnitSfb);
-                fa2_mma_m16n8k64_e2m1(d10, d11, d12, d13, a0l, a1l, a2l, a3l, b10, b11, sfa_res, kUnitSfb);
+            if constexpr (P_LEVELS >= 3) {
+                fa2_mma_m16n8k64_e2m1(d00, d01, d02, d03, a0t, a1t, a2t, a3t, b00, b01, sfa, kUnitSfb);
+                fa2_mma_m16n8k64_e2m1(d10, d11, d12, d13, a0t, a1t, a2t, a3t, b10, b11, sfa, kUnitSfb);
+                d00 *= 0.125f; d01 *= 0.125f; d02 *= 0.125f; d03 *= 0.125f;
+                d10 *= 0.125f; d11 *= 0.125f; d12 *= 0.125f; d13 *= 0.125f;
+            }
+            if constexpr (P_LEVELS >= 2) {
+                fa2_mma_m16n8k64_e2m1(d00, d01, d02, d03, a0l, a1l, a2l, a3l, b00, b01, sfa, kUnitSfb);
+                fa2_mma_m16n8k64_e2m1(d10, d11, d12, d13, a0l, a1l, a2l, a3l, b10, b11, sfa, kUnitSfb);
                 d00 *= 0.125f; d01 *= 0.125f; d02 *= 0.125f; d03 *= 0.125f;
                 d10 *= 0.125f; d11 *= 0.125f; d12 *= 0.125f; d13 *= 0.125f;
             }
@@ -1235,9 +1254,16 @@ constexpr std::size_t sm120_fp4_dyn_smem() {
     constexpr std::size_t kKBytes = (DT_V == 9u)
         ? (static_cast<std::size_t>(64u) * (HD_V + 16u))
         : (static_cast<std::size_t>(64u) * ((HD_V >> 3u) + 1u) * sizeof(uint32_t));
+    constexpr bool kAliasKV = (HD_V == 128u || HD_V == 256u);
     constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
-    constexpr std::size_t kVtOff = (kQBytes + kKRegionBytes + 15u) & ~std::size_t{15u};
-    return kVtOff + static_cast<std::size_t>(HD_V) * 9u * sizeof(uint32_t);
+    constexpr std::size_t kVtBytes = static_cast<std::size_t>(HD_V) * 9u * sizeof(uint32_t);
+    if constexpr (kAliasKV) {
+        const std::size_t off = (kQBytes + 15u) & ~std::size_t{15u};
+        return off + ((kKRegionBytes > kVtBytes) ? kKRegionBytes : kVtBytes);
+    } else {
+        constexpr std::size_t kVtOff = (kQBytes + kKRegionBytes + 15u) & ~std::size_t{15u};
+        return kVtOff + kVtBytes;
+    }
 }
 } // namespace
 
@@ -1247,28 +1273,34 @@ void launch_fa2_sm120_fp4(
     uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads, uint32_t n_kv_heads,
     uint32_t pos_offset, float scale, uint32_t causal, uint32_t sliding_window,
     float logit_softcap, uint32_t head_dim, uint32_t kv_dt, uint32_t g_pack,
-    bool split_k, bool hi_prec_q, bool dual_p,
+    bool split_k, bool hi_prec_q, int p_levels,
     uint32_t num_splits, float* partial_o, float* partial_ml, const uint32_t* pos_ptr) {
 
-    auto launch_one = [&]<uint32_t HD_V, uint32_t DT_V, bool SK, bool HQ, bool DP>() {
+    auto launch_one = [&]<uint32_t HD_V, uint32_t DT_V, bool SK, bool HQ, int PL>() {
         constexpr std::size_t kDynSmem = sm120_fp4_dyn_smem<HD_V, DT_V, HQ>();
         static bool s_attr_set = false;
         if constexpr (kDynSmem > 32768u) {
             if (!s_attr_set) {
-                cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_sm120_fp4<HD_V, DT_V, SK, HQ, DP>,
+                cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_sm120_fp4<HD_V, DT_V, SK, HQ, PL>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      static_cast<int>(kDynSmem));
                 s_attr_set = true;
             }
         }
-        si::gpu::k_attention_prefill_fa2_sm120_fp4<HD_V, DT_V, SK, HQ, DP><<<grd, 256u, kDynSmem, stream>>>(
+        si::gpu::k_attention_prefill_fa2_sm120_fp4<HD_V, DT_V, SK, HQ, PL><<<grd, 256u, kDynSmem, stream>>>(
             q, k, v, out, seq_q, seq_kv, n_heads, n_kv_heads, pos_offset, scale, causal,
             sliding_window, logit_softcap, g_pack, num_splits, partial_o, partial_ml, pos_ptr);
     };
 
     auto disp_dp = [&]<uint32_t HD_V, uint32_t DT_V, bool SK, bool HQ>() {
-        if (dual_p) launch_one.template operator()<HD_V, DT_V, SK, HQ, true>();
-        else        launch_one.template operator()<HD_V, DT_V, SK, HQ, false>();
+        if constexpr (!SK) {
+            if      (p_levels >= 3) launch_one.template operator()<HD_V, DT_V, SK, HQ, 3>();
+            else if (p_levels == 1) launch_one.template operator()<HD_V, DT_V, SK, HQ, 1>();
+            else                    launch_one.template operator()<HD_V, DT_V, SK, HQ, 2>();
+        } else {
+            if (p_levels == 1) launch_one.template operator()<HD_V, DT_V, SK, HQ, 1>();
+            else               launch_one.template operator()<HD_V, DT_V, SK, HQ, 2>();
+        }
     };
 
     auto disp_hq = [&]<uint32_t HD_V, uint32_t DT_V, bool SK>() {
