@@ -171,6 +171,7 @@ __device__ __forceinline__ void fa2_unpack8_e2m1(uint32_t pk, float out[8]) {
 #endif
 }
 
+
 __device__ __forceinline__ void fa2_pack2_ue4m3_decode(
     float s_lo, float s_hi,
     uint32_t& b_lo, uint32_t& b_hi,
@@ -286,7 +287,8 @@ __host__ __device__ constexpr uint32_t sm120_fp4_d_warps() {
     if constexpr (HD == 64u)        return 1u; // kBr=128, kNTiles=8  (zero spills, 2 CTAs/SM!)
     else if constexpr (HD == 128u)  return 2u; // kBr=64,  kNTiles=8  (eliminates 304B spills, 2 CTAs/SM, no K/V alias!)
     else if constexpr (HD == 256u)  return 4u; // kBr=32,  kNTiles=8  (eliminates 544B spills, 2 CTAs/SM for dt=5/9!)
-    else                            return 4u; // HD=512: kBr=32, kNTiles=16 (zero spills, 1 CTA/SM)
+    else if constexpr (KV_DT == 10u) return 8u; // HD=512 FP16 K: kBr=16, kNTiles=8 (91.7 KB SMEM <= 99 KB, native OMMA.SF!)
+    else                            return 4u; // HD=512 dt=5/9: kBr=32, kNTiles=16 (zero spills, 1 CTA/SM)
 }
 
 template <uint32_t HD, uint32_t KV_DT, bool SPLIT_K = false, bool HI_PREC_Q = false, int P_LEVELS = 2>
@@ -395,7 +397,7 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             ? (static_cast<std::size_t>(kBc) * kLdmB)
             : (static_cast<std::size_t>(kBc) * kFp4LdmW * sizeof(uint32_t)));
     // Only alias s_VT_fp4 onto dead s_K when FP16 K @ HD==256 needs the extra 9 KB; HD=64/128/256(dt=5,9) overlap K+V!
-    constexpr bool kAliasKV = (HD == 256u && KV_DT == 10u);
+    constexpr bool kAliasKV = ((HD == 256u || HD == 512u) && KV_DT == 10u);
     constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
     constexpr std::size_t kVtOff = kAliasKV
         ? ((kQBytes + 15u) & ~std::size_t{15u})
@@ -1303,18 +1305,18 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
         // Peak-4.0 E2M1 + fast zero-overhead shared-sfa 8x residual Dual-P (P_LEVELS=2) and Triple-P (P_LEVELS=3):
         // Because |x - dq| <= 0.50 on [-4, 4], 8*(x - dq) fits [-4, 4] with the EXACT SAME sfa_row ->
         // ZERO extra shfl_xor_sync, ZERO extra e4m3x2, ZERO extra __frcp_rn, ZERO sfa_row_res regs!
-        auto quant_row_x09 = [&](const float u_lo[8], const float u_hi[8],
+        auto quant_row_x09 = [&](const float p_lo[8], const float p_hi[8],
+                                 const float4& vl0, const float4& vl1,
+                                 const float4& vh0, const float4& vh1,
                                  uint32_t& a_lo, uint32_t& a_hi,
                                  uint32_t& a_lo1, uint32_t& a_hi1,
                                  uint32_t& a_lo2, uint32_t& a_hi2,
                                  uint32_t& sfa_row,
                                  float& outer_sc) {
-            float m_lo = 0.0f, m_hi = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                m_lo = fmaxf(m_lo, u_lo[i]);
-                m_hi = fmaxf(m_hi, u_hi[i]);
-            }
+            float m_lo = fmaxf(fmaxf(fmaxf(p_lo[0]*vl0.x, p_lo[1]*vl0.y), fmaxf(p_lo[2]*vl0.z, p_lo[3]*vl0.w)),
+                               fmaxf(fmaxf(p_lo[4]*vl1.x, p_lo[5]*vl1.y), fmaxf(p_lo[6]*vl1.z, p_lo[7]*vl1.w)));
+            float m_hi = fmaxf(fmaxf(fmaxf(p_hi[0]*vh0.x, p_hi[1]*vh0.y), fmaxf(p_hi[2]*vh0.z, p_hi[3]*vh0.w)),
+                               fmaxf(fmaxf(p_hi[4]*vh1.x, p_hi[5]*vh1.y), fmaxf(p_hi[6]*vh1.z, p_hi[7]*vh1.w)));
             m_lo = fmaxf(m_lo, __shfl_xor_sync(0xFFFFFFFFu, m_lo, 1));
             m_hi = fmaxf(m_hi, __shfl_xor_sync(0xFFFFFFFFu, m_hi, 1));
             float row_max = fmaxf(m_lo, m_hi);
@@ -1332,17 +1334,15 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
 
             const float qmul_lo = (q_lo > 0.0f) ? (4.0f * inv_row * sm120_rcp_approx(q_lo)) : 0.0f;
             const float qmul_hi = (q_hi > 0.0f) ? (4.0f * inv_row * sm120_rcp_approx(q_hi)) : 0.0f;
-            if constexpr (P_LEVELS == 1) {
-                a_lo = fa2_pack8_e2m1(u_lo[0]*qmul_lo, u_lo[1]*qmul_lo, u_lo[2]*qmul_lo, u_lo[3]*qmul_lo,
-                                      u_lo[4]*qmul_lo, u_lo[5]*qmul_lo, u_lo[6]*qmul_lo, u_lo[7]*qmul_lo);
-                a_hi = fa2_pack8_e2m1(u_hi[0]*qmul_hi, u_hi[1]*qmul_hi, u_hi[2]*qmul_hi, u_hi[3]*qmul_hi,
-                                      u_hi[4]*qmul_hi, u_hi[5]*qmul_hi, u_hi[6]*qmul_hi, u_hi[7]*qmul_hi);
-            } else {
-                auto quant_half = [&](const float u[8], float qmul, uint32_t& p0, uint32_t& p1, uint32_t& p2) {
-                    float x[8], dq[8];
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) x[i] = u[i] * qmul;
-                    p0 = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+            auto quant_half = [&](const float pv[8], const float4& v0, const float4& v1,
+                                  float qmul, uint32_t& p0, uint32_t& p1, uint32_t& p2) {
+                float x[8] = {
+                    pv[0]*(v0.x*qmul), pv[1]*(v0.y*qmul), pv[2]*(v0.z*qmul), pv[3]*(v0.w*qmul),
+                    pv[4]*(v1.x*qmul), pv[5]*(v1.y*qmul), pv[6]*(v1.z*qmul), pv[7]*(v1.w*qmul)
+                };
+                p0 = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+                if constexpr (P_LEVELS >= 2) {
+                    float dq[8];
                     fa2_unpack8_e2m1(p0, dq);
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) x[i] = fmaf(dq[i], -8.0f, x[i] * 8.0f);
@@ -1353,17 +1353,16 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
                         for (int i = 0; i < 8; ++i) x[i] = fmaf(dq[i], -8.0f, x[i] * 8.0f);
                         p2 = fa2_pack8_e2m1(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
                     }
-                };
-                quant_half(u_lo, qmul_lo, a_lo, a_lo1, a_lo2);
-                quant_half(u_hi, qmul_hi, a_hi, a_hi1, a_hi2);
-            }
+                }
+            };
+            quant_half(p_lo, vl0, vl1, qmul_lo, a_lo, a_lo1, a_lo2);
+            quant_half(p_hi, vh0, vh1, qmul_hi, a_hi, a_hi1, a_hi2);
         };
 
         constexpr int kPvUnroll = 8;
         #pragma unroll kPvUnroll
         for (uint32_t bi = 0u; bi < kBPerWarp; ++bi) {
             const uint32_t b_blk = b_base + bi;
-            // Coalesced broadcast LDS.128 of 16 V scales for block b_blk
             const float4 vl0 = *reinterpret_cast<const float4*>(&s_vsc[b_blk][v_lo_off]);
             const float4 vl1 = *reinterpret_cast<const float4*>(&s_vsc[b_blk][v_lo_off + 4u]);
             const float4 vh0 = *reinterpret_cast<const float4*>(&s_vsc[b_blk][v_hi_off]);
@@ -1374,21 +1373,8 @@ k_attention_prefill_fa2_sm120_fp4(const float* __restrict__ Q, const uint32_t* _
             uint32_t a0t = 0u, a1t = 0u, a2t = 0u, a3t = 0u;
             float out_sc0, out_sc1;
 
-            // Register-recycled row quantization: quantize r0 -> release temp regs -> quantize r1!
-            {
-                const float u_lo[8] = {p0_lo[0]*vl0.x, p0_lo[1]*vl0.y, p0_lo[2]*vl0.z, p0_lo[3]*vl0.w,
-                                       p0_lo[4]*vl1.x, p0_lo[5]*vl1.y, p0_lo[6]*vl1.z, p0_lo[7]*vl1.w};
-                const float u_hi[8] = {p0_hi[0]*vh0.x, p0_hi[1]*vh0.y, p0_hi[2]*vh0.z, p0_hi[3]*vh0.w,
-                                       p0_hi[4]*vh1.x, p0_hi[5]*vh1.y, p0_hi[6]*vh1.z, p0_hi[7]*vh1.w};
-                quant_row_x09(u_lo, u_hi, a0, a2, a0l, a2l, a0t, a2t, sfa_r0, out_sc0);
-            }
-            {
-                const float u_lo[8] = {p1_lo[0]*vl0.x, p1_lo[1]*vl0.y, p1_lo[2]*vl0.z, p1_lo[3]*vl0.w,
-                                       p1_lo[4]*vl1.x, p1_lo[5]*vl1.y, p1_lo[6]*vl1.z, p1_lo[7]*vl1.w};
-                const float u_hi[8] = {p1_hi[0]*vh0.x, p1_hi[1]*vh0.y, p1_hi[2]*vh0.z, p1_hi[3]*vh0.w,
-                                       p1_hi[4]*vh1.x, p1_hi[5]*vh1.y, p1_hi[6]*vh1.z, p1_hi[7]*vh1.w};
-                quant_row_x09(u_lo, u_hi, a1, a3, a1l, a3l, a1t, a3t, sfa_r1, out_sc1);
-            }
+            quant_row_x09(p0_lo, p0_hi, vl0, vl1, vh0, vh1, a0, a2, a0l, a2l, a0t, a2t, sfa_r0, out_sc0);
+            quant_row_x09(p1_lo, p1_hi, vl0, vl1, vh0, vh1, a1, a3, a1l, a3l, a1t, a3t, sfa_r1, out_sc1);
             const uint32_t sfa = (tig & 1u) ? sfa_r1 : sfa_r0;
 
             // Load raw canonical V nibbles for the 2 N-tiles (16 channels) belonging to block b_blk
@@ -1535,7 +1521,7 @@ constexpr std::size_t sm120_fp4_dyn_smem() {
         : ((DT_V == 9u)
             ? (static_cast<std::size_t>(64u) * (HD_V + 16u))
             : (static_cast<std::size_t>(64u) * ((HD_V >> 3u) + 1u) * sizeof(uint32_t)));
-    constexpr bool kAliasKV = (HD_V == 256u && DT_V == 10u);
+    constexpr bool kAliasKV = ((HD_V == 256u || HD_V == 512u) && DT_V == 10u);
     constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
     constexpr std::size_t kVtBytes = static_cast<std::size_t>(HD_V) * 9u * sizeof(uint32_t);
     if constexpr (kAliasKV) {
@@ -1577,14 +1563,9 @@ void launch_fa2_sm120_fp4(
     };
 
     auto disp_dp = [&]<uint32_t HD_V, uint32_t DT_V, bool SK, bool HQ>() {
-        if constexpr (!SK) {
-            if      (p_levels >= 3) launch_one.template operator()<HD_V, DT_V, SK, HQ, 3>();
-            else if (p_levels == 1) launch_one.template operator()<HD_V, DT_V, SK, HQ, 1>();
-            else                    launch_one.template operator()<HD_V, DT_V, SK, HQ, 2>();
-        } else {
-            if (p_levels == 1) launch_one.template operator()<HD_V, DT_V, SK, HQ, 1>();
-            else               launch_one.template operator()<HD_V, DT_V, SK, HQ, 2>();
-        }
+        if      (p_levels >= 3) launch_one.template operator()<HD_V, DT_V, SK, HQ, 3>();
+        else if (p_levels == 1) launch_one.template operator()<HD_V, DT_V, SK, HQ, 1>();
+        else                    launch_one.template operator()<HD_V, DT_V, SK, HQ, 2>();
     };
 
     auto disp_hq = [&]<uint32_t HD_V, uint32_t DT_V, bool SK>() {
@@ -1603,10 +1584,8 @@ void launch_fa2_sm120_fp4(
 
     auto disp_dt = [&]<uint32_t HD_V>() {
         if (kv_dt == 10u) {
-            if constexpr (HD_V <= 256u) {
-                if (split_k) disp_dp.template operator()<HD_V, 10u, true, false>();
-                else         disp_dp.template operator()<HD_V, 10u, false, false>();
-            }
+            if (split_k) disp_dp.template operator()<HD_V, 10u, true, false>();
+            else         disp_dp.template operator()<HD_V, 10u, false, false>();
         } else if (kv_dt == 9u) {
             disp_sk.template operator()<HD_V, 9u>();
         } else {

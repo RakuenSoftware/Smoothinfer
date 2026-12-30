@@ -31,10 +31,11 @@ inline int sm120_fp4_attn_mode() {
 }
 
 inline uint32_t sm120_fp4_br(uint32_t hd, uint32_t dt, bool hq) {
-    (void)dt; (void)hq;
-    if (hd == 64u)  return 128u; // kDWarps=1
-    if (hd == 128u) return 64u;  // kDWarps=2 (zero spills, 2 CTAs/SM!)
-    return 32u;                  // kDWarps=4 for HD=256/512
+    (void)hq;
+    if (hd == 64u)  return 128u;               // kDWarps=1
+    if (hd == 128u) return 64u;                // kDWarps=2 (2 CTAs/SM!)
+    if (hd == 512u && dt == 10u) return 16u;   // kDWarps=8 (91.7 KB SMEM <= 99 KB, native OMMA.SF!)
+    return 32u;                                // kDWarps=4 for HD=256 and HD=512(dt=5/9)
 }
 
 inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
@@ -53,7 +54,7 @@ inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
             : (static_cast<std::size_t>(64u) * ((hd >> 3u) + 1u) * sizeof(uint32_t)));
     const std::size_t k_reg_b = (d_warps > 1u && k_b < 16384u) ? std::size_t{16384u} : k_b;
     const std::size_t vt_b = static_cast<std::size_t>(hd) * 9u * sizeof(uint32_t);
-    const bool alias_kv = (hd == 256u && dt == 10u);
+    const bool alias_kv = ((hd == 256u || hd == 512u) && dt == 10u);
     const std::size_t dyn_b = alias_kv
         ? (((q_b + 15u) & ~std::size_t{15u}) + std::max(k_reg_b, vt_b))
         : (((q_b + k_reg_b + 15u) & ~std::size_t{15u}) + vt_b);
@@ -268,7 +269,7 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     if (disable_splitk_fa2_i8 || !has_tensor_cores_ || !has_int8_mma_ ||
         fa2_i8_smem > max_optin_smem_ || p.seq_q < 8u || p.seq_q > 16u ||
         !(kv_dt == 2u || ((kv_dt >= 5u && kv_dt <= 9u) && !disable_nvfp4_fa2_sk) || allow_qs4_sk) ||
-        !(p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) ||
+        !(p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || (allow_qs4_sk && p.head_dim == 512u)) ||
         (p.n_heads % p.n_kv_heads != 0u)) {
         return false;
     }
@@ -446,10 +447,10 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
             else if (kv_dt == 1u) launch_gqa.template operator()<HD_V, 1u>();
             else                  launch_gqa.template operator()<HD_V, 0u>();
         };
-        const bool use_hd64_direct = (p.head_dim == 64u) && (kv_dt == 9u || kv_dt == 5u) &&
+        const bool use_hd64_direct = (p.head_dim == 64u) && (kv_dt == 9u || kv_dt == 5u || kv_dt == 10u) &&
             (gqa == 1u || gqa == 2u || gqa == 4u || gqa == 8u);
         if (use_hd64_direct) {
-            const bool hq64 = (scale > 0.25f);
+            const bool hq64 = (kv_dt != 10u) && (scale > 0.25f);
             auto go64 = [&]<uint32_t DT_V, uint32_t GN>() {
                 if (hq64) {
                     si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(128u), stream_->handle(),
@@ -481,8 +482,9 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
                 else if (gqa == 2u) go64.template operator()<DT_V, 2u>();
                 else                go64.template operator()<DT_V, 1u>();
             };
-            if (kv_dt == 9u) go64_gqa.template operator()<9u>();
-            else             go64_gqa.template operator()<5u>();
+            if      (kv_dt == 10u) go64_gqa.template operator()<10u>();
+            else if (kv_dt == 9u)  go64_gqa.template operator()<9u>();
+            else                   go64_gqa.template operator()<5u>();
         } else if (p.head_dim == 512u) {
             dispatch_dt.template operator()<512u>();
         } else {
@@ -522,7 +524,11 @@ bool CudaDevice::try_attention_prefill_hd512(const Buffer& q, const Buffer& k, c
                                              Buffer& out, const AttentionParams& p,
                                              float scale, uint32_t kv_dt, Status& out_st) {
     constexpr std::size_t kDynSmem512 = 2u * 32u * (512u + 8u) * sizeof(half);
-    if (!has_int8_mma_ || kDynSmem512 > max_optin_smem_ || p.seq_q < 8u || p.head_dim != 512u ||
+    const bool defer_qs4_512_to_sm120 = (kv_dt == 10u) && has_fp4_mma_ &&
+        (sm120_fp4_attn_mode() != 0) &&
+        (sm120_fp4_total_smem(512u, 10u, false) <= max_optin_smem_);
+    if (defer_qs4_512_to_sm120 ||
+        !has_int8_mma_ || kDynSmem512 > max_optin_smem_ || p.seq_q < 8u || p.head_dim != 512u ||
         !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 10u) ||
         p.n_kv_heads == 0u || (p.n_heads % p.n_kv_heads != 0u)) {
         return false;
@@ -593,9 +599,9 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
     // 0b. Blackwell SM120/SM121 Native FP4 Tensor Core Hybrid FA2 (OMMA.SF.16864.UE4M3.4X — ZERO NVFP4 V conversion!):
     {
         const int fp4_mode = sm120_fp4_attn_mode();
-        const bool eligible_dt = (kv_dt == 9u || kv_dt == 5u || (kv_dt == 10u && p.head_dim <= 256u));
+        const bool eligible_dt = (kv_dt == 9u || kv_dt == 5u || kv_dt == 10u);
         const bool auto_sm120_fp4 = (fp4_mode < 0) &&
-            ((kv_dt == 10u && p.head_dim <= 256u) ||
+            (kv_dt == 10u ||
              kv_dt == 9u ||
              (kv_dt == 5u && scale <= 0.25f));
         const bool want_sm120_fp4 = has_fp4_mma_ && eligible_dt &&

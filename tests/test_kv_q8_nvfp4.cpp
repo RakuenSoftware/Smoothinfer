@@ -466,7 +466,7 @@ int main() {
             std::memcpy((*cq)->host_ptr(), q_in.data(), q_in.size() * 4u);
             si::AttentionParams ap{
                 .seq_q = cs.sq, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkv,
-                .head_dim = hd, .pos_offset = (cs.sq == 1u) ? (seq_kv - 1u) : 0u,
+                .head_dim = hd, .pos_offset = (cs.sq == 1u) ? (seq_kv - 1u) : ((cs.sq == 12u) ? (seq_kv - 12u) : 0u),
                 .scale = cs.scale, .causal = true, .kv_dtype = si::KVDType::Q8_NVFP4,
             };
             check(cpu->op_attention(cpu->default_stream(), **cq, **ck_dst, **cv_dst, **co, ap).is_ok(), "cpu attn q8-nvfp4");
@@ -872,7 +872,7 @@ int main() {
         std::mt19937 rng8(8888u);
         std::normal_distribution<float> nd8(0.0f, 0.7f);
         for (uint32_t hd : {64u, 128u, 256u, 512u}) {
-            const uint32_t nh = 8u, nkv = 2u, seq_kv = 96u;
+            const uint32_t nh = 8u, nkv = 2u, seq_kv = 160u;
             const std::size_t k_str = si::kv_k_head_stride_bytes(si::KVDType::F16_NVFP4, hd);
             const std::size_t v_str = si::kv_v_head_stride_bytes(si::KVDType::F16_NVFP4, hd);
             std::vector<float> k_src(seq_kv * nkv * hd), v_src(seq_kv * nkv * hd);
@@ -965,11 +965,12 @@ int main() {
                     std::vector<float> got_o(q_in.size());
                     check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "M8 d2h o");
                     const float diff = max_abs_diff(ref_o, got_o);
-                    if (cs.sq == 1u || cs.sq == 65u || cs.scale > 0.5f) {
+                    if (cs.sq == 1u || cs.sq == 12u || cs.sq == 65u || cs.scale > 0.5f) {
                         std::printf("  [M8]    %-9s HD=%-3u %-14s max_diff=%.6f\n",
                                     gpu->info().id.c_str(), hd, cs.tag, diff);
                     }
-                    const float tol = (cs.sq == 1u) ? 0.001f : ((cs.scale > 0.5f) ? 0.025f : 0.015f);
+                    // mq12 (pos_offset=148, eff_span=160) exercises Split-K multi-Q SM120 OMMA.SF: 0.008f rejects Dual-P!
+                    const float tol = (cs.sq == 1u) ? 0.001f : ((cs.sq == 12u) ? 0.008f : ((cs.scale > 0.5f) ? 0.025f : 0.015f));
                     if (diff > tol) {
                         std::fprintf(stderr, "  [M8 MISMATCH] %s HD=%u %s diff=%.6f > %.6f\n",
                                      gpu->info().id.c_str(), hd, cs.tag, diff, tol);
