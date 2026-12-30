@@ -6,6 +6,17 @@
 namespace si::cuda {
 
 namespace {
+inline uint32_t nvfp4_kv_soar_mode() {
+    static const uint32_t m = []() -> uint32_t {
+        const char* v = std::getenv("SI_KV_NVFP4_SOAR");
+        if (!v || !*v) return 0u;
+        if (v[0] == '1') return 1u; // SOAR-LS v2 on NVFP4 V only
+        if (v[0] == '2') return 2u; // SOAR-LS v2 on NVFP4 K + V
+        return 0u;
+    }();
+    return m;
+}
+
 inline int sm120_fp4_attn_mode() {
     static const int mode = []() -> int {
         const char* v = std::getenv("SI_CUDA_FA2_SM120_FP4_MODE");
@@ -112,7 +123,7 @@ Status CudaDevice::op_qk_norm_rope_kv_store(Stream&, Buffer& q,
         static_cast<uint32_t*>(k_dst.native_handle()),
         static_cast<uint32_t*>(v_dst.native_handle()),
         p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags,
-        p.rope_dim, dt, capturing_graph_ ? d_pos_ : nullptr);
+        p.rope_dim, dt | ((dt == 5u) ? (nvfp4_kv_soar_mode() << 8u) : 0u), capturing_graph_ ? d_pos_ : nullptr);
     return check_launch();
 }
 
@@ -126,7 +137,7 @@ Status CudaDevice::op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src
         static_cast<const float*>(v_src.native_handle()),
         static_cast<uint32_t*>(k_dst.native_handle()),
         static_cast<uint32_t*>(v_dst.native_handle()),
-        p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype),
+        p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype) | ((p.kv_dtype == KVDType::NVFP4) ? (nvfp4_kv_soar_mode() << 8u) : 0u),
         capturing_graph_ ? d_pos_ : nullptr);
     return check_launch();
 }
