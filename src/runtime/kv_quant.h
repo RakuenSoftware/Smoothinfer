@@ -59,6 +59,8 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
 // 16-element block and selects the lower block MSE at zero extra storage bits.
 void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                                uint32_t n_heads, uint32_t head_dim) noexcept;
+void kv_encode_nvfp4_heads_plain(const float* src, uint8_t* dst,
+                                 uint32_t n_heads, uint32_t head_dim) noexcept;
 
 // Independent K/V encoders & decoders (support mixed KVDType::Q8_NVFP4 where K=I8, V=NVFP4+X05).
 void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,

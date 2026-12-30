@@ -5,6 +5,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -208,36 +209,14 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
         return;
     }
     if (dt == KVDType::NVFP4) {
-        const uint32_t n_blks = (head_dim + 15u) >> 4u;
-        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
-        for (uint32_t h = 0; h < n_heads; ++h) {
-            const float* sp = src + static_cast<std::size_t>(h) * head_dim;
-            uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
-            std::memset(dp, 0, stride);
-
-            float head_amax = 0.0f;
-            for (uint32_t d = 0; d < head_dim; ++d) head_amax = std::max(head_amax, std::fabs(sp[d]));
-            const float head_scale = (head_amax > 0.0f) ? (head_amax / (6.0f * 448.0f)) : 0.0f;
-            std::memcpy(dp, &head_scale, sizeof(float));
-            if (head_scale == 0.0f) continue;
-
-            uint8_t* sc_p  = dp + 4;
-            uint8_t* dat_p = dp + 4 + sc_bytes;
-            const float inv_head_6 = 1.0f / (6.0f * head_scale);
-            for (uint32_t b = 0; b < n_blks; ++b) {
-                const uint32_t d0 = b << 4u;
-                const uint32_t d1 = std::min(d0 + 16u, head_dim);
-                float blk_amax = 0.0f;
-                for (uint32_t d = d0; d < d1; ++d) blk_amax = std::max(blk_amax, std::fabs(sp[d]));
-                const uint8_t sc_fp8 = f32_to_fp8_e4m3_pos(blk_amax * inv_head_6);
-                sc_p[b] = sc_fp8;
-                const float eff_s = head_scale * fp8_e4m3_pos_to_f32(sc_fp8);
-                const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
-                for (uint32_t d = d0; d < d1; ++d) {
-                    const uint32_t nib = f32_to_fp4_e2m1(sp[d] * inv_s);
-                    dat_p[d >> 1u] |= static_cast<uint8_t>((nib & 0x0Fu) << ((d & 1u) * 4u));
-                }
-            }
+        static const bool use_soar = []() -> bool {
+            const char* v = std::getenv("SI_KV_NVFP4_SOAR");
+            return !(v && v[0] == '0');
+        }();
+        if (use_soar) {
+            kv_encode_nvfp4_heads_x05(src, dst, n_heads, head_dim);
+        } else {
+            kv_encode_nvfp4_heads_plain(src, dst, n_heads, head_dim);
         }
         return;
     }
@@ -527,6 +506,42 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
     }
 }
 
+
+void kv_encode_nvfp4_heads_plain(const float* src, uint8_t* dst,
+                                 uint32_t n_heads, uint32_t head_dim) noexcept {
+    const std::size_t stride = kv_head_stride_bytes(KVDType::NVFP4, head_dim);
+    const uint32_t n_blks = (head_dim + 15u) >> 4u;
+    const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+        std::memset(dp, 0, stride);
+
+        float head_amax = 0.0f;
+        for (uint32_t d = 0; d < head_dim; ++d) head_amax = std::max(head_amax, std::fabs(sp[d]));
+        const float head_scale = (head_amax > 0.0f) ? (head_amax / (6.0f * 448.0f)) : 0.0f;
+        std::memcpy(dp, &head_scale, sizeof(float));
+        if (head_scale == 0.0f) continue;
+
+        uint8_t* sc_p  = dp + 4;
+        uint8_t* dat_p = dp + 4 + sc_bytes;
+        const float inv_head_6 = 1.0f / (6.0f * head_scale);
+        for (uint32_t b = 0; b < n_blks; ++b) {
+            const uint32_t d0 = b << 4u;
+            const uint32_t d1 = std::min(d0 + 16u, head_dim);
+            float blk_amax = 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) blk_amax = std::max(blk_amax, std::fabs(sp[d]));
+            const uint8_t sc_fp8 = f32_to_fp8_e4m3_pos(blk_amax * inv_head_6);
+            sc_p[b] = sc_fp8;
+            const float eff_s = head_scale * fp8_e4m3_pos_to_f32(sc_fp8);
+            const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint32_t nib = f32_to_fp4_e2m1(sp[d] * inv_s);
+                dat_p[d >> 1u] |= static_cast<uint8_t>((nib & 0x0Fu) << ((d & 1u) * 4u));
+            }
+        }
+    }
+}
 
 void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                                uint32_t n_heads, uint32_t head_dim) noexcept {

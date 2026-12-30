@@ -50,6 +50,15 @@ inline uint32_t nvfp4_gemm_act_mode() noexcept {
     return mode;
 }
 
+inline bool nvfp4_allow_lossy_ggml_dequant() noexcept {
+    static const bool allow = env_flag_enabled("SI_CUDA_ALLOW_LOSSY_GGML_NVFP4");
+    return allow;
+}
+
+inline bool is_native_nvfp4_weight_dtype(DType dt) noexcept {
+    return dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
+}
+
 inline uint32_t nvfp4_gemm_act_max_levels() noexcept {
     const uint32_t m = nvfp4_gemm_act_mode();
     return (m == 4u) ? 3u : m;
@@ -303,10 +312,14 @@ __device__ __forceinline__ void nvfp4_quantize_16_multi(const float v[16], uint8
     }
     (void)sf_plane_bytes;
 
-    // L=3 uses peak-4.0 so |rem - dq| <= 0.50 -> 8*(rem - dq) fits [-4, 4] with the SAME sf_u8!
+    // L=3 uses peak-4.0 with ceiling guard so sc_eff >= sc_raw -> |rem| <= 4.0 and 8*(rem - dq) never saturates E2M1!
     const float sc_raw = amax * 0.25f;
-    const uint8_t sf_u8 = si::gpu::nvfp4_f32_to_ue4m3(sc_raw);
-    const float sc_eff  = si::gpu::nvfp4_ue4m3_to_f32(sf_u8);
+    uint8_t sf_u8 = si::gpu::nvfp4_f32_to_ue4m3(sc_raw);
+    float sc_eff  = si::gpu::nvfp4_ue4m3_to_f32(sf_u8);
+    if (sf_u8 < 0x7Eu && sc_eff < sc_raw) {
+        ++sf_u8;
+        sc_eff = si::gpu::nvfp4_ue4m3_to_f32(sf_u8);
+    }
     const float inv_sc  = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
     sf_dst[si::gpu::nvfp4_sf_swizzle_idx(row, k_sf, k_sf_pad)] = sf_u8;
 
@@ -1456,6 +1469,7 @@ bool CudaDevice::try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer
                                         const GemmParams& p, Status& out_st) {
     // Blackwell sm_120+ Native NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) cublasLtMatmul path.
     if (nvfp4_lt_disabled() || !cublaslt_ || !has_fp4_tc_ || !p.trans_b || capturing_graph_ ||
+        !(is_native_nvfp4_weight_dtype(p.b_dtype) || nvfp4_allow_lossy_ggml_dequant()) ||
         !si::gpu::can_dequant_to_nvfp4(p.b_dtype) ||
         !(p.M >= 64u || (p.M >= 32u && (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT))) ||
         p.N < 256u || (p.K & 63u) != 0u) {
@@ -1917,6 +1931,7 @@ Status CudaDevice::op_silu_mul_gemm(Stream&, const Buffer& gate, const Buffer& u
     const bool is_planar = (down_dt == DType::NVFP4 && pm.active && pm.N == N && pm.K == K &&
                             nvfp4_lt_eligible(M, N, K));
     const bool is_dequant = !is_planar && !capturing_graph_ &&
+                            (is_native_nvfp4_weight_dtype(down_dt) || nvfp4_allow_lossy_ggml_dequant()) &&
                             si::gpu::can_dequant_to_nvfp4(down_dt) &&
                             (M >= 64u || (M >= 32u && (down_dt == DType::NVFP4 || down_dt == DType::NVFP4_SPLIT))) &&
                             N >= 256u;
@@ -2239,6 +2254,7 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
                         bool a_already_nvfp4,
                         uint32_t c_row_stride) {
     if (nvfp4_lt_disabled() || !cublaslt_ || !has_fp4_tc_ || capturing_graph_ ||
+        !(is_native_nvfp4_weight_dtype(b_dtype) || nvfp4_allow_lossy_ggml_dequant()) ||
         M < 64u || N < 256u || (K & 63u) != 0u) {
         return false;
     }

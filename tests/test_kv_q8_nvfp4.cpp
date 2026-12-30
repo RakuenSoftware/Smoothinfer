@@ -212,7 +212,7 @@ int main() {
         }
         std::vector<uint8_t> k_enc(k128), v_std(v128), v_x05(v128);
         si::kv_encode_k_heads(si::KVDType::Q8_NVFP4, vec.data(), k_enc.data(), 1u, 128u);
-        si::kv_encode_heads(si::KVDType::NVFP4, vec.data(), v_std.data(), 1u, 128u);
+        si::kv_encode_nvfp4_heads_plain(vec.data(), v_std.data(), 1u, 128u);
         si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, vec.data(), v_x05.data(), 1u, 128u);
         std::vector<float> dec_std(128u), dec_x05(128u);
         si::kv_decode_v_head(si::KVDType::Q8_NVFP4, v_std.data(), dec_std.data(), 128u, false);

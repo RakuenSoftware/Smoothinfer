@@ -782,7 +782,7 @@ public:
         q_.parallel_for(sycl::range<2>(total_heads, 2), [=](sycl::id<2> id) {
             const uint32_t gh = static_cast<uint32_t>(id[0]);
             const uint32_t is_v = static_cast<uint32_t>(id[1]);
-            const bool use_x05 = ((kv_dt == 9u || kv_dt == 10u) && is_v != 0u);
+            const bool use_x05 = (kv_dt == 5u) || ((kv_dt == 9u || kv_dt == 10u) && is_v != 0u);
             const uint32_t eff_dt = (kv_dt == 9u) ? (is_v ? 5u : 9u) : ((kv_dt == 10u) ? (is_v ? 5u : 1u) : kv_dt);
             const uint32_t stride_w = kv_stride_words_xpu(eff_dt, hd);
             const uint32_t t = gh / n_kvh;

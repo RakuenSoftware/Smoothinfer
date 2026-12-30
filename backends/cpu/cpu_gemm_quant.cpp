@@ -1723,16 +1723,30 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     const auto* g_bytes = static_cast<const uint8_t*>(w_gate);
     const auto* u_bytes = static_cast<const uint8_t*>(w_up);
 
+    const bool use_dual_15b =
+        ((gate_dt == DType::NVFP4 || gate_dt == DType::NVFP4_SPLIT) ||
+         (up_dt   == DType::NVFP4 || up_dt   == DType::NVFP4_SPLIT)) && cpu_nvfp4_hi_prec_enabled();
+
     // Fused M=2..8 4x4 Q8_1 VNNI Gate+Up+SiLU/GeGLU (1 Q8_1 quantize, 1 barrier, zero intermediate DRAM traffic!).
     const bool allow_m_4x4 = (M >= 2u) && ((M <= 3u) || (features.simd == SimdLevel::Avx2Fma && M <= 8u));
     if (allow_m_4x4 && is_q8_1_4x4_dtype(gate_dt, H) && is_q8_1_4x4_dtype(up_dt, H)) {
         const uint32_t nb_q8 = H >> 5;
+        const uint32_t eff_M = use_dual_15b ? (M * 2u) : M;
         thread_local std::vector<BlockQ8_1> a_q8;
-        const std::size_t need_q8 = static_cast<std::size_t>(M) * nb_q8;
+        const std::size_t need_q8 = static_cast<std::size_t>(eff_M) * nb_q8;
         if (a_q8.size() < need_q8) a_q8.resize(need_q8);
-        for (uint32_t i = 0u; i < M; ++i) {
-            quantize_row_q8_1(x + static_cast<std::size_t>(i) * H,
-                              a_q8.data() + static_cast<std::size_t>(i) * nb_q8, H);
+        if (use_dual_15b) {
+            for (uint32_t i = 0u; i < M; ++i) {
+                quantize_row_q8_1_dual_15bit(
+                    x + static_cast<std::size_t>(i) * H,
+                    a_q8.data() + static_cast<std::size_t>(2u * i + 0u) * nb_q8,
+                    a_q8.data() + static_cast<std::size_t>(2u * i + 1u) * nb_q8, H);
+            }
+        } else {
+            for (uint32_t i = 0u; i < M; ++i) {
+                quantize_row_q8_1(x + static_cast<std::size_t>(i) * H,
+                                  a_q8.data() + static_cast<std::size_t>(i) * nb_q8, H);
+            }
         }
         const BlockQ8_1* const a_q8_ptr = a_q8.data();
         const std::size_t n_groups = (FF + 3u) >> 2;
@@ -1749,8 +1763,8 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
                                         g_bytes + (j + 2) * g_row_bytes, g_bytes + (j + 3) * g_row_bytes};
                 const uint8_t* ur[4] = {u_bytes + (j + 0) * u_row_bytes, u_bytes + (j + 1) * u_row_bytes,
                                         u_bytes + (j + 2) * u_row_bytes, u_bytes + (j + 3) * u_row_bytes};
-                for (uint32_t i0 = 0u; i0 < M; i0 += 4u) {
-                    const uint32_t mc = std::min<uint32_t>(4u, M - i0);
+                for (uint32_t i0 = 0u; i0 < eff_M; i0 += 4u) {
+                    const uint32_t mc = std::min<uint32_t>(4u, eff_M - i0);
                     const BlockQ8_1* a_ptrs[4] = {
                         a_q8_ptr + static_cast<std::size_t>(i0 + 0u) * nb_q8,
                         a_q8_ptr + static_cast<std::size_t>(i0 + (mc > 1u ? 1u : 0u)) * nb_q8,
@@ -1760,18 +1774,41 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
                     float gd[4][4], ud[4][4];
                     vec_dot_q8_1_4x4_dispatch(gate_dt, a_ptrs, mc, gr[0], gr[1], gr[2], gr[3], H, gd);
                     vec_dot_q8_1_4x4_dispatch(up_dt,   a_ptrs, mc, ur[0], ur[1], ur[2], ur[3], H, ud);
-                    for (uint32_t m = 0u; m < mc; ++m) {
-                        float* dst = act + static_cast<std::size_t>(i0 + m) * FF + j;
-                        for (int r = 0; r < 4; ++r) dst[r] = activate_gate_mul(gd[m][r], ud[m][r], gelu);
+                    if (use_dual_15b) {
+                        const uint32_t tok0 = i0 >> 1u;
+                        const uint32_t tc = mc >> 1u;
+                        for (uint32_t m = 0u; m < tc; ++m) {
+                            float* dst = act + static_cast<std::size_t>(tok0 + m) * FF + j;
+                            for (int r = 0; r < 4; ++r) {
+                                dst[r] = activate_gate_mul(gd[2u * m][r] + gd[2u * m + 1u][r],
+                                                           ud[2u * m][r] + ud[2u * m + 1u][r], gelu);
+                            }
+                        }
+                    } else {
+                        for (uint32_t m = 0u; m < mc; ++m) {
+                            float* dst = act + static_cast<std::size_t>(i0 + m) * FF + j;
+                            for (int r = 0; r < 4; ++r) dst[r] = activate_gate_mul(gd[m][r], ud[m][r], gelu);
+                        }
                     }
                 }
             }
             for (; j < ne; ++j) {
                 for (uint32_t i = 0u; i < M; ++i) {
-                    const BlockQ8_1* aq = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
                     float gv = 0.0f, uv = 0.0f;
-                    (void)vec_dot_q8_1_quant_simd(gate_dt, aq, g_bytes + j * g_row_bytes, H, gv);
-                    (void)vec_dot_q8_1_quant_simd(up_dt,   aq, u_bytes + j * u_row_bytes, H, uv);
+                    if (use_dual_15b) {
+                        const BlockQ8_1* a_hi = a_q8_ptr + static_cast<std::size_t>(2u * i + 0u) * nb_q8;
+                        const BlockQ8_1* a_lo = a_q8_ptr + static_cast<std::size_t>(2u * i + 1u) * nb_q8;
+                        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+                        (void)vec_dot_q8_1_quant_simd(gate_dt, a_hi, g_bytes + j * g_row_bytes, H, g0);
+                        (void)vec_dot_q8_1_quant_simd(gate_dt, a_lo, g_bytes + j * g_row_bytes, H, g1);
+                        (void)vec_dot_q8_1_quant_simd(up_dt,   a_hi, u_bytes + j * u_row_bytes, H, u0);
+                        (void)vec_dot_q8_1_quant_simd(up_dt,   a_lo, u_bytes + j * u_row_bytes, H, u1);
+                        gv = g0 + g1; uv = u0 + u1;
+                    } else {
+                        const BlockQ8_1* aq = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
+                        (void)vec_dot_q8_1_quant_simd(gate_dt, aq, g_bytes + j * g_row_bytes, H, gv);
+                        (void)vec_dot_q8_1_quant_simd(up_dt,   aq, u_bytes + j * u_row_bytes, H, uv);
+                    }
                     act[static_cast<std::size_t>(i) * FF + j] = activate_gate_mul(gv, uv, gelu);
                 }
             }
@@ -1785,15 +1822,22 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool use_f32x4 = !use_q8 && is_f32_x4_dt(gate_dt) && is_f32_x4_dt(up_dt);
     if (M != 1u || (!use_q8 && !use_f32x4)) return false;
 
+    const uint32_t nb_q8 = H >> 5;
     const BlockQ8_1* a_q8_ptr = nullptr;
     thread_local std::vector<BlockQ8_1> a_q8;
     if (use_q8) {
-        const uint32_t nb_q8 = H >> 5;
-        if (a_q8.size() < nb_q8) a_q8.resize(nb_q8);
-        quantize_row_q8_1(x, a_q8.data(), H);
+        const std::size_t need_q8 = static_cast<std::size_t>(use_dual_15b ? 2u : 1u) * nb_q8;
+        if (a_q8.size() < need_q8) a_q8.resize(need_q8);
+        if (use_dual_15b) {
+            quantize_row_q8_1_dual_15bit(x, a_q8.data(), a_q8.data() + nb_q8, H);
+        } else {
+            quantize_row_q8_1(x, a_q8.data(), H);
+        }
         a_q8_ptr = a_q8.data();
     }
 
+    const bool dual_g_4x4 = use_dual_15b && is_q8_1_4x4_dtype(gate_dt, H);
+    const bool dual_u_4x4 = use_dual_15b && is_q8_1_4x4_dtype(up_dt, H);
     const std::size_t n_groups = (FF + 3u) >> 2;
     pool.parallel_for(n_groups, [&](std::size_t gb, std::size_t ge) {
         const std::size_t nb = gb << 2;
@@ -1807,7 +1851,41 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
                 __builtin_prefetch(u_bytes + (j + 5) * u_row_bytes, 0, 1);
             }
             float gd[4], ud[4];
-            if (use_q8) {
+            if (use_q8 && use_dual_15b) {
+                const BlockQ8_1* a2[4] = {a_q8_ptr, a_q8_ptr + nb_q8, a_q8_ptr, a_q8_ptr};
+                if (dual_g_4x4) {
+                    float d2[4][4];
+                    vec_dot_q8_1_4x4_dispatch(gate_dt, a2, 2u,
+                        g_bytes + (j + 0) * g_row_bytes, g_bytes + (j + 1) * g_row_bytes,
+                        g_bytes + (j + 2) * g_row_bytes, g_bytes + (j + 3) * g_row_bytes, H, d2);
+                    for (int r = 0; r < 4; ++r) gd[r] = d2[0][r] + d2[1][r];
+                } else {
+                    float g0[4], g1[4];
+                    (void)vec_dot_q8_1_quant_x4_simd(gate_dt, a_q8_ptr,
+                        g_bytes + (j + 0) * g_row_bytes, g_bytes + (j + 1) * g_row_bytes,
+                        g_bytes + (j + 2) * g_row_bytes, g_bytes + (j + 3) * g_row_bytes, H, g0);
+                    (void)vec_dot_q8_1_quant_x4_simd(gate_dt, a_q8_ptr + nb_q8,
+                        g_bytes + (j + 0) * g_row_bytes, g_bytes + (j + 1) * g_row_bytes,
+                        g_bytes + (j + 2) * g_row_bytes, g_bytes + (j + 3) * g_row_bytes, H, g1);
+                    for (int r = 0; r < 4; ++r) gd[r] = g0[r] + g1[r];
+                }
+                if (dual_u_4x4) {
+                    float d2[4][4];
+                    vec_dot_q8_1_4x4_dispatch(up_dt, a2, 2u,
+                        u_bytes + (j + 0) * u_row_bytes, u_bytes + (j + 1) * u_row_bytes,
+                        u_bytes + (j + 2) * u_row_bytes, u_bytes + (j + 3) * u_row_bytes, H, d2);
+                    for (int r = 0; r < 4; ++r) ud[r] = d2[0][r] + d2[1][r];
+                } else {
+                    float u0[4], u1[4];
+                    (void)vec_dot_q8_1_quant_x4_simd(up_dt, a_q8_ptr,
+                        u_bytes + (j + 0) * u_row_bytes, u_bytes + (j + 1) * u_row_bytes,
+                        u_bytes + (j + 2) * u_row_bytes, u_bytes + (j + 3) * u_row_bytes, H, u0);
+                    (void)vec_dot_q8_1_quant_x4_simd(up_dt, a_q8_ptr + nb_q8,
+                        u_bytes + (j + 0) * u_row_bytes, u_bytes + (j + 1) * u_row_bytes,
+                        u_bytes + (j + 2) * u_row_bytes, u_bytes + (j + 3) * u_row_bytes, H, u1);
+                    for (int r = 0; r < 4; ++r) ud[r] = u0[r] + u1[r];
+                }
+            } else if (use_q8) {
                 (void)vec_dot_q8_1_quant_x4_simd(
                     gate_dt, a_q8_ptr,
                     g_bytes + (j + 0) * g_row_bytes, g_bytes + (j + 1) * g_row_bytes,
@@ -1830,7 +1908,14 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
         }
         for (; j < ne; ++j) {
             float gv = 0.0f, uv = 0.0f;
-            if (use_q8) {
+            if (use_q8 && use_dual_15b) {
+                float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+                (void)vec_dot_q8_1_quant_simd(gate_dt, a_q8_ptr,         g_bytes + j * g_row_bytes, H, g0);
+                (void)vec_dot_q8_1_quant_simd(gate_dt, a_q8_ptr + nb_q8, g_bytes + j * g_row_bytes, H, g1);
+                (void)vec_dot_q8_1_quant_simd(up_dt,   a_q8_ptr,         u_bytes + j * u_row_bytes, H, u0);
+                (void)vec_dot_q8_1_quant_simd(up_dt,   a_q8_ptr + nb_q8, u_bytes + j * u_row_bytes, H, u1);
+                gv = g0 + g1; uv = u0 + u1;
+            } else if (use_q8) {
                 (void)vec_dot_q8_1_quant_simd(gate_dt, a_q8_ptr, g_bytes + j * g_row_bytes, H, gv);
                 (void)vec_dot_q8_1_quant_simd(up_dt,   a_q8_ptr, u_bytes + j * u_row_bytes, H, uv);
             } else {
@@ -1919,16 +2004,31 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     const std::size_t gk = KV_dim >> 2;
     const std::size_t total_g = gq + gk + gk;
 
+    const bool use_dual_15b =
+        ((q_dt == DType::NVFP4 || q_dt == DType::NVFP4_SPLIT) ||
+         (k_dt == DType::NVFP4 || k_dt == DType::NVFP4_SPLIT) ||
+         (v_dt == DType::NVFP4 || v_dt == DType::NVFP4_SPLIT)) && cpu_nvfp4_hi_prec_enabled();
+
     // Fused M=2..8 4x4 Q8_1 VNNI QKV (1 Q8_1 quantize, 1 barrier instead of 3!).
     const bool allow_m_4x4 = (M >= 2u) && ((M <= 3u) || (features.simd == SimdLevel::Avx2Fma && M <= 8u));
     if (allow_m_4x4 && is_q8_1_4x4_dtype(q_dt, H) && is_q8_1_4x4_dtype(k_dt, H) && is_q8_1_4x4_dtype(v_dt, H)) {
         const uint32_t nb_q8 = H >> 5;
+        const uint32_t eff_M = use_dual_15b ? (M * 2u) : M;
         thread_local std::vector<BlockQ8_1> a_q8;
-        const std::size_t need_q8 = static_cast<std::size_t>(M) * nb_q8;
+        const std::size_t need_q8 = static_cast<std::size_t>(eff_M) * nb_q8;
         if (a_q8.size() < need_q8) a_q8.resize(need_q8);
-        for (uint32_t i = 0u; i < M; ++i) {
-            quantize_row_q8_1(x + static_cast<std::size_t>(i) * H,
-                              a_q8.data() + static_cast<std::size_t>(i) * nb_q8, H);
+        if (use_dual_15b) {
+            for (uint32_t i = 0u; i < M; ++i) {
+                quantize_row_q8_1_dual_15bit(
+                    x + static_cast<std::size_t>(i) * H,
+                    a_q8.data() + static_cast<std::size_t>(2u * i + 0u) * nb_q8,
+                    a_q8.data() + static_cast<std::size_t>(2u * i + 1u) * nb_q8, H);
+            }
+        } else {
+            for (uint32_t i = 0u; i < M; ++i) {
+                quantize_row_q8_1(x + static_cast<std::size_t>(i) * H,
+                                  a_q8.data() + static_cast<std::size_t>(i) * nb_q8, H);
+            }
         }
         const BlockQ8_1* const a_q8_ptr = a_q8.data();
         pool.parallel_for(total_g, [&](std::size_t gb, std::size_t ge) {
@@ -1945,8 +2045,8 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
                 const uint8_t* r1 = base + (j + 1) * rb;
                 const uint8_t* r2 = base + (j + 2) * rb;
                 const uint8_t* r3 = base + (j + 3) * rb;
-                for (uint32_t i0 = 0u; i0 < M; i0 += 4u) {
-                    const uint32_t mc = std::min<uint32_t>(4u, M - i0);
+                for (uint32_t i0 = 0u; i0 < eff_M; i0 += 4u) {
+                    const uint32_t mc = std::min<uint32_t>(4u, eff_M - i0);
                     const BlockQ8_1* a_ptrs[4] = {
                         a_q8_ptr + static_cast<std::size_t>(i0 + 0u) * nb_q8,
                         a_q8_ptr + static_cast<std::size_t>(i0 + (mc > 1u ? 1u : 0u)) * nb_q8,
@@ -1955,8 +2055,22 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
                     };
                     float d4x4[4][4];
                     vec_dot_q8_1_4x4_dispatch(dt, a_ptrs, mc, r0, r1, r2, r3, H, d4x4);
-                    for (uint32_t m = 0u; m < mc; ++m) {
-                        std::memcpy(out_base + static_cast<std::size_t>(i0 + m) * out_ld + j, d4x4[m], 4u * sizeof(float));
+                    if (use_dual_15b) {
+                        const uint32_t tok0 = i0 >> 1u;
+                        const uint32_t tc = mc >> 1u;
+                        for (uint32_t m = 0u; m < tc; ++m) {
+                            float sum4[4] = {
+                                d4x4[2u * m][0] + d4x4[2u * m + 1u][0],
+                                d4x4[2u * m][1] + d4x4[2u * m + 1u][1],
+                                d4x4[2u * m][2] + d4x4[2u * m + 1u][2],
+                                d4x4[2u * m][3] + d4x4[2u * m + 1u][3]
+                            };
+                            std::memcpy(out_base + static_cast<std::size_t>(tok0 + m) * out_ld + j, sum4, 4u * sizeof(float));
+                        }
+                    } else {
+                        for (uint32_t m = 0u; m < mc; ++m) {
+                            std::memcpy(out_base + static_cast<std::size_t>(i0 + m) * out_ld + j, d4x4[m], 4u * sizeof(float));
+                        }
                     }
                 }
             }
@@ -1971,19 +2085,42 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool use_f32x4 = !use_q8 && is_f32_x4_dt(q_dt) && is_f32_x4_dt(k_dt) && is_f32_x4_dt(v_dt);
     if (M != 1u || (!use_q8 && !use_f32x4)) return false;
 
+    const uint32_t nb_q8 = H >> 5;
     const BlockQ8_1* a_q8_ptr = nullptr;
     thread_local std::vector<BlockQ8_1> a_q8;
     if (use_q8) {
-        const uint32_t nb_q8 = H >> 5;
-        if (a_q8.size() < nb_q8) a_q8.resize(nb_q8);
-        quantize_row_q8_1(x, a_q8.data(), H);
+        const std::size_t need_q8 = static_cast<std::size_t>(use_dual_15b ? 2u : 1u) * nb_q8;
+        if (a_q8.size() < need_q8) a_q8.resize(need_q8);
+        if (use_dual_15b) {
+            quantize_row_q8_1_dual_15bit(x, a_q8.data(), a_q8.data() + nb_q8, H);
+        } else {
+            quantize_row_q8_1(x, a_q8.data(), H);
+        }
         a_q8_ptr = a_q8.data();
     }
 
     pool.parallel_for(total_g, [&](std::size_t gb, std::size_t ge) {
         for (std::size_t g = gb; g < ge; ++g) {
             auto run4 = [&](DType dt, const uint8_t* base, std::size_t rb, std::size_t j, float* dst) {
-                if (use_q8) {
+                if (use_q8 && use_dual_15b) {
+                    if (is_q8_1_4x4_dtype(dt, H)) {
+                        const BlockQ8_1* a2[4] = {a_q8_ptr, a_q8_ptr + nb_q8, a_q8_ptr, a_q8_ptr};
+                        float d2[4][4];
+                        vec_dot_q8_1_4x4_dispatch(dt, a2, 2u,
+                            base + (j + 0) * rb, base + (j + 1) * rb,
+                            base + (j + 2) * rb, base + (j + 3) * rb, H, d2);
+                        for (int r = 0; r < 4; ++r) dst[r] = d2[0][r] + d2[1][r];
+                    } else {
+                        float d0[4], d1[4];
+                        (void)vec_dot_q8_1_quant_x4_simd(dt, a_q8_ptr,
+                            base + (j + 0) * rb, base + (j + 1) * rb,
+                            base + (j + 2) * rb, base + (j + 3) * rb, H, d0);
+                        (void)vec_dot_q8_1_quant_x4_simd(dt, a_q8_ptr + nb_q8,
+                            base + (j + 0) * rb, base + (j + 1) * rb,
+                            base + (j + 2) * rb, base + (j + 3) * rb, H, d1);
+                        for (int r = 0; r < 4; ++r) dst[r] = d0[r] + d1[r];
+                    }
+                } else if (use_q8) {
                     (void)vec_dot_q8_1_quant_x4_simd(dt, a_q8_ptr,
                         base + (j + 0) * rb, base + (j + 1) * rb,
                         base + (j + 2) * rb, base + (j + 3) * rb, H, dst);

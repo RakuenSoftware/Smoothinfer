@@ -581,7 +581,7 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
 }
 
 bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
-    bool use_x05 = ((pc.kv_dtype == 9u || pc.kv_dtype == 10u) && is_v);
+    bool use_x05 = (pc.kv_dtype == 5u) || ((pc.kv_dtype == 9u || pc.kv_dtype == 10u) && is_v);
     uint eff_dt = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : ((pc.kv_dtype == 10u) ? (is_v ? 5u : 1u) : pc.kv_dtype);
     if (eff_dt == 9u) {
         // Planar FP16-per-32 Q8_0 key layout: [n_blk32 x uint16 FP16 scales (4B-aligned)][head_dim x int8]

@@ -9,10 +9,10 @@ namespace {
 inline uint32_t nvfp4_kv_soar_mode() {
     static const uint32_t m = []() -> uint32_t {
         const char* v = std::getenv("SI_KV_NVFP4_SOAR");
-        if (!v || !*v) return 0u;
-        if (v[0] == '1') return 1u; // SOAR-LS v2 on NVFP4 V only
-        if (v[0] == '2') return 2u; // SOAR-LS v2 on NVFP4 K + V
-        return 0u;
+        if (!v || !*v) return 2u;   // Default: SOAR-LS v3 on NVFP4 K + V (2.3x lower KL!)
+        if (v[0] == '0') return 3u; // Explicit opt-out to plain max/6
+        if (v[0] == '1') return 1u; // SOAR-LS v3 on NVFP4 V only
+        return 2u;                  // SOAR-LS v3 on NVFP4 K + V
     }();
     return m;
 }
@@ -25,6 +25,7 @@ inline int sm120_fp4_attn_mode() {
         if (v[0] == '1') return 1;
         if (v[0] == '2') return 2;
         if (v[0] == '3') return 3;
+        if (v[0] == '4') return 4;
         return -1;
     }();
     return mode;
@@ -41,20 +42,22 @@ inline uint32_t sm120_fp4_br(uint32_t hd, uint32_t dt, bool hq) {
 inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
     const uint32_t br = sm120_fp4_br(hd, dt, hq);
     const uint32_t d_warps = 128u / br;
-    const uint32_t qp = (hq && dt != 10u) ? 2u : 1u;
+    const uint32_t k_chunk_h = (hd == 512u && dt == 10u) ? 256u : hd;
+    const uint32_t qp = (dt == 5u) ? (hq ? 6u : 1u)
+                      : ((dt == 9u) ? (hq ? 3u : 1u) : (hq ? 2u : 1u));
     const std::size_t q_b = (dt == 10u)
-        ? (static_cast<std::size_t>(br) * (hd + 8u) * sizeof(half))
+        ? (static_cast<std::size_t>(qp) * br * (hd + 8u) * sizeof(half))
         : ((dt == 9u)
             ? (static_cast<std::size_t>(qp) * br * (hd + 16u))
             : (static_cast<std::size_t>(qp) * br * ((hd >> 3u) + 1u) * sizeof(uint32_t)));
     const std::size_t k_b = (dt == 10u)
-        ? (static_cast<std::size_t>(64u) * (hd + 8u) * sizeof(half))
+        ? (static_cast<std::size_t>(64u) * (k_chunk_h + 8u) * sizeof(half))
         : ((dt == 9u)
             ? (static_cast<std::size_t>(64u) * (hd + 16u))
             : (static_cast<std::size_t>(64u) * ((hd >> 3u) + 1u) * sizeof(uint32_t)));
     const std::size_t k_reg_b = (d_warps > 1u && k_b < 16384u) ? std::size_t{16384u} : k_b;
     const std::size_t vt_b = static_cast<std::size_t>(hd) * 9u * sizeof(uint32_t);
-    const bool alias_kv = ((hd == 256u || hd == 512u) && dt == 10u);
+    const bool alias_kv = (hd == 512u) || (hd == 256u && dt == 10u);
     const std::size_t dyn_b = alias_kv
         ? (((q_b + 15u) & ~std::size_t{15u}) + std::max(k_reg_b, vt_b))
         : (((q_b + k_reg_b + 15u) & ~std::size_t{15u}) + vt_b);
@@ -62,7 +65,7 @@ inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
     const uint32_t vsc_w = (nblk16 + 3u) >> 2u;
     const std::size_t static_b =
         static_cast<std::size_t>(br) * 4u +
-        ((dt == 5u) ? (static_cast<std::size_t>((hq ? 2u : 1u) * br + 64u) * vsc_w * 4u) : 12u) +
+        ((dt == 5u) ? (static_cast<std::size_t>(br + 64u) * vsc_w * 4u) : 12u) +
         ((dt == 9u) ? (64u * (hd >> 5u) * 4u) : 256u) +
         static_cast<std::size_t>(nblk16) * 64u * 4u + 256u;
     return dyn_b + static_b;
@@ -291,7 +294,7 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
 
     const int fp4_mode = sm120_fp4_attn_mode();
     const bool auto_sm120_fp4_sk = (fp4_mode < 0) &&
-        (kv_dt == 10u || kv_dt == 9u || (kv_dt == 5u && scale <= 0.25f));
+        (kv_dt == 10u || kv_dt == 9u || kv_dt == 5u);
     const bool want_sm120_fp4_sk = has_fp4_mma_ && (kv_dt == 10u || kv_dt == 9u || kv_dt == 5u) &&
         (fp4_mode >= 1 || auto_sm120_fp4_sk) &&
         (sm120_fp4_total_smem(p.head_dim, kv_dt, false) <= max_optin_smem_);
@@ -323,7 +326,7 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
 
     dim3 grd(g.q_blks, g.h_blks, num_splits);
     if (want_sm120_fp4_sk) {
-        const int p_lvls = (fp4_mode >= 1) ? fp4_mode : 3;
+        const int p_lvls = (fp4_mode >= 1) ? fp4_mode : 4;
         launch_fa2_sm120_fp4(
             stream_->handle(), grd,
             static_cast<const float*>(q.native_handle()),
@@ -637,9 +640,10 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
     const uint32_t fa2_br = (p.head_dim == 512u) ? 32u : 128u;
     const std::size_t i8_smem_req = (fa2_br + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
 
-    // 0a. Native Ada/Hopper/Blackwell FP8/FP4 Tensor Core FA2 for FP8/MXFP8/MXFP4 (scale<=0.25):
+    // 0a. Native Ada/Hopper/Blackwell FP8 Tensor Core FA2 for FP8 (kv_dt==6, scale<=0.25);
+    // MXFP8(7) & MXFP4(8) use per-32-block 15-bit Q + uint8 P INT8 FA2 below (avoids 3-bit-mantissa FP8 Q/P loss!).
     if (has_fp8_tc && p.head_dim <= 256u && i8_smem_req <= max_optin_smem_ &&
-        (kv_dt >= 6u && kv_dt <= 8u) && scale <= 0.25f &&
+        (kv_dt == 6u) && scale <= 0.25f &&
         p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) {
         const GqaTileGrid g = compute_gqa_grid_sm_aware(p.seq_q, p.n_heads, p.n_kv_heads, 128u, num_sms_);
         dim3 grd(g.q_blks, g.h_blks);
@@ -672,9 +676,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         const int fp4_mode = sm120_fp4_attn_mode();
         const bool eligible_dt = (kv_dt == 9u || kv_dt == 5u || kv_dt == 10u);
         const bool auto_sm120_fp4 = (fp4_mode < 0) &&
-            (kv_dt == 10u ||
-             kv_dt == 9u ||
-             (kv_dt == 5u && scale <= 0.25f));
+            (kv_dt == 10u || kv_dt == 9u || kv_dt == 5u);
         const bool want_sm120_fp4 = has_fp4_mma_ && eligible_dt &&
             (fp4_mode >= 1 || auto_sm120_fp4) &&
             p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u) &&
@@ -682,13 +684,13 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         if (want_sm120_fp4) {
             static const bool env_hi_q_fp4 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
             static const bool env_lo_q_fp4 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
-            const bool use_hi_q_fp4 = (kv_dt != 10u) && !env_lo_q_fp4 &&
+            const bool use_hi_q_fp4 = !env_lo_q_fp4 &&
                 (sm120_fp4_total_smem(p.head_dim, kv_dt, true) <= max_optin_smem_) &&
                 (env_hi_q_fp4 || true);
             const uint32_t fp4_br = sm120_fp4_br(p.head_dim, kv_dt, use_hi_q_fp4);
             const GqaTileGrid g = compute_gqa_grid_sm_aware(p.seq_q, p.n_heads, p.n_kv_heads, fp4_br, num_sms_);
             dim3 grd(g.q_blks, g.h_blks);
-            const int p_lvls = (fp4_mode >= 1) ? fp4_mode : 3;
+            const int p_lvls = (fp4_mode >= 1) ? fp4_mode : 4;
             launch_fa2_sm120_fp4(
                 stream_->handle(), grd,
                 static_cast<const float*>(q.native_handle()),
@@ -714,7 +716,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         static const bool env_hi_q2 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
         static const bool env_lo_q2 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
         const std::size_t hi_smem_req2 = (2u * fa2_br + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
-        const std::size_t static_smem_pad = (p.head_dim == 512u) ? 20480u : 4096u;
+        const std::size_t static_smem_pad = (p.head_dim == 512u) ? 24576u : 6144u;
         const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 + static_smem_pad <= max_optin_smem_) &&
                                (env_hi_q2 || true);
         auto launch_i8_hq = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool HQ>() {
