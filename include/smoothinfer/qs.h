@@ -1,0 +1,457 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+#include "smoothinfer/tensor.h"
+
+namespace si {
+
+// =============================================================================
+// Generalized Backend-Agnostic Quality/Speed (QS) Core Contract
+// =============================================================================
+//
+// Canonical semantic contract shared by CLI, runtime, planner, model runner,
+// KLD/benchmark harnesses, and all architecture-specific backends (CUDA, HIP,
+// Vulkan, Intel XPU, CPU). Architecture-specific backends implement fast
+// packed INT4/FP4/INT8 execution paths underneath this shared contract.
+
+enum class QsTier : uint8_t {
+    Off  = 0, // No QS preset active; preserve default runtime behavior
+    QS1  = 1, // Throughput tier: Q8_NVFP4 KV + 1-plane (L=1) quantized activations
+    QS2  = 2, // Balanced tier:   Q8_NVFP4 KV + 2-plane (L=2) quantized activations
+    QS3  = 3, // High-fidelity:   Q8_INT4_J2P KV + 3-plane (L=3) quantized activations
+    QS4  = 4, // Maximum fidelity: F16_INT4_J2P KV + 3-plane (L=3) quantized activations
+    Auto = 5, // Fidelity-first adaptive: Q8_INT4_2P KV + role/batch-adaptive L2/L3
+};
+
+enum class QsGemmRole : uint8_t {
+    General   = 0, // General projection / conservative high-precision default
+    NormInput = 1, // RMSNorm-conditioned input before multi-output linear
+    Qkv       = 2, // Attention Q/K/V/G projection from normalized hidden state
+    FfnGateUp = 3, // FFN Gate / Up projection from normalized hidden state
+    FfnDown   = 4, // Post-activation FFN Down projection (heavy-tailed outliers)
+    OProj     = 5, // Attention output projection writing directly into residual
+    LmHead    = 6, // Large-vocabulary output head projection
+};
+
+enum class QsActLevels : uint8_t {
+    Default = 0, // Backend default (highest qualified precision)
+    L1      = 1, // Single-plane compact activation quantization
+    L2      = 2, // Dual-plane residual activation quantization
+    L3      = 3, // Triple-plane / full-fidelity residual activation quantization
+    Auto    = 4, // Fidelity-first adaptive L2/L3 (C223 policy)
+};
+
+enum class QsKvCodec : uint8_t {
+    None           = 0, // Non-QS KV format (F32, F16, I8, FP8, MXFP8, etc.)
+    SinglePlaneFp4 = 1, // Single-plane E2M1 FP4 with SOAR-LS v3 (NVFP4, Q8_NVFP4, F16_NVFP4)
+    Shared2pInt4   = 2, // Bijective R=15 Shared-2P signed-magnitude INT4 (Q8_INT4_2P, F16_INT4_2P)
+    Joint2pInt4    = 3, // Joint-2P signed-magnitude INT4 with independent scales (Q8_INT4_J2P, F16_INT4_J2P)
+};
+
+enum class QsArithmetic : uint8_t {
+    ScalarF32      = 0,
+    CpuSimdAvx2    = 1,
+    CpuSimdAvx512  = 2,
+    GpuFp16Wmma    = 3,
+    GpuDp4a        = 4,
+    GpuInt8Mma     = 5,
+    GpuFp8Mma      = 6,
+    GpuFp4Mma      = 7,
+    GpuSm120E0M3   = 8,
+};
+
+struct QsPolicy {
+    QsTier tier = QsTier::Off;
+    KVDType kv_dtype = KVDType::F32;
+    QsActLevels act_levels = QsActLevels::Default;
+    bool kv_explicit = false;    // True when caller explicitly overrode KV dtype
+    bool strict_packed = false;  // Fail closed instead of falling back to unpacked execution
+    uint32_t policy_id = 0u;     // Deterministic non-zero identity hash when QS is active
+};
+
+struct QsBackendCaps {
+    bool has_avx2 = false;
+    bool has_avx512 = false;
+    bool has_avx512_vnni = false;
+    bool has_dp4a = false;
+    bool has_int8_mma = false;
+    bool has_int4_mma = false;
+    bool has_fp16_mma = false;
+    bool has_fp8_mma = false;
+    bool has_fp4_mma = false;
+    bool has_sm120_e0m3 = false;
+    bool supports_packed_int4_kv = false;
+    bool supports_multiplane_gemm = false;
+    uint8_t max_act_planes = 1u;
+    QsArithmetic preferred_kv_arith = QsArithmetic::ScalarF32;
+    QsArithmetic preferred_gemm_arith = QsArithmetic::ScalarF32;
+};
+
+struct QsResolvedPlan {
+    QsTier requested_tier = QsTier::Off;
+    KVDType effective_kv_dtype = KVDType::F32;
+    QsKvCodec kv_codec = QsKvCodec::None;
+    QsActLevels effective_act_levels = QsActLevels::Default;
+    QsArithmetic kv_arith = QsArithmetic::ScalarF32;
+    QsArithmetic gemm_arith = QsArithmetic::ScalarF32;
+    bool packed_kv_native = false;
+    bool multiplane_gemm_native = false;
+    bool compatible = true;
+    uint32_t policy_id = 0u;
+};
+
+// -----------------------------------------------------------------------------
+// Canonical names and parsers
+// -----------------------------------------------------------------------------
+
+inline constexpr const char* qs_tier_name(QsTier t) noexcept {
+    switch (t) {
+        case QsTier::Off:  return "off";
+        case QsTier::QS1:  return "qs1";
+        case QsTier::QS2:  return "qs2";
+        case QsTier::QS3:  return "qs3";
+        case QsTier::QS4:  return "qs4";
+        case QsTier::Auto: return "auto";
+    }
+    return "unknown";
+}
+
+inline constexpr const char* qs_role_name(QsGemmRole r) noexcept {
+    switch (r) {
+        case QsGemmRole::General:   return "general";
+        case QsGemmRole::NormInput: return "norm_input";
+        case QsGemmRole::Qkv:       return "qkv";
+        case QsGemmRole::FfnGateUp: return "ffn_gate_up";
+        case QsGemmRole::FfnDown:   return "ffn_down";
+        case QsGemmRole::OProj:     return "o_proj";
+        case QsGemmRole::LmHead:    return "lm_head";
+    }
+    return "unknown";
+}
+
+inline constexpr const char* qs_act_levels_name(QsActLevels l) noexcept {
+    switch (l) {
+        case QsActLevels::Default: return "default";
+        case QsActLevels::L1:      return "L1";
+        case QsActLevels::L2:      return "L2";
+        case QsActLevels::L3:      return "L3";
+        case QsActLevels::Auto:    return "auto(L2/L3)";
+    }
+    return "unknown";
+}
+
+inline constexpr const char* qs_kv_codec_name(QsKvCodec c) noexcept {
+    switch (c) {
+        case QsKvCodec::None:           return "none";
+        case QsKvCodec::SinglePlaneFp4: return "fp4-e2m1-1p";
+        case QsKvCodec::Shared2pInt4:   return "int4-shared-2p";
+        case QsKvCodec::Joint2pInt4:    return "int4-joint-2p";
+    }
+    return "unknown";
+}
+
+inline constexpr const char* qs_arithmetic_name(QsArithmetic a) noexcept {
+    switch (a) {
+        case QsArithmetic::ScalarF32:     return "scalar_f32";
+        case QsArithmetic::CpuSimdAvx2:   return "cpu_avx2";
+        case QsArithmetic::CpuSimdAvx512: return "cpu_avx512";
+        case QsArithmetic::GpuFp16Wmma:   return "gpu_fp16_wmma";
+        case QsArithmetic::GpuDp4a:       return "gpu_dp4a";
+        case QsArithmetic::GpuInt8Mma:    return "gpu_int8_mma";
+        case QsArithmetic::GpuFp8Mma:     return "gpu_fp8_mma";
+        case QsArithmetic::GpuFp4Mma:     return "gpu_fp4_mma";
+        case QsArithmetic::GpuSm120E0M3:  return "gpu_sm120_e0m3";
+    }
+    return "unknown";
+}
+
+inline bool parse_qs_tier(std::string_view s, QsTier& out) noexcept {
+    auto eq_ci = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            char ca = a[i];
+            char cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    if (eq_ci(s, "off") || eq_ci(s, "none")) { out = QsTier::Off; return true; }
+    if (eq_ci(s, "qs1") || eq_ci(s, "1"))    { out = QsTier::QS1; return true; }
+    if (eq_ci(s, "qs2") || eq_ci(s, "2"))    { out = QsTier::QS2; return true; }
+    if (eq_ci(s, "qs3") || eq_ci(s, "3"))    { out = QsTier::QS3; return true; }
+    if (eq_ci(s, "qs4") || eq_ci(s, "4"))    { out = QsTier::QS4; return true; }
+    if (eq_ci(s, "auto") || eq_ci(s, "qs-auto") || eq_ci(s, "qs_auto")) {
+        out = QsTier::Auto;
+        return true;
+    }
+    return false;
+}
+
+inline constexpr KVDType qs_tier_default_kv_dtype(QsTier tier) noexcept {
+    switch (tier) {
+        case QsTier::Off:  return KVDType::F32;
+        case QsTier::QS1:  return KVDType::Q8_NVFP4;
+        case QsTier::QS2:  return KVDType::Q8_NVFP4;
+        case QsTier::QS3:  return KVDType::Q8_INT4_J2P;
+        case QsTier::QS4:  return KVDType::F16_INT4_J2P;
+        case QsTier::Auto: return KVDType::Q8_INT4_2P;
+    }
+    return KVDType::F32;
+}
+
+inline constexpr QsActLevels qs_tier_default_act_levels(QsTier tier) noexcept {
+    switch (tier) {
+        case QsTier::Off:  return QsActLevels::Default;
+        case QsTier::QS1:  return QsActLevels::L1;
+        case QsTier::QS2:  return QsActLevels::L2;
+        case QsTier::QS3:  return QsActLevels::L3;
+        case QsTier::QS4:  return QsActLevels::L3;
+        case QsTier::Auto: return QsActLevels::Auto;
+    }
+    return QsActLevels::Default;
+}
+
+inline constexpr QsKvCodec qs_kv_codec_for_dtype(KVDType dt) noexcept {
+    if (dt == KVDType::NVFP4 || dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) {
+        return QsKvCodec::SinglePlaneFp4;
+    }
+    if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) {
+        return QsKvCodec::Shared2pInt4;
+    }
+    if (dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P) {
+        return QsKvCodec::Joint2pInt4;
+    }
+    return QsKvCodec::None;
+}
+
+inline constexpr uint32_t qs_compute_policy_id(const QsPolicy& p) noexcept {
+    if (p.tier == QsTier::Off && p.act_levels == QsActLevels::Default && !p.strict_packed) {
+        return 0u;
+    }
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint32_t v) noexcept {
+        h ^= v;
+        h *= 16777619u;
+    };
+    mix(static_cast<uint32_t>(p.tier));
+    mix(static_cast<uint32_t>(p.kv_dtype));
+    mix(static_cast<uint32_t>(p.act_levels));
+    mix(p.kv_explicit ? 1u : 0u);
+    mix(p.strict_packed ? 2u : 0u);
+    return (h == 0u) ? 1u : h;
+}
+
+inline constexpr QsPolicy make_qs_policy(QsTier tier,
+                                         KVDType kv_dtype = KVDType::F32,
+                                         bool kv_explicit = false,
+                                         bool strict_packed = false) noexcept {
+    QsPolicy p{};
+    p.tier = tier;
+    p.kv_explicit = kv_explicit;
+    p.strict_packed = strict_packed;
+    if (tier == QsTier::Off) {
+        p.kv_dtype = kv_dtype;
+        p.act_levels = QsActLevels::Default;
+    } else {
+        p.kv_dtype = kv_explicit ? kv_dtype : qs_tier_default_kv_dtype(tier);
+        p.act_levels = qs_tier_default_act_levels(tier);
+    }
+    p.policy_id = qs_compute_policy_id(p);
+    return p;
+}
+
+// -----------------------------------------------------------------------------
+// Canonical activation-level & backend capability resolution
+// -----------------------------------------------------------------------------
+
+// Optional explicit debug/test override via SI_QS_LEVELS or legacy SI_CUDA_NVFP4_GEMM_LEVELS.
+// Public CLI paths never mutate process environment variables; they pass QsPolicy explicitly.
+inline bool qs_env_override_act_levels(QsActLevels& out) noexcept {
+    const char* v = std::getenv("SI_QS_LEVELS");
+    if (!v || !v[0]) v = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+    if (!v || !v[0]) return false;
+    if (v[0] == 'a' || v[0] == 'A' || (v[0] == '0' && v[1] == '\0')) {
+        out = QsActLevels::Auto;
+        return true;
+    }
+    const int n = std::atoi(v);
+    if (n >= 3) out = QsActLevels::L3;
+    else if (n == 2) out = QsActLevels::L2;
+    else out = QsActLevels::L1;
+    return true;
+}
+
+inline QsActLevels qs_effective_act_levels(const QsPolicy& policy) noexcept {
+    QsActLevels env_ov = QsActLevels::Default;
+    if (qs_env_override_act_levels(env_ov)) return env_ov;
+    return policy.act_levels;
+}
+
+// Canonical activation plane count (1..3) for a given policy, batch size M, role, and output width N.
+// Implements the fidelity-first C223 policy for QsActLevels::Auto:
+//   - Bandwidth-bound decode/verify (M <= 32), large-vocab lm_head (N >= 32768),
+//     heavy-tailed FfnDown, residual-writing OProj, and General: L=3.
+//   - Compute-bound prefill (M > 32) on RMSNorm-conditioned NormInput/Qkv/FfnGateUp: L=2.
+inline uint32_t qs_resolve_act_levels(const QsPolicy& policy,
+                                      uint32_t M,
+                                      QsGemmRole role = QsGemmRole::General,
+                                      uint32_t N = 0u,
+                                      uint8_t explicit_levels = 0u) noexcept {
+    if (explicit_levels >= 1u) {
+        return (explicit_levels >= 3u) ? 3u : static_cast<uint32_t>(explicit_levels);
+    }
+    const QsActLevels mode = qs_effective_act_levels(policy);
+    switch (mode) {
+        case QsActLevels::L1: return 1u;
+        case QsActLevels::L2: return 2u;
+        case QsActLevels::L3:
+        case QsActLevels::Default:
+            return 3u;
+        case QsActLevels::Auto:
+            if (M <= 32u || N >= 32768u ||
+                role == QsGemmRole::FfnDown ||
+                role == QsGemmRole::OProj ||
+                role == QsGemmRole::LmHead ||
+                role == QsGemmRole::General) {
+                return 3u;
+            }
+            return 2u;
+    }
+    return 3u;
+}
+
+inline uint32_t qs_resolve_max_act_levels(const QsPolicy& policy) noexcept {
+    const QsActLevels mode = qs_effective_act_levels(policy);
+    switch (mode) {
+        case QsActLevels::L1: return 1u;
+        case QsActLevels::L2: return 2u;
+        case QsActLevels::L3:
+        case QsActLevels::Auto:
+        case QsActLevels::Default:
+            return 3u;
+    }
+    return 3u;
+}
+
+inline QsResolvedPlan qs_resolve_plan(const QsPolicy& policy, const QsBackendCaps& caps) noexcept {
+    QsResolvedPlan plan{};
+    plan.requested_tier = policy.tier;
+    plan.effective_kv_dtype = policy.kv_dtype;
+    plan.kv_codec = qs_kv_codec_for_dtype(policy.kv_dtype);
+    plan.effective_act_levels = qs_effective_act_levels(policy);
+    plan.policy_id = policy.policy_id;
+    plan.packed_kv_native = (plan.kv_codec == QsKvCodec::None) || caps.supports_packed_int4_kv;
+    plan.multiplane_gemm_native = caps.supports_multiplane_gemm;
+
+    if (plan.kv_codec == QsKvCodec::Shared2pInt4 || plan.kv_codec == QsKvCodec::Joint2pInt4) {
+        if (caps.has_sm120_e0m3) plan.kv_arith = QsArithmetic::GpuSm120E0M3;
+        else plan.kv_arith = caps.preferred_kv_arith;
+    } else if (plan.kv_codec == QsKvCodec::SinglePlaneFp4) {
+        if (caps.has_fp4_mma) plan.kv_arith = QsArithmetic::GpuFp4Mma;
+        else plan.kv_arith = caps.preferred_kv_arith;
+    } else {
+        plan.kv_arith = caps.preferred_kv_arith;
+    }
+    plan.gemm_arith = caps.preferred_gemm_arith;
+
+    if (policy.strict_packed && plan.kv_codec != QsKvCodec::None && !plan.packed_kv_native) {
+        plan.compatible = false;
+    } else {
+        plan.compatible = true;
+    }
+    return plan;
+}
+
+// -----------------------------------------------------------------------------
+// Canonical vendor-neutral signed-magnitude INT4 & bijective R=15 2P math
+// -----------------------------------------------------------------------------
+
+// Encode signed integer q in [-7, +7] into 4-bit sign-magnitude nibble:
+//   bit 3 = sign (1 if q < 0), bits 2..0 = |q| in [0..7]. (0x0 and 0x8 both represent 0.)
+inline constexpr uint8_t qs_sm4_encode(int32_t q) noexcept {
+    if (q > 7) q = 7;
+    if (q < -7) q = -7;
+    const uint8_t sign = (q < 0) ? 8u : 0u;
+    const uint8_t mag  = static_cast<uint8_t>((q < 0) ? -q : q);
+    return static_cast<uint8_t>(sign | (mag & 0x7u));
+}
+
+inline constexpr int32_t qs_sm4_decode(uint8_t nib) noexcept {
+    const int32_t mag = static_cast<int32_t>(nib & 0x7u);
+    return (nib & 0x8u) ? -mag : mag;
+}
+
+inline constexpr uint8_t qs_sm4_pack2(int32_t q0, int32_t q1) noexcept {
+    return static_cast<uint8_t>((qs_sm4_encode(q0) & 0x0Fu) |
+                                ((qs_sm4_encode(q1) & 0x0Fu) << 4u));
+}
+
+inline constexpr void qs_sm4_unpack2(uint8_t byte, int32_t& q0, int32_t& q1) noexcept {
+    q0 = qs_sm4_decode(static_cast<uint8_t>(byte & 0x0Fu));
+    q1 = qs_sm4_decode(static_cast<uint8_t>((byte >> 4u) & 0x0Fu));
+}
+
+// Bijective radix-15 Shared-2P decomposition of signed integer q112 in [-112, +112]:
+//   15 * p0 + p1 == q112 with p0, p1 in [-7, +7] (225 unique uniform levels).
+inline constexpr void qs_shared2p_encode_pair(int32_t q112, int32_t& p0, int32_t& p1) noexcept {
+    if (q112 > 112) q112 = 112;
+    if (q112 < -112) q112 = -112;
+    p0 = (q112 >= 0) ? ((q112 + 7) / 15) : ((q112 - 7) / 15);
+    if (p0 > 7) p0 = 7;
+    if (p0 < -7) p0 = -7;
+    p1 = q112 - 15 * p0;
+    if (p1 > 7) p1 = 7;
+    if (p1 < -7) p1 = -7;
+}
+
+inline constexpr int32_t qs_shared2p_decode_pair(int32_t p0, int32_t p1) noexcept {
+    return 15 * p0 + p1;
+}
+
+// -----------------------------------------------------------------------------
+// Core QS runtime formatting and canonical multi-plane INT4 activation codec
+// (implemented in src/runtime/qs.cpp)
+// -----------------------------------------------------------------------------
+
+std::string qs_format_plan_summary(const QsResolvedPlan& plan,
+                                   std::string_view device_id,
+                                   std::string_view backend_name);
+
+// Quantize float vector src[n] into L in {1, 2, 3} residual planes of packed
+// signed-magnitude INT4 nibbles (dst_nibbles: [levels * (n/2)]) and per-block
+// FP32 scales (dst_scales: [levels * (n / block_size)]).
+// Layout: plane l occupies nibbles [l * (n/2) .. (l+1) * (n/2)) and
+// scales [l * n_blocks .. (l+1) * n_blocks), so A[i] ~= sum_{l=0..L-1} s[l,b] * q[l,i].
+void qs_act_quantize_sm4_planes(const float* src,
+                                uint32_t n,
+                                uint32_t block_size,
+                                uint32_t levels,
+                                uint8_t* dst_nibbles,
+                                float* dst_scales) noexcept;
+
+void qs_act_dequantize_sm4_planes(const uint8_t* src_nibbles,
+                                  const float* src_scales,
+                                  uint32_t n,
+                                  uint32_t block_size,
+                                  uint32_t levels,
+                                  float* dst) noexcept;
+
+// Reference dot product between multi-plane signed-magnitude INT4 activation
+// and dense float vector b[n]: sum_{l=0..L-1} sum_b s[l,b] * dot(q[l,b], b[b]).
+float qs_act_dot_sm4_planes_f32(const uint8_t* a_nibbles,
+                                const float* a_scales,
+                                const float* b,
+                                uint32_t n,
+                                uint32_t block_size,
+                                uint32_t levels) noexcept;
+
+} // namespace si

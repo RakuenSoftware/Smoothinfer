@@ -150,6 +150,27 @@ public:
 
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
+    QsBackendCaps qs_caps() const noexcept override {
+        QsBackendCaps caps{};
+        caps.has_avx2 = (features_.simd == cpu::SimdLevel::Avx2Fma || features_.simd == cpu::SimdLevel::Avx512F);
+        caps.has_avx512 = (features_.simd == cpu::SimdLevel::Avx512F);
+        caps.has_avx512_vnni = features_.has_avx512_vnni;
+        caps.supports_packed_int4_kv = true;
+        caps.supports_multiplane_gemm = caps.has_avx2;
+        caps.max_act_planes = caps.has_avx2 ? 2u : 1u;
+        const QsArithmetic arith = caps.has_avx512 ? QsArithmetic::CpuSimdAvx512
+                                 : (caps.has_avx2 ? QsArithmetic::CpuSimdAvx2 : QsArithmetic::ScalarF32);
+        caps.preferred_kv_arith = arith;
+        caps.preferred_gemm_arith = arith;
+        return caps;
+    }
+    void set_qs_policy(const QsPolicy& policy) noexcept override {
+        if (qs_policy_.policy_id != policy.policy_id ||
+            qs_policy_.act_levels != policy.act_levels) {
+            cpu::invalidate_gemm_a_preq_cache();
+        }
+        qs_policy_ = policy;
+    }
 
     StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override {
         auto buf = std::make_shared<CpuBuffer>(*this, bytes,
@@ -224,7 +245,7 @@ public:
             cpu::gemm_quant_f32(pool_, features_,
                                 static_cast<const float*>(a.host_ptr()),
                                 b.host_ptr(),
-                                static_cast<float*>(c.host_ptr()), p);
+                                static_cast<float*>(c.host_ptr()), p, qs_policy_);
         }
         return Status::ok();
     }
@@ -237,7 +258,7 @@ public:
                                              static_cast<const float*>(x.host_ptr()),
                                              w_gate.host_ptr(), w_up.host_ptr(),
                                              static_cast<float*>(act.host_ptr()),
-                                             M, FF, H, gate_dt, up_dt, gelu)) {
+                                             M, FF, H, gate_dt, up_dt, gelu, qs_policy_)) {
             return Status::ok();
         }
         return Status::unimplemented("cpu op_fused_gate_up_silu: fallback");
@@ -254,7 +275,7 @@ public:
                                     static_cast<float*>(q.host_ptr()),
                                     static_cast<float*>(k.host_ptr()),
                                     static_cast<float*>(v.host_ptr()),
-                                    M, Q_dim, KV_dim, H, q_dt, k_dt, v_dt)) {
+                                    M, Q_dim, KV_dim, H, q_dt, k_dt, v_dt, qs_policy_)) {
             return Status::ok();
         }
         return Status::unimplemented("cpu op_fused_qkv: fallback");

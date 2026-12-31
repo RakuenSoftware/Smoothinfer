@@ -72,7 +72,8 @@ inline GemmParams make_gemm_params(const WeightBuf& w, uint32_t M, uint32_t N, u
                                    bool reuse_a_preq = false, float beta = 0.0f,
                                    uint32_t ldc = 0u, uint32_t c_col_offset = 0u,
                                    uint32_t max_threads = 0u,
-                                   float extra_alpha = 1.0f) noexcept {
+                                   float extra_alpha = 1.0f,
+                                   QsGemmRole qs_role = QsGemmRole::General) noexcept {
     GemmParams p{};
     p.M = M;
     p.N = N;
@@ -90,6 +91,7 @@ inline GemmParams make_gemm_params(const WeightBuf& w, uint32_t M, uint32_t N, u
     p.a_static_scale = w.a_static_scale;
     p.w8a8_act_mode = w.w8a8_act_mode;
     p.a_scale_policy_id = w.a_scale_policy_id;
+    p.qs_role = qs_role;
     return p;
 }
 
@@ -155,7 +157,8 @@ public:
         const ModelArchive& archive,
         const PlacementPlan& plan,
         uint32_t max_seq_len = 0,
-        KVDType kv_dtype = KVDType::F32);
+        KVDType kv_dtype = KVDType::F32,
+        QsPolicy qs_policy = {});
     ~TransformerModel();
 
     const ModelConfig& config() const noexcept { return cfg_; }
@@ -164,6 +167,8 @@ public:
     const std::string& chat_template() const noexcept { return chat_template_; }
     const PagedKVCache& kv_cache() const noexcept { return kv_cache_; }
     PagedKVCache& mutable_kv_cache() noexcept { return kv_cache_; }
+    const QsPolicy& qs_policy() const noexcept { return qs_policy_; }
+    void apply_qs_policy_to_devices() noexcept;
     const ExecStats& stats() const noexcept { return stats_; }
     const MoeHeatTracker& moe_heat() const noexcept { return moe_heat_; }
     MoeHeatTracker& mutable_moe_heat() noexcept { return moe_heat_; }
@@ -628,7 +633,8 @@ private:
 
     Status run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
                       const Buffer& a, const WeightBuf& w, Buffer& c,
-                      uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq = false);
+                      uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq = false,
+                      QsGemmRole qs_role = QsGemmRole::General);
 
     // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
@@ -977,6 +983,7 @@ private:
     Tokenizer tokenizer_{};
     std::string chat_template_;
     PagedKVCache kv_cache_{};
+    QsPolicy qs_policy_{};
     ExecStats stats_{};
     MoeHeatTracker moe_heat_{};
     std::vector<int32_t> cached_prefix_tokens_;

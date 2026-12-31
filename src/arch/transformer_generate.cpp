@@ -428,7 +428,7 @@ StatusOr<BufferPtr> TransformerModel::forward_logits_device_batch(
     auto logits_buf_or = ensure_scratch(ldev, lsc.logits, total_logits * sizeof(float));
     if (!logits_buf_or) return logits_buf_or.status();
     if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                            make_gemm_params(lm_head_, seq_q, cfg_.vocab_size, H, false, 0.0f, 0u, 0u, 0u, cfg_.output_multiplier)))) return st;
+                            make_gemm_params(lm_head_, seq_q, cfg_.vocab_size, H, false, 0.0f, 0u, 0u, 0u, cfg_.output_multiplier, QsGemmRole::LmHead)))) return st;
     record_gemm_telemetry(ldev, lm_head_, seq_q);
     return *logits_buf_or;
 }

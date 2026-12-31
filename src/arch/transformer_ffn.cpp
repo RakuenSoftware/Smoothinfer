@@ -456,8 +456,8 @@ struct DenseFfnRunner {
                     multi_gu = fdev.op_gemm_multi(fs, ffn_norm_out, mouts, 2u, seq_q, H).is_ok();
                 }
                 if (!multi_gu) {
-                    if (!(st = self.run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
-                    if (!(st = self.run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H, /*reuse_a_preq=*/true))) return st;
+                    if (!(st = self.run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H, false, QsGemmRole::FfnGateUp))) return st;
+                    if (!(st = self.run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H, /*reuse_a_preq=*/true, QsGemmRole::FfnGateUp))) return st;
                 }
                 if (lw.b_ffn_gate.buf && !(st = fdev.op_bias_add(fs, *lw.b_ffn_gate.buf, **gate_buf_or, {.rows = seq_q, .cols = FF}))) return st;
                 if (lw.b_ffn_up.buf   && !(st = fdev.op_bias_add(fs, *lw.b_ffn_up.buf,   **up_buf_or,   {.rows = seq_q, .cols = FF}))) return st;
@@ -488,7 +488,7 @@ struct DenseFfnRunner {
                                          .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype,
                                          .reuse_a_preq = true}))) return st;
             } else {
-                if (!(st = self.run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf_ptr, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
+                if (!(st = self.run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf_ptr, lw.ffn_down, *down_buf, seq_q, H, FF, false, QsGemmRole::FfnDown))) return st;
             }
         }
         if (lw.b_ffn_down.buf && !(st = fdev.op_bias_add(fs, *lw.b_ffn_down.buf, *down_buf, {.rows = seq_q, .cols = H}))) return st;

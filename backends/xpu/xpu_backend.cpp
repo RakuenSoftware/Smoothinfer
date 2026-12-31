@@ -516,6 +516,23 @@ public:
 
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
+    QsBackendCaps qs_caps() const noexcept override {
+        QsBackendCaps caps{};
+        caps.has_dp4a = true;
+        const bool has_xmx = (info_.arch == "xe_hpg" || info_.arch == "xe2_hpg" ||
+                              info_.arch == "xe2_lpg" || info_.arch == "xe3");
+        caps.has_fp16_mma = has_xmx;
+        caps.has_int8_mma = has_xmx;
+        caps.supports_packed_int4_kv = true;
+        caps.supports_multiplane_gemm = false;
+        caps.max_act_planes = 2u;
+        caps.preferred_kv_arith = QsArithmetic::GpuDp4a;
+        caps.preferred_gemm_arith = has_xmx ? QsArithmetic::GpuInt8Mma : QsArithmetic::GpuDp4a;
+        return caps;
+    }
+    void set_qs_policy(const QsPolicy& policy) noexcept override {
+        qs_policy_ = policy;
+    }
 
     StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override {
         if (bytes == 0) bytes = 64;

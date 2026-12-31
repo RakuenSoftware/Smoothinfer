@@ -613,7 +613,8 @@ CpuGemmAPreqCache& cpu_gemm_a_cache() noexcept {
 bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
                            CpuGemmAPreqCache& a_cache,
                            const float* a, const uint8_t* b_bytes, float* c,
-                           const GemmParams& p, std::size_t row_bytes, std::size_t out_ldc) {
+                           const GemmParams& p, std::size_t row_bytes, std::size_t out_ldc,
+                           const QsPolicy& qs_policy) {
     const bool is_fp4_4x4 =
         ((p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) && (p.K & 63u) == 0u) ||
         (p.b_dtype == DType::MXFP4 && (p.K & 31u) == 0u);
@@ -636,8 +637,10 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
     }
 
     const uint32_t nb_q8 = p.K >> 5u;
+    const uint32_t qs_lv = qs_resolve_act_levels(qs_policy, p.M, p.qs_role, p.N, p.qs_act_levels);
     const bool use_nvfp4_dual_15b =
-        (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) && cpu_nvfp4_hi_prec_enabled();
+        (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) &&
+        cpu_nvfp4_hi_prec_enabled() && (qs_lv >= 2u);
     const uint32_t eff_M = use_nvfp4_dual_15b ? (p.M * 2u) : p.M;
     thread_local std::vector<BlockQ8_1> a_q8_dual;
     const BlockQ8_1* a_q8_ptr = nullptr;
@@ -1580,7 +1583,8 @@ void invalidate_gemm_a_preq_cache() noexcept {
 }
 
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
-                    const float* a, const void* b, float* c, const GemmParams& p) {
+                    const float* a, const void* b, float* c, const GemmParams& p,
+                    const QsPolicy& qs_policy) {
     if (p.M == 0 || p.N == 0 || p.K == 0) return;
     auto& a_cache = cpu_gemm_a_cache();
     if (!p.reuse_a_preq || !a_cache.matches(a, p.M, p.K)) {
@@ -1614,11 +1618,13 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     const auto* b_bytes = static_cast<const uint8_t*>(b);
 
 #if SI_X86_64
-    if (try_gemm_quant_4x4_q8(pool, features, a_cache, a, b_bytes, c, p, row_bytes, out_ldc)) return;
+    if (try_gemm_quant_4x4_q8(pool, features, a_cache, a, b_bytes, c, p, row_bytes, out_ldc, qs_policy)) return;
     if (try_gemm_quant_avx2_panel16(pool, features, a, b_bytes, c, p, row_bytes, out_ldc)) return;
     if (try_gemm_quant_avx512_panel48(pool, features, a_cache, a, b_bytes, c, p, row_bytes, out_ldc)) return;
     if (try_gemm_quant_dt16_stream(pool, a, b_bytes, c, p, row_bytes, out_ldc)) return;
     if (try_gemm_quant_blocked_x4(pool, features, a_cache, a, b_bytes, c, p, row_bytes, out_ldc)) return;
+#else
+    (void)qs_policy;
 #endif
 
     // Decode / low-M streaming fallback: parallelize across N with software prefetch ahead.
@@ -1640,7 +1646,8 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
 bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
                                  const float* x, const void* w_gate, const void* w_up, float* act,
                                  uint32_t M, uint32_t FF, uint32_t H,
-                                 DType gate_dt, DType up_dt, bool gelu) {
+                                 DType gate_dt, DType up_dt, bool gelu,
+                                 const QsPolicy& qs_policy) {
     invalidate_gemm_a_preq_cache();
 #if SI_X86_64
     // Fused M=2..6 BF16/F16 Gate+Up+GeGLU/SiLU with 64-row sequential gate/up bursts (100% DDR5 open-page bursts, 1 barrier, 1.5 KB L1D staging!).
@@ -1723,9 +1730,11 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     const auto* g_bytes = static_cast<const uint8_t*>(w_gate);
     const auto* u_bytes = static_cast<const uint8_t*>(w_up);
 
+    const uint32_t qs_lv = qs_resolve_act_levels(qs_policy, M, QsGemmRole::FfnGateUp, FF);
     const bool use_dual_15b =
         ((gate_dt == DType::NVFP4 || gate_dt == DType::NVFP4_SPLIT) ||
-         (up_dt   == DType::NVFP4 || up_dt   == DType::NVFP4_SPLIT)) && cpu_nvfp4_hi_prec_enabled();
+         (up_dt   == DType::NVFP4 || up_dt   == DType::NVFP4_SPLIT)) &&
+        cpu_nvfp4_hi_prec_enabled() && (qs_lv >= 2u);
 
     // Fused M=2..8 4x4 Q8_1 VNNI Gate+Up+SiLU/GeGLU (1 Q8_1 quantize, 1 barrier, zero intermediate DRAM traffic!).
     const bool allow_m_4x4 = (M >= 2u) && ((M <= 3u) || (features.simd == SimdLevel::Avx2Fma && M <= 8u));
@@ -1928,7 +1937,7 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     return true;
 #else
     (void)pool; (void)features; (void)x; (void)w_gate; (void)w_up; (void)act;
-    (void)M; (void)FF; (void)H; (void)gate_dt; (void)up_dt; (void)gelu;
+    (void)M; (void)FF; (void)H; (void)gate_dt; (void)up_dt; (void)gelu; (void)qs_policy;
     return false;
 #endif
 }
@@ -1937,7 +1946,8 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
                         const float* x, const void* wq, const void* wk, const void* wv,
                         float* q, float* k, float* v,
                         uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
-                        DType q_dt, DType k_dt, DType v_dt) {
+                        DType q_dt, DType k_dt, DType v_dt,
+                        const QsPolicy& qs_policy) {
     invalidate_gemm_a_preq_cache();
 #if SI_X86_64
     // Fused M=2..6 BF16/F16 QKV using linear full-K 2xM streaming (1 barrier instead of 3!).
@@ -2004,10 +2014,12 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     const std::size_t gk = KV_dim >> 2;
     const std::size_t total_g = gq + gk + gk;
 
+    const uint32_t qs_lv = qs_resolve_act_levels(qs_policy, M, QsGemmRole::Qkv, Q_dim);
     const bool use_dual_15b =
         ((q_dt == DType::NVFP4 || q_dt == DType::NVFP4_SPLIT) ||
          (k_dt == DType::NVFP4 || k_dt == DType::NVFP4_SPLIT) ||
-         (v_dt == DType::NVFP4 || v_dt == DType::NVFP4_SPLIT)) && cpu_nvfp4_hi_prec_enabled();
+         (v_dt == DType::NVFP4 || v_dt == DType::NVFP4_SPLIT)) &&
+        cpu_nvfp4_hi_prec_enabled() && (qs_lv >= 2u);
 
     // Fused M=2..8 4x4 Q8_1 VNNI QKV (1 Q8_1 quantize, 1 barrier instead of 3!).
     const bool allow_m_4x4 = (M >= 2u) && ((M <= 3u) || (features.simd == SimdLevel::Avx2Fma && M <= 8u));
@@ -2144,7 +2156,7 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     return true;
 #else
     (void)pool; (void)features; (void)x; (void)wq; (void)wk; (void)wv; (void)q; (void)k; (void)v;
-    (void)M; (void)Q_dim; (void)KV_dim; (void)H; (void)q_dt; (void)k_dt; (void)v_dt;
+    (void)M; (void)Q_dim; (void)KV_dim; (void)H; (void)q_dt; (void)k_dt; (void)v_dt; (void)qs_policy;
     return false;
 #endif
 }

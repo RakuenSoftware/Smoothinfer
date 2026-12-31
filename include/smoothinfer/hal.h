@@ -7,10 +7,11 @@
 #include <span>
 #include <vector>
 
+#include "smoothinfer/qs.h"
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 7u
+#define SI_HAL_ABI_VERSION 8u
 
 namespace si {
 
@@ -140,6 +141,8 @@ struct GemmParams {
     float a_static_scale = 0.0f;           // > 0 => StaticPerTensor activation scale (W8A8)
     W8A8ActMode w8a8_act_mode = W8A8ActMode::None;
     uint32_t a_scale_policy_id = 0u;       // Distinct ID for (w8a8_act_mode, a_static_scale)
+    QsGemmRole qs_role = QsGemmRole::General; // Semantic projection role for generalized QS routing
+    uint8_t qs_act_levels = 0u;               // Explicit activation planes (0 => resolve from Device::qs_policy())
 };
 
 // Out[t, d] = Table[token_ids[t], d] * scale
@@ -632,6 +635,10 @@ public:
     virtual Status join_aux_stream() { return Status::unimplemented("aux_stream unsupported"); }
     // Optional opt-in bounded active-spin hint for CPU devices during active hybrid GPU+CPU decode steps.
     virtual void set_active_spin(bool on) noexcept { (void)on; }
+    // Generalized backend-agnostic QS capability & policy contract (HAL ABI v8).
+    virtual QsBackendCaps qs_caps() const noexcept { return QsBackendCaps{}; }
+    virtual void set_qs_policy(const QsPolicy& policy) noexcept { qs_policy_ = policy; }
+    virtual QsPolicy qs_policy() const noexcept { return qs_policy_; }
     virtual Status synchronize() = 0;
 
     // Fast on-device zero-fill (overridden with cudaMemsetAsync / hipMemsetAsync on GPUs to avoid PCIe transfers).
@@ -1384,6 +1391,9 @@ public:
         (void)M; (void)N; (void)K; (void)w_dt; (void)alpha;
         return Status::unimplemented(info().id + ": op_sigmoid_mul_gemm not implemented");
     }
+
+protected:
+    QsPolicy qs_policy_{};
 };
 
 class Backend {

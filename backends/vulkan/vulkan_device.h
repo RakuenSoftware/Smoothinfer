@@ -127,6 +127,29 @@ public:
 
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
+    QsBackendCaps qs_caps() const noexcept override {
+        QsBackendCaps caps{};
+        caps.has_dp4a = has_dp4a_q8_;
+        caps.has_fp16_mma = has_wmma_f16_;
+        caps.has_int8_mma = has_wmma_i8_;
+        caps.supports_packed_int4_kv = true;
+        caps.supports_multiplane_gemm = false;
+        caps.max_act_planes = 2u;
+        caps.preferred_kv_arith = has_dp4a_q8_ ? QsArithmetic::GpuDp4a : QsArithmetic::ScalarF32;
+        if (has_wmma_i8_) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuInt8Mma;
+        } else if (has_wmma_f16_) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuFp16Wmma;
+        } else if (has_dp4a_q8_) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuDp4a;
+        } else {
+            caps.preferred_gemm_arith = QsArithmetic::ScalarF32;
+        }
+        return caps;
+    }
+    void set_qs_policy(const QsPolicy& policy) noexcept override {
+        qs_policy_ = policy;
+    }
 
     StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override;
 

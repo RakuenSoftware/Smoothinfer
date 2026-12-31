@@ -125,6 +125,40 @@ void CudaDevice::init_attn_runtime() {
     }
 }
 
+QsBackendCaps CudaDevice::qs_caps() const noexcept {
+    QsBackendCaps caps{};
+    caps.has_dp4a = (cc_major_ > 6) || (cc_major_ == 6 && cc_minor_ >= 1);
+    caps.has_fp16_mma = has_tensor_cores_;
+    caps.has_int8_mma = has_int8_mma_;
+    caps.has_fp8_mma = (cc_major_ > 8) || (cc_major_ == 8 && cc_minor_ >= 9);
+    caps.has_fp4_mma = has_fp4_mma_;
+    caps.has_sm120_e0m3 = has_fp4_mma_ && has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
+    caps.supports_packed_int4_kv = true;
+    caps.supports_multiplane_gemm = has_fp4_tc_;
+    caps.max_act_planes = has_fp4_tc_ ? 3u : 2u;
+    if (caps.has_sm120_e0m3) {
+        caps.preferred_kv_arith = QsArithmetic::GpuSm120E0M3;
+    } else if (caps.has_int8_mma) {
+        caps.preferred_kv_arith = QsArithmetic::GpuInt8Mma;
+    } else if (caps.has_dp4a) {
+        caps.preferred_kv_arith = QsArithmetic::GpuDp4a;
+    } else {
+        caps.preferred_kv_arith = QsArithmetic::ScalarF32;
+    }
+    if (caps.has_fp4_mma || has_fp4_tc_) {
+        caps.preferred_gemm_arith = QsArithmetic::GpuFp4Mma;
+    } else if (caps.has_int8_mma) {
+        caps.preferred_gemm_arith = QsArithmetic::GpuInt8Mma;
+    } else if (caps.has_fp16_mma) {
+        caps.preferred_gemm_arith = QsArithmetic::GpuFp16Wmma;
+    } else if (caps.has_dp4a) {
+        caps.preferred_gemm_arith = QsArithmetic::GpuDp4a;
+    } else {
+        caps.preferred_gemm_arith = QsArithmetic::ScalarF32;
+    }
+    return caps;
+}
+
 Status CudaDevice::op_qk_norm_rope(Stream&, Buffer& q, Buffer& k,
                        const Buffer* q_norm_w, const Buffer* k_norm_w,
                        const QkNormRopeParams& p) {
