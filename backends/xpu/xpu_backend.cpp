@@ -2466,7 +2466,13 @@ public:
         const uint32_t v_rht = kv_v_rht_block(p.kv_dtype);
         const bool do_k_rht = (k_rht > 0u && p.head_dim >= k_rht && (p.head_dim % k_rht) == 0u);
         const bool do_v_rht = (v_rht > 0u && p.head_dim >= v_rht && (p.head_dim % v_rht) == 0u);
-        if (!do_k_rht && !do_v_rht) {
+        const uint32_t kv_dt_x = static_cast<uint32_t>(p.kv_dtype);
+        const bool hd_std_x = (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u);
+        const uint32_t max_kv_x = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+        const uint32_t min_kv_x = (p.sliding_window > 0u && max_kv_x > p.sliding_window) ? (max_kv_x - p.sliding_window) : 0u;
+        const bool xpu_sk_native = (p.seq_q == 1u) && (kv_dt_x >= 15u && kv_dt_x <= 20u) &&
+                                   hd_std_x && (max_kv_x > min_kv_x) && ((max_kv_x - min_kv_x) >= 128u);
+        if ((!do_k_rht && !do_v_rht) || xpu_sk_native) {
             return op_attention_impl(q, k, v, out, p);
         }
         const Buffer* q_eff = &q;
@@ -2617,10 +2623,31 @@ public:
                                 }
 
                                 float qf[kNB16];
-                                float am_l = 0.0f;
                                 const uint32_t q_base = h * HD_V;
+                                const uint32_t k_rht_b = kv_k_rht_block_xpu(kv_dt);
                                 for (uint32_t b = 0u; b < kNB16; ++b) {
-                                    qf[b] = qp[q_base + (b << 4u) + lid];
+                                    const uint32_t d = (b << 4u) + lid;
+                                    float v = qp[q_base + d];
+                                    if (k_rht_b == 32u && (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u)) v = -v;
+                                    qf[b] = v;
+                                }
+                                if (k_rht_b == 32u) {
+                                    for (uint32_t b = 0u; b < kNB16; ++b) {
+                                        float x = qf[b];
+                                        for (uint32_t xm = 1u; xm < 16u; xm <<= 1u) {
+                                            const float o = sycl::permute_group_by_xor(sg, x, xm);
+                                            x = ((lid & xm) != 0u) ? (o - x) : (x + o);
+                                        }
+                                        qf[b] = x;
+                                    }
+                                    for (uint32_t b = 0u; b < kNB16; b += 2u) {
+                                        const float u = qf[b], w = qf[b + 1u];
+                                        qf[b]      = (u + w) * 0.17677669529663688f;
+                                        qf[b + 1u] = (u - w) * 0.17677669529663688f;
+                                    }
+                                }
+                                float am_l = 0.0f;
+                                for (uint32_t b = 0u; b < kNB16; ++b) {
                                     am_l = sycl::fmax(am_l, sycl::fabs(qf[b]));
                                 }
                                 const float am_h = sycl::reduce_over_group(sg, am_l, sycl::maximum<float>{});
@@ -2823,8 +2850,34 @@ public:
                                     }
                                 }
                                 const float inv = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+                                auto sg_r = item.get_sub_group();
+                                const uint32_t v_rht_b = kv_v_rht_block_xpu(kv_dt);
+                                for (uint32_t b = 0u; b < kNB16; ++b) acc[b] *= inv;
+                                if (v_rht_b == 16u || v_rht_b == 32u) {
+                                    for (uint32_t b = 0u; b < kNB16; ++b) {
+                                        float x = acc[b];
+                                        for (uint32_t xm = 1u; xm < 16u; xm <<= 1u) {
+                                            const float o = sycl::permute_group_by_xor(sg_r, x, xm);
+                                            x = ((lid & xm) != 0u) ? (o - x) : (x + o);
+                                        }
+                                        acc[b] = x;
+                                    }
+                                    if (v_rht_b == 32u) {
+                                        for (uint32_t b = 0u; b < kNB16; b += 2u) {
+                                            const float u = acc[b], w = acc[b + 1u];
+                                            acc[b]      = (u + w) * 0.17677669529663688f;
+                                            acc[b + 1u] = (u - w) * 0.17677669529663688f;
+                                        }
+                                    } else {
+                                        for (uint32_t b = 0u; b < kNB16; ++b) acc[b] *= 0.25f;
+                                    }
+                                    for (uint32_t b = 0u; b < kNB16; ++b) {
+                                        const uint32_t d = (b << 4u) + lid;
+                                        if (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u) acc[b] = -acc[b];
+                                    }
+                                }
                                 float* dst = op + static_cast<std::size_t>(h) * HD_V;
-                                for (uint32_t b = 0u; b < kNB16; ++b) dst[(b << 4u) + lid] = acc[b] * inv;
+                                for (uint32_t b = 0u; b < kNB16; ++b) dst[(b << 4u) + lid] = acc[b];
                             });
                         });
                     };

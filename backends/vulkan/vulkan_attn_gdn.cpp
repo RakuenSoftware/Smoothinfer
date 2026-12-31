@@ -108,8 +108,19 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
                                          &rpc, sizeof(rpc), total_qh * (p.head_dim >> 5u), 1, 1, 1u << 1); !st) return st;
         q_eff = rht_q_buf_.get();
     }
+    const float scale_chk = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
+    const uint32_t kv_dt_v = static_cast<uint32_t>(p.kv_dtype);
+    const bool is_fp_micro_v = (kv_dt_v >= 15u && kv_dt_v <= 20u);
+    const uint32_t hi_fp_v = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : ((p.head_dim == 256u) ? 2u : 3u));
+    const uint32_t hp_fp_v = (scale_chk > 0.25f || kv_dt_v == 16u || kv_dt_v == 20u) ? 1u : 0u;
+    const bool hd_std_v = (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u);
+    const bool can_wmma_v = (p.seq_q >= 16u) && is_fp_micro_v && hd_std_v && has_attn_wmma_i8_[hi_fp_v][hp_fp_v];
+    const uint32_t max_kv0_v = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+    const uint32_t min_kv0_v = (p.sliding_window > 0u && max_kv0_v > p.sliding_window) ? (max_kv0_v - p.sliding_window) : 0u;
+    const uint32_t max_kva_v = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
+    const bool dp4a_fused_reduce = is_fp_micro_v && has_splitk_gqa_dp4a_ && !can_wmma_v && hd_std_v && (max_kva_v > min_kv0_v);
     if (Status st = op_attention_impl(*q_eff, k, v, out, p); !st) return st;
-    if (do_v_rht) {
+    if (do_v_rht && !dp4a_fused_reduce) {
         const uint32_t total_oh = p.seq_q * p.n_heads;
         const RhtPush rpc{total_oh, p.head_dim, v_rht, 0u};
         if (Status st = dispatch_compute(pipe_rht_heads_, {&out, &out},
@@ -167,7 +178,7 @@ Status VulkanDevice::op_attention_impl(const Buffer& q, const Buffer& k, const B
 
             struct ReducePush {
                 uint32_t n_heads, head_dim, num_splits, kv_dtype;
-            } rpc{p.n_heads, p.head_dim, num_splits, kv_dt};
+            } rpc{p.n_heads, p.head_dim, num_splits, kv_dt | 0x10000u};
             return dispatch_compute(pipe_attention_reduce_, {attn_po_buf_.get(), attn_ml_buf_.get(), &out},
                                     &rpc, sizeof(rpc), p.n_heads, p.seq_q, 1, 1u << 2);
         }

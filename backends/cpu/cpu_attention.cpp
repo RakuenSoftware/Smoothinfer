@@ -3183,24 +3183,44 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
     const bool do_k_rht = (k_rht > 0u && p.head_dim >= k_rht && (p.head_dim % k_rht) == 0u);
     const bool do_v_rht = (v_rht > 0u && p.head_dim >= v_rht && (p.head_dim % v_rht) == 0u);
 
-    std::vector<float> q_rot;
+    thread_local std::vector<float> q_rot;
     const float* q_eff = q;
     if (do_k_rht) {
         const std::size_t n_qh = static_cast<std::size_t>(p.seq_q) * p.n_heads;
-        q_rot.resize(n_qh * p.head_dim);
-        std::memcpy(q_rot.data(), q, q_rot.size() * sizeof(float));
-        for (std::size_t idx = 0u; idx < n_qh; ++idx) {
-            kv_rht_block_rotate(q_rot.data() + idx * p.head_dim, p.head_dim, k_rht);
+        const std::size_t need = n_qh * p.head_dim;
+        if (q_rot.size() < need) q_rot.resize(need);
+        float* const q_rot_ptr = q_rot.data();
+        if (n_qh >= 64u) {
+            pool.parallel_for(n_qh, [q, q_rot_ptr, hd = p.head_dim, k_rht](std::size_t b, std::size_t e) {
+                for (std::size_t idx = b; idx < e; ++idx) {
+                    float* dst = q_rot_ptr + idx * hd;
+                    std::memcpy(dst, q + idx * hd, hd * sizeof(float));
+                    kv_rht_block_rotate(dst, hd, k_rht);
+                }
+            });
+        } else {
+            std::memcpy(q_rot_ptr, q, need * sizeof(float));
+            for (std::size_t idx = 0u; idx < n_qh; ++idx) {
+                kv_rht_block_rotate(q_rot_ptr + idx * p.head_dim, p.head_dim, k_rht);
+            }
         }
-        q_eff = q_rot.data();
+        q_eff = q_rot_ptr;
     }
 
     attention_f32_impl(pool, simd, q_eff, k, v, out, p);
 
     if (do_v_rht) {
         const std::size_t n_oh = static_cast<std::size_t>(p.seq_q) * p.n_heads;
-        for (std::size_t idx = 0u; idx < n_oh; ++idx) {
-            kv_rht_block_unrotate(out + idx * p.head_dim, p.head_dim, v_rht);
+        if (n_oh >= 64u) {
+            pool.parallel_for(n_oh, [&](std::size_t b, std::size_t e) {
+                for (std::size_t idx = b; idx < e; ++idx) {
+                    kv_rht_block_unrotate(out + idx * p.head_dim, p.head_dim, v_rht);
+                }
+            });
+        } else {
+            for (std::size_t idx = 0u; idx < n_oh; ++idx) {
+                kv_rht_block_unrotate(out + idx * p.head_dim, p.head_dim, v_rht);
+            }
         }
     }
 }

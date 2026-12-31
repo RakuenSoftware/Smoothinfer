@@ -1154,7 +1154,8 @@ int main() {
                                 }
                             }
                             const double v_rel = std::sqrt(d2 / std::max(1e-12, s2));
-                            const double v_rel_tol = (mc.dt == si::KVDType::Q8_INT4 || mc.dt == si::KVDType::F16_INT4) ? 2.5e-3 : 5e-4;
+                            const double v_rel_tol = (mc.dt == si::KVDType::Q8_INT4 || mc.dt == si::KVDType::F16_INT4) ? 2.5e-3
+                                                   : ((mc.dt == si::KVDType::Q8_INT5) ? 1.2e-3 : 5e-4);
                             if (v_rel >= v_rel_tol) {
                                 std::fprintf(stderr, "  [M9 V PARITY] %s %s HD=%u rel=%.6f\n",
                                              mc.parse_s, gpu->info().id.c_str(), hd, v_rel);

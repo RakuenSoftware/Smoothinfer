@@ -154,8 +154,91 @@ void kv_fwht_unrotate(float* y, uint32_t n) noexcept {
     }
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+namespace {
+__attribute__((target("avx2")))
+inline __m256 avx2_wht8(__m256 v) noexcept {
+    const __m256 s1_mask = _mm256_setr_ps(1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f);
+    const __m256 s2_mask = _mm256_setr_ps(1.0f,  1.0f, -1.0f, -1.0f, 1.0f,  1.0f, -1.0f, -1.0f);
+    const __m256 s4_mask = _mm256_setr_ps(1.0f,  1.0f,  1.0f,  1.0f, -1.0f, -1.0f, -1.0f, -1.0f);
+    v = _mm256_add_ps(_mm256_mul_ps(v, s1_mask), _mm256_permute_ps(v, 0xB1));
+    v = _mm256_add_ps(_mm256_mul_ps(v, s2_mask), _mm256_permute_ps(v, 0x4E));
+    v = _mm256_add_ps(_mm256_mul_ps(v, s4_mask), _mm256_permute2f128_ps(v, v, 0x01));
+    return v;
+}
+
+__attribute__((target("avx2")))
+inline __m256 avx2_sign_xor(uint32_t off) noexcept {
+    const uint32_t bits = kKvI4rSigns[(off >> 5) & 15u] >> (off & 31u);
+    const __m256i sh = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256i b = _mm256_sllv_epi32(_mm256_set1_epi32(static_cast<int>(bits)), sh);
+    return _mm256_castsi256_ps(_mm256_and_si256(b, _mm256_set1_epi32(static_cast<int>(0x80000000u))));
+}
+
+__attribute__((target("avx2")))
+void kv_rht_block_avx2(float* x, uint32_t head_dim, uint32_t blk, bool fwd) noexcept {
+    const __m256 v_inv = _mm256_set1_ps((blk == 16u) ? 0.25f : 0.17677669529663688f);
+    if (blk == 16u) {
+        for (uint32_t off = 0u; off < head_dim; off += 16u) {
+            __m256 v0 = _mm256_loadu_ps(x + off);
+            __m256 v1 = _mm256_loadu_ps(x + off + 8u);
+            const __m256 m0 = avx2_sign_xor(off);
+            const __m256 m1 = avx2_sign_xor(off + 8u);
+            if (fwd) { v0 = _mm256_xor_ps(v0, m0); v1 = _mm256_xor_ps(v1, m1); }
+            v0 = avx2_wht8(v0); v1 = avx2_wht8(v1);
+            __m256 r0 = _mm256_mul_ps(_mm256_add_ps(v0, v1), v_inv);
+            __m256 r1 = _mm256_mul_ps(_mm256_sub_ps(v0, v1), v_inv);
+            if (!fwd) { r0 = _mm256_xor_ps(r0, m0); r1 = _mm256_xor_ps(r1, m1); }
+            _mm256_storeu_ps(x + off, r0);
+            _mm256_storeu_ps(x + off + 8u, r1);
+        }
+    } else {
+        for (uint32_t off = 0u; off < head_dim; off += 32u) {
+            __m256 v0 = _mm256_loadu_ps(x + off);
+            __m256 v1 = _mm256_loadu_ps(x + off + 8u);
+            __m256 v2 = _mm256_loadu_ps(x + off + 16u);
+            __m256 v3 = _mm256_loadu_ps(x + off + 24u);
+            const __m256 m0 = avx2_sign_xor(off);
+            const __m256 m1 = avx2_sign_xor(off + 8u);
+            const __m256 m2 = avx2_sign_xor(off + 16u);
+            const __m256 m3 = avx2_sign_xor(off + 24u);
+            if (fwd) {
+                v0 = _mm256_xor_ps(v0, m0); v1 = _mm256_xor_ps(v1, m1);
+                v2 = _mm256_xor_ps(v2, m2); v3 = _mm256_xor_ps(v3, m3);
+            }
+            v0 = avx2_wht8(v0); v1 = avx2_wht8(v1); v2 = avx2_wht8(v2); v3 = avx2_wht8(v3);
+            __m256 a0 = _mm256_add_ps(v0, v1), a1 = _mm256_sub_ps(v0, v1);
+            __m256 a2 = _mm256_add_ps(v2, v3), a3 = _mm256_sub_ps(v2, v3);
+            __m256 r0 = _mm256_mul_ps(_mm256_add_ps(a0, a2), v_inv);
+            __m256 r1 = _mm256_mul_ps(_mm256_add_ps(a1, a3), v_inv);
+            __m256 r2 = _mm256_mul_ps(_mm256_sub_ps(a0, a2), v_inv);
+            __m256 r3 = _mm256_mul_ps(_mm256_sub_ps(a1, a3), v_inv);
+            if (!fwd) {
+                r0 = _mm256_xor_ps(r0, m0); r1 = _mm256_xor_ps(r1, m1);
+                r2 = _mm256_xor_ps(r2, m2); r3 = _mm256_xor_ps(r3, m3);
+            }
+            _mm256_storeu_ps(x + off, r0);
+            _mm256_storeu_ps(x + off + 8u, r1);
+            _mm256_storeu_ps(x + off + 16u, r2);
+            _mm256_storeu_ps(x + off + 24u, r3);
+        }
+    }
+}
+inline bool has_cpu_avx2_rht() noexcept {
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+}
+} // namespace
+#endif
+
 void kv_rht_block_rotate(float* x, uint32_t head_dim, uint32_t blk) noexcept {
     if (blk < 2u || !is_pow2(blk) || head_dim < blk || (head_dim % blk) != 0u) return;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if ((blk == 16u || blk == 32u) && has_cpu_avx2_rht()) {
+        kv_rht_block_avx2(x, head_dim, blk, true);
+        return;
+    }
+#endif
     const float inv = 1.0f / std::sqrt(static_cast<float>(blk));
     for (uint32_t off = 0u; off < head_dim; off += blk) {
         for (uint32_t i = 0u; i < blk; ++i) {
@@ -168,6 +251,12 @@ void kv_rht_block_rotate(float* x, uint32_t head_dim, uint32_t blk) noexcept {
 
 void kv_rht_block_unrotate(float* y, uint32_t head_dim, uint32_t blk) noexcept {
     if (blk < 2u || !is_pow2(blk) || head_dim < blk || (head_dim % blk) != 0u) return;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if ((blk == 16u || blk == 32u) && has_cpu_avx2_rht()) {
+        kv_rht_block_avx2(y, head_dim, blk, false);
+        return;
+    }
+#endif
     const float inv = 1.0f / std::sqrt(static_cast<float>(blk));
     for (uint32_t off = 0u; off < head_dim; off += blk) {
         fwht_inplace(y + off, blk);
