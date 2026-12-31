@@ -59,13 +59,46 @@ void main() {
 
     float inv_l = (l_global > 0.0) ? (1.0 / l_global) : 0.0;
     uint o_base = (qi * pc.n_heads + h) * pc.head_dim;
-    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
+    uint base_dt = pc.kv_dtype & 0xFFu;
+    uint v_rht = ((pc.kv_dtype & 0x10000u) != 0u) ? kv_v_rht_block(base_dt) : 0u;
+    if ((base_dt == 3u || base_dt == 4u) && is_pow2(pc.head_dim)) {
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;
         }
         fwht_shared(tid, pc.head_dim);
         float inv_sq = inversesqrt(float(pc.head_dim));
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) {
+                float ov = s_vec[d] * inv_sq;
+                O[o_base + d] = sign_bit(d) ? -ov : ov;
+            }
+        }
+    } else if (v_rht > 0u && pc.head_dim >= v_rht && (pc.head_dim % v_rht) == 0u) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;
+        }
+        barrier();
+        uint half_blk = v_rht >> 1u;
+        uint pairs = pc.head_dim >> 1u;
+        for (uint st = 1u; st < v_rht; st <<= 1u) {
+            for (uint p = tid; p < pairs; p += 64u) {
+                uint b_id = p / half_blk;
+                uint lp = p % half_blk;
+                uint g = lp / st;
+                uint j = lp % st;
+                uint i0 = b_id * v_rht + g * (st << 1u) + j;
+                uint i1 = i0 + st;
+                float a = s_vec[i0];
+                float b = s_vec[i1];
+                s_vec[i0] = a + b;
+                s_vec[i1] = a - b;
+            }
+            barrier();
+        }
+        float inv_sq = (v_rht == 16u) ? 0.25 : 0.17677669529663688;
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) {

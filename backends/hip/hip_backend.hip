@@ -2128,7 +2128,13 @@ public:
         const uint32_t v_rht = kv_v_rht_block(p.kv_dtype);
         const bool do_k_rht = (k_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
         const bool do_v_rht = (v_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
-        if (!do_k_rht && !do_v_rht) {
+        const uint32_t kv_dt_h = static_cast<uint32_t>(p.kv_dtype);
+        const uint32_t gqa_h = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 0u;
+        const bool hd_std_h = (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u);
+        const bool hip_dec_native = (p.seq_q >= 1u && p.seq_q <= 16u) && (p.seq_q == 1u || p.causal) &&
+                                    hd_std_h && (gqa_h >= 1u && gqa_h <= 16u) &&
+                                    (kv_dt_h >= 15u && kv_dt_h <= 20u);
+        if ((!do_k_rht && !do_v_rht) || hip_dec_native) {
             return op_attention_impl(q, k, v, out, p);
         }
         (void)hipSetDevice(dev_id_);

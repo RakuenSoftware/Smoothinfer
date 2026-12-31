@@ -116,7 +116,7 @@ bool launch_decode_sm120_e0m3(
     uint32_t pos_offset, float scale, uint32_t causal, uint32_t sliding_window,
     float logit_softcap, uint32_t head_dim, uint32_t kv_dt,
     bool split_k, uint32_t num_splits, float* partial_o, float* partial_ml,
-    const uint32_t* pos_ptr);
+    const uint32_t* pos_ptr, bool use_pdl = false);
 
 void CudaDevice::init_attn_runtime() {
     prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_qk_norm_rope));
@@ -188,7 +188,7 @@ Status CudaDevice::op_qk_norm_rope_kv_store(Stream&, Buffer& q,
     q8_preq_invalidate(q);
     const uint32_t dt = static_cast<uint32_t>(kv_dtype);
     if (p.tokens == 0u || p.head_dim == 0u || p.head_dim > 512u || (p.head_dim & 1u) != 0u ||
-        (dt != 0u && dt != 1u && dt != 2u && (dt < 5u || dt > 14u))) {
+        (dt != 0u && dt != 1u && dt != 2u && (dt < 5u || dt > 20u))) {
         return Status::unimplemented("cuda op_qk_norm_rope_kv_store: unsupported kv_dtype/head_dim");
     }
     cudaSetDevice(dev_id_);
@@ -445,16 +445,19 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
         if (!out_st || num_splits <= 1u) return true;
         const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
         out_st = launch_attention_reduce(*fa2_splitk_po_, *fa2_splitk_ml_, out,
-                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt, red_blk, false);
+                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u, red_blk, false);
         return true;
     }
 
-    const std::size_t hi_smem_req = (256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
+    const bool is_f16_pv_sk = (kv_dt >= 15u && kv_dt <= 20u);
+    const std::size_t hi_smem_req = is_f16_pv_sk
+        ? ((p.head_dim <= 128u && kv_dt != 16u && kv_dt != 20u)
+            ? ((256u + 32u) * p.head_dim + p.head_dim * 16u * sizeof(uint32_t))
+            : (256u * p.head_dim + std::max<std::size_t>(((kv_dt == 16u || kv_dt == 20u) ? 64u : 32u) * p.head_dim, p.head_dim * 16u * sizeof(uint32_t))))
+        : ((256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t));
     const bool use_hi_q = !env_lo_q && (hi_smem_req + 2048u <= max_optin_smem_) && (env_hi_q || true);
     auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK, bool HQ>() {
-        constexpr std::size_t kVtBytes = (HD_V * 9u * sizeof(uint32_t) > 32u * (HD_V + 16u))
-                                       ? (HD_V * 9u * sizeof(uint32_t)) : (32u * (HD_V + 16u));
-        constexpr std::size_t kDynSmem = ((HQ ? 256u : 128u) + 32u) * (HD_V + 16u) + kVtBytes;
+        constexpr std::size_t kDynSmem = si::gpu::fa2_i8_tc_dyn_smem<HD_V, DT_V, HQ>();
         if constexpr (kDynSmem > 49152u) {
             configure_optin_smem_once<si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK, HQ>>(kDynSmem);
         }
@@ -487,7 +490,7 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     if (!out_st || num_splits <= 1u) return true;
     const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
     out_st = launch_attention_reduce(*fa2_splitk_po_, *fa2_splitk_ml_, out,
-                                     p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt, red_blk, false);
+                                     p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u, red_blk, false);
     return true;
 }
 
@@ -521,9 +524,9 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         const uint32_t cap_splits = (p.seq_q == 1u && p.sliding_window > 0u && p.sliding_window <= 2048u)
             ? 32u : ((p.seq_q == 1u) ? 128u : 16u);
         const uint32_t desired_ctas = (p.seq_q == 1u && eff_span >= 4096u)
-            ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 3u : 4u))
+            ? std::max<uint32_t>(96u, num_sms_ * 4u)
             : ((p.seq_q == 1u && eff_span >= 1024u)
-                ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 2u : 3u))
+                ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 3u : 3u))
                 : (capturing_graph_ ? 96u : std::max<uint32_t>(32u, num_sms_ * 2u)));
         const uint32_t target_splits = std::min<uint32_t>(
             cap_splits, std::max<uint32_t>(1u, (desired_ctas + base_blks - 1u) / base_blks));
@@ -563,7 +566,8 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
                     p.head_dim, kv_dt, num_splits > 1u, num_splits,
                     (num_splits > 1u) ? static_cast<float*>(splitk_po_->native_handle()) : nullptr,
                     (num_splits > 1u) ? static_cast<float*>(splitk_ml_->native_handle()) : nullptr,
-                    capturing_graph_ ? d_pos_ : nullptr)) {
+                    capturing_graph_ ? d_pos_ : nullptr,
+                    has_pdl_ && p.seq_q == 1u)) {
                 return false;
             }
         } else {
@@ -584,7 +588,7 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         if (!out_st || num_splits <= 1u) return true;
         const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
         out_st = launch_attention_reduce(*splitk_po_, *splitk_ml_, out,
-                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt, red_blk,
+                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u, red_blk,
                                          has_pdl_ && p.seq_q == 1u);
         return true;
     }
@@ -717,7 +721,7 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         if (!out_st) return true;
         const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
         out_st = launch_attention_reduce(*splitk_po_, *splitk_ml_, out,
-                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt,
+                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u,
                                          red_blk, has_pdl_ && p.seq_q == 1u);
         return true;
     }
@@ -823,7 +827,9 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
     // 0b. Blackwell SM120/SM121 Native FP4 Tensor Core Hybrid FA2 (OMMA.SF.16864.UE4M3.4X — ZERO NVFP4 V conversion!):
     {
         const int fp4_mode = sm120_fp4_attn_mode();
-        const bool is_e0m3_pre = (kv_dt >= 11u && kv_dt <= 16u) &&
+        static const bool force_e0m3_1p_pre = env_flag_enabled("SI_FORCE_SM120_E0M3_PREFILL");
+        const bool is_e0m3_pre = ((kv_dt >= 11u && kv_dt <= 14u) ||
+            ((kv_dt == 15u || kv_dt == 16u) && force_e0m3_1p_pre)) &&
             has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
         const bool eligible_dt = (kv_dt == 9u || kv_dt == 5u || kv_dt == 10u || is_e0m3_pre);
         const bool auto_sm120_fp4 = (fp4_mode < 0) && eligible_dt;
@@ -881,16 +887,18 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         dim3 grd(g.q_blks, g.h_blks);
         static const bool env_hi_q2 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
         static const bool env_lo_q2 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
-        const std::size_t vt_bytes2 = std::max<std::size_t>(p.head_dim * 9u * sizeof(uint32_t), 32u * (p.head_dim + 16u));
-        const std::size_t hi_smem_req2 = (2u * fa2_br + 32u) * (p.head_dim + 16u) + vt_bytes2;
-        const std::size_t static_smem_pad = (p.head_dim == 512u) ? 24576u : 6144u;
+        const bool is_f16_pv2 = (kv_dt >= 15u && kv_dt <= 20u);
+        const bool is_f16_k2  = (kv_dt == 12u || kv_dt == 14u || kv_dt == 16u || kv_dt == 20u);
+        const std::size_t hi_smem_req2 = is_f16_pv2
+            ? ((p.head_dim <= 128u && !is_f16_k2)
+                ? ((2u * fa2_br + 32u) * p.head_dim + p.head_dim * 16u * sizeof(uint32_t))
+                : ((2u * fa2_br) * p.head_dim + std::max<std::size_t>((is_f16_k2 ? 64u : 32u) * p.head_dim, p.head_dim * 16u * sizeof(uint32_t))))
+            : ((2u * fa2_br + 32u) * (p.head_dim + 16u) + std::max<std::size_t>(p.head_dim * 9u * sizeof(uint32_t), 32u * (p.head_dim + 16u)));
+        const std::size_t static_smem_pad = (p.head_dim == 512u) ? 20480u : 2048u;
         const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 + static_smem_pad <= max_optin_smem_) &&
                                (env_hi_q2 || true);
         auto launch_i8_hq = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool HQ>() {
-            constexpr uint32_t kBrV = (HD_V == 512u) ? 32u : 128u;
-            constexpr std::size_t kVtBytes = (HD_V * 9u * sizeof(uint32_t) > 32u * (HD_V + 16u))
-                                           ? (HD_V * 9u * sizeof(uint32_t)) : (32u * (HD_V + 16u));
-            constexpr std::size_t kDynSmem = ((HQ ? (2u * kBrV) : kBrV) + 32u) * (HD_V + 16u) + kVtBytes;
+            constexpr std::size_t kDynSmem = si::gpu::fa2_i8_tc_dyn_smem<HD_V, DT_V, HQ>();
             if constexpr (kDynSmem > 49152u) {
                 configure_optin_smem_once<si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, false, HQ>>(kDynSmem);
             }
@@ -991,6 +999,21 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
     const bool do_k_rht = (k_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
     const bool do_v_rht = (v_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
     if (!do_k_rht && !do_v_rht) {
+        return op_attention_impl(q, k, v, out, p);
+    }
+    // Native in-kernel RHT fusion (zero k_rht_heads launches, zero rht_q_buf_ traffic!) covers:
+    //  1) Decode/SplitK GQA & SM120 E0M3 (seq_q <= 16, HD in {64,128,256,512}, gqa in 1..16)
+    //  2) Prefill FA2 INT8 TC & SM120 E0M3 (seq_q >= 8, has_int8_mma_, HD in {64,128,256,512})
+    static const bool disable_nvfp4_fa2_i8 = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
+    const bool hd_std = (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u);
+    const uint32_t gqa = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 0u;
+    const uint32_t fa2_br = (p.head_dim == 512u) ? 32u : 128u;
+    const std::size_t i8_smem_req = (fa2_br + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
+    const bool dec_native = (p.seq_q >= 1u && p.seq_q <= 16u) && (p.seq_q == 1u || p.causal) &&
+                            hd_std && (gqa >= 1u && gqa <= 16u);
+    const bool pre_native = (p.seq_q > 16u) && has_int8_mma_ && hd_std && (gqa >= 1u) &&
+                            (i8_smem_req <= max_optin_smem_) && !disable_nvfp4_fa2_i8;
+    if (dec_native || pre_native) {
         return op_attention_impl(q, k, v, out, p);
     }
     cudaSetDevice(dev_id_);

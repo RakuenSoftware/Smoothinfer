@@ -368,6 +368,56 @@ __host__ __device__ constexpr std::size_t sm120_fa2_dyn_smem() {
     }
 }
 
+__device__ __forceinline__ bool sm120_rht_sign_bit(uint32_t d) {
+    static constexpr uint32_t kSigns[16] = {
+        0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+        0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+        0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+        0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u,
+    };
+    return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u;
+}
+
+template <uint32_t NTILES, uint32_t ROW_STRIDE = 4u, bool DO_R1 = (ROW_STRIDE == 4u)>
+__device__ __forceinline__ void sm120_rht16_mma_epilogue_inv(float o_acc[NTILES][ROW_STRIDE],
+                                                             uint32_t d_tile_base, uint32_t tig) {
+#if defined(__CUDACC__)
+    const bool hi1 = (tig & 1u) != 0u;
+    const bool hi2 = (tig & 2u) != 0u;
+    auto wht16_pair = [&](uint32_t nt0, uint32_t nt1, uint32_t r_off) {
+        float a0 = o_acc[nt0][r_off + 0u], a1 = o_acc[nt0][r_off + 1u];
+        float b0 = o_acc[nt1][r_off + 0u], b1 = o_acc[nt1][r_off + 1u];
+        float t0 = a0 + a1, t1 = a0 - a1; a0 = t0; a1 = t1;
+        float t2 = b0 + b1, t3 = b0 - b1; b0 = t2; b1 = t3;
+        float oa0 = __shfl_xor_sync(0xFFFFFFFFu, a0, 1), oa1 = __shfl_xor_sync(0xFFFFFFFFu, a1, 1);
+        float ob0 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1), ob1 = __shfl_xor_sync(0xFFFFFFFFu, b1, 1);
+        a0 = hi1 ? (oa0 - a0) : (a0 + oa0); a1 = hi1 ? (oa1 - a1) : (a1 + oa1);
+        b0 = hi1 ? (ob0 - b0) : (b0 + ob0); b1 = hi1 ? (ob1 - b1) : (b1 + ob1);
+        oa0 = __shfl_xor_sync(0xFFFFFFFFu, a0, 2); oa1 = __shfl_xor_sync(0xFFFFFFFFu, a1, 2);
+        ob0 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2); ob1 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
+        a0 = hi2 ? (oa0 - a0) : (a0 + oa0); a1 = hi2 ? (oa1 - a1) : (a1 + oa1);
+        b0 = hi2 ? (ob0 - b0) : (b0 + ob0); b1 = hi2 ? (ob1 - b1) : (b1 + ob1);
+        o_acc[nt0][r_off + 0u] = a0 + b0; o_acc[nt1][r_off + 0u] = a0 - b0;
+        o_acc[nt0][r_off + 1u] = a1 + b1; o_acc[nt1][r_off + 1u] = a1 - b1;
+    };
+    #pragma unroll
+    for (uint32_t nt = 0u; nt < NTILES; nt += 2u) {
+        wht16_pair(nt, nt + 1u, 0u);
+        if constexpr (DO_R1) wht16_pair(nt, nt + 1u, 2u);
+    }
+    #pragma unroll
+    for (uint32_t nt = 0u; nt < NTILES; ++nt) {
+        const uint32_t dc = (d_tile_base + nt) * 8u + (tig << 1u);
+        const float s0 = sm120_rht_sign_bit(dc)      ? -0.25f : 0.25f;
+        const float s1 = sm120_rht_sign_bit(dc + 1u) ? -0.25f : 0.25f;
+        o_acc[nt][0] *= s0; o_acc[nt][1] *= s1;
+        if constexpr (DO_R1) { o_acc[nt][2] *= s0; o_acc[nt][3] *= s1; }
+    }
+#else
+    (void)o_acc; (void)d_tile_base; (void)tig;
+#endif
+}
+
 template <uint32_t HD, uint32_t KV_DT, bool SPLIT_K = false, bool HI_PREC_Q = false, int P_LEVELS = 2, int E0M3_MODE = 0>
 __device__ __forceinline__ void
 sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
@@ -1779,7 +1829,7 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
             }
         };
 
-        constexpr int kPvUnroll = (E0M3_MODE == 1 || E0M3_MODE == 2) ? 1 : 8;
+        constexpr int kPvUnroll = (E0M3_MODE >= 1) ? 1 : 8;
         #pragma unroll kPvUnroll
         for (uint32_t bi = 0u; bi < kBPerWarp; ++bi) {
             const uint32_t b_blk = b_base + bi;
@@ -2238,6 +2288,9 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
         return;
     }
 
+    if constexpr (E0M3_MODE == 3) {
+        sm120_rht16_mma_epilogue_inv<kNTiles, 4u, true>(o_acc, d_tile_base, tig);
+    }
     const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     if (tq0 < seq_q) {
@@ -3749,6 +3802,9 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
             }
         }
     } else {
+        if constexpr (E0M3_MODE == 3) {
+            sm120_rht16_mma_epilogue_inv<kNTiles, kRowStride, HAS_R1>(o_acc, d_tile_base, tig);
+        }
         const float inv0 = (l0 > 0.0f) ? fa2_rcp_approx(l0) : 0.0f;
         if (valid0) {
             float* out0 = O + (static_cast<std::size_t>(tq0) * n_heads + h0) * HD;

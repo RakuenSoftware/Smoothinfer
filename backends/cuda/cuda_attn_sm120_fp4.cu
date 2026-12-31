@@ -33,11 +33,13 @@ struct CuDriverApi {
                                            unsigned int, unsigned int, unsigned int,
                                            unsigned int, unsigned int, unsigned int,
                                            unsigned int, CUstream, void**, void**);
+    using FnLaunchKernelEx  = CUresult (*)(const CUlaunchConfig*, CUfunction, void**, void**);
     FnModuleLoadData  module_load_data = nullptr;
     FnModuleUnload    module_unload    = nullptr;
     FnModuleGetFunc   module_get_func  = nullptr;
     FnFuncSetAttr     func_set_attr    = nullptr;
     FnLaunchKernel    launch_kernel    = nullptr;
+    FnLaunchKernelEx  launch_kernel_ex = nullptr;
     bool ready = false;
 
     static const CuDriverApi& get() {
@@ -51,6 +53,7 @@ struct CuDriverApi {
             a.module_get_func  = reinterpret_cast<FnModuleGetFunc>(::dlsym(lib, "cuModuleGetFunction"));
             a.func_set_attr    = reinterpret_cast<FnFuncSetAttr>(::dlsym(lib, "cuFuncSetAttribute"));
             a.launch_kernel    = reinterpret_cast<FnLaunchKernel>(::dlsym(lib, "cuLaunchKernel"));
+            a.launch_kernel_ex = reinterpret_cast<FnLaunchKernelEx>(::dlsym(lib, "cuLaunchKernelEx"));
             a.ready = (a.module_load_data && a.module_get_func && a.func_set_attr && a.launch_kernel);
             return a;
         }();
@@ -404,7 +407,7 @@ bool launch_decode_sm120_e0m3(
     uint32_t pos_offset, float scale, uint32_t causal, uint32_t sliding_window,
     float logit_softcap, uint32_t head_dim, uint32_t kv_dt,
     bool split_k, uint32_t num_splits, float* partial_o, float* partial_ml,
-    const uint32_t* pos_ptr) {
+    const uint32_t* pos_ptr, bool use_pdl) {
     if (dev_id < 0 || dev_id >= kMaxE0m3Devs || !g_e0m3_dev[dev_id].loaded) return false;
     const int hi = hd_to_idx(head_dim);
     if (hi < 0 || kv_dt < 11u || kv_dt > 16u) return false;
@@ -425,7 +428,25 @@ bool launch_decode_sm120_e0m3(
         &scale, &causal, &sliding_window, &logit_softcap,
         &num_splits, &partial_o, &partial_ml, &pos_ptr
     };
-    const CUresult cr = CuDriverApi::get().launch_kernel(
+    const auto& api = CuDriverApi::get();
+#if defined(CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION)
+    if (use_pdl && api.launch_kernel_ex) {
+        CUlaunchAttribute attr{};
+        attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attr.value.programmaticStreamSerializationAllowed = 1;
+        CUlaunchConfig cfg{};
+        cfg.gridDimX = grd.x; cfg.gridDimY = grd.y; cfg.gridDimZ = grd.z;
+        cfg.blockDimX = threads; cfg.blockDimY = 1u; cfg.blockDimZ = 1u;
+        cfg.sharedMemBytes = smem;
+        cfg.hStream = reinterpret_cast<CUstream>(stream);
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1u;
+        return (api.launch_kernel_ex(&cfg, fn, params, nullptr) == CUDA_SUCCESS);
+    }
+#else
+    (void)use_pdl;
+#endif
+    const CUresult cr = api.launch_kernel(
         fn, grd.x, grd.y, grd.z, threads, 1u, 1u, smem,
         reinterpret_cast<CUstream>(stream), params, nullptr);
     return (cr == CUDA_SUCCESS);
