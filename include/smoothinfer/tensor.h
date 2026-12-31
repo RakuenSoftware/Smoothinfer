@@ -179,10 +179,16 @@ enum class KVDType : uint32_t {
     MXFP4          = 8,
     Q8_NVFP4       = 9,
     F16_NVFP4      = 10,
-    Q8_INT4_2P     = 11, // Option A: Q8_0 K (136B) + Shared-2P Signed-Mag INT4 V (140B, bijective R=15) = 276 B/hd
-    F16_INT4_2P    = 12, // Option A: F16  K (256B) + Shared-2P Signed-Mag INT4 V (140B, bijective R=15) = 396 B/hd
-    Q8_INT4_J2P    = 13, // Option B: Q8_0 K (136B) + Joint-2P  Signed-Mag INT4 V (148B, indep s0/s1) = 284 B/hd
-    F16_INT4_J2P   = 14, // Option B: F16  K (256B) + Joint-2P  Signed-Mag INT4 V (148B, indep s0/s1) = 404 B/hd
+    Q8_INT4_2P     = 11, // Explicit 2P: Q8_0 K (136B) + Shared-2P Signed-Mag INT4 V (140B, bijective R=15) = 276 B/hd
+    F16_INT4_2P    = 12, // Explicit 2P: F16  K (256B) + Shared-2P Signed-Mag INT4 V (140B, bijective R=15) = 396 B/hd
+    Q8_INT4_J2P    = 13, // Explicit J2P: Q8_0 K (136B) + Joint-2P  Signed-Mag INT4 V (148B, indep s0/s1) = 284 B/hd
+    F16_INT4_J2P   = 14, // Explicit J2P: F16  K (256B) + Joint-2P  Signed-Mag INT4 V (148B, indep s0/s1) = 404 B/hd
+    Q8_INT4        = 15, // Canonical qs4:  Q8_0 K (136B) + Single-Plane Affine Signed-Mag INT4 V (84B) = 220 B/hd
+    F16_INT4       = 16, // Explicit 16/4:  F16  K (256B) + Single-Plane Affine Signed-Mag INT4 V (84B) = 340 B/hd
+    Q8_INT5        = 17, // Canonical qs5:  Q8_0 K (136B) + TightAff lo4+hi1 INT5 V (100B) = 236 B/hd
+    Q8_INT6        = 18, // Canonical qs6:  Q8_0 K (136B) + TightAff lo4+hi2 INT6 V (116B, beats I8 KLD) = 252 B/hd
+    Q8_INT8        = 19, // Canonical qs8:  Q8_0 K (136B) + Planar block-32 Q8_0 INT8 V (136B) = 272 B/hd
+    F16_INT8       = 20, // Canonical qs16: F16  K (256B) + Planar block-32 Q8_0 INT8 V (136B) = 392 B/hd
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -198,10 +204,16 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::MXFP4:          return "mxfp4";
         case KVDType::Q8_NVFP4:       return "q8-nvfp4";
         case KVDType::F16_NVFP4:      return "f16-nvfp4";
-        case KVDType::Q8_INT4_2P:     return "q8-int4";
-        case KVDType::F16_INT4_2P:    return "f16-int4";
+        case KVDType::Q8_INT4_2P:     return "q8-int4-2p";
+        case KVDType::F16_INT4_2P:    return "f16-int4-2p";
         case KVDType::Q8_INT4_J2P:    return "q8-int4-j2p";
         case KVDType::F16_INT4_J2P:   return "f16-int4-j2p";
+        case KVDType::Q8_INT4:        return "q8-int4";
+        case KVDType::F16_INT4:       return "f16-int4";
+        case KVDType::Q8_INT5:        return "q8-int5";
+        case KVDType::Q8_INT6:        return "q8-int6";
+        case KVDType::Q8_INT8:        return "q8-int8";
+        case KVDType::F16_INT8:       return "f16-int8";
     }
     return "unknown";
 }
@@ -223,38 +235,65 @@ inline uint32_t w8a8_scale_policy_id(W8A8ActMode mode, float static_scale) noexc
     return (h <= 1u) ? (h + 2u) : h;
 }
 
+inline constexpr bool kv_dtype_is_int4_1p(KVDType dt) noexcept {
+    return dt == KVDType::Q8_INT4 || dt == KVDType::F16_INT4;
+}
+
 inline constexpr bool kv_dtype_is_int4_2p(KVDType dt) noexcept {
     return dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P ||
            dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P;
+}
+
+inline constexpr bool kv_dtype_is_int4(KVDType dt) noexcept {
+    return kv_dtype_is_int4_1p(dt) || kv_dtype_is_int4_2p(dt);
 }
 
 inline constexpr bool kv_dtype_is_int4_j2p(KVDType dt) noexcept {
     return dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P;
 }
 
+inline constexpr bool kv_dtype_is_int56(KVDType dt) noexcept {
+    return dt == KVDType::Q8_INT5 || dt == KVDType::Q8_INT6;
+}
+
+inline constexpr bool kv_dtype_is_q8_blk32_v(KVDType dt) noexcept {
+    return dt == KVDType::Q8_INT8 || dt == KVDType::F16_INT8;
+}
+
+inline constexpr bool kv_dtype_is_qs_int(KVDType dt) noexcept {
+    return kv_dtype_is_int4(dt) || kv_dtype_is_int56(dt) || kv_dtype_is_q8_blk32_v(dt);
+}
+
 inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
     return dt == KVDType::NVFP4 || dt == KVDType::FP8 || dt == KVDType::MXFP8 ||
            dt == KVDType::MXFP4 || dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4 ||
-           kv_dtype_is_int4_2p(dt);
+           kv_dtype_is_qs_int(dt);
 }
 
 inline constexpr KVDType kv_k_dtype(KVDType dt) noexcept {
-    if (dt == KVDType::F16_NVFP4 || dt == KVDType::F16_INT4_2P || dt == KVDType::F16_INT4_J2P)
+    if (dt == KVDType::F16_NVFP4 || dt == KVDType::F16_INT4 ||
+        dt == KVDType::F16_INT4_2P || dt == KVDType::F16_INT4_J2P ||
+        dt == KVDType::F16_INT8)
         return KVDType::F16;
-    if (dt == KVDType::Q8_INT4_2P || dt == KVDType::Q8_INT4_J2P)
+    if (dt == KVDType::Q8_INT4 || dt == KVDType::Q8_INT4_2P || dt == KVDType::Q8_INT4_J2P ||
+        dt == KVDType::Q8_INT5 || dt == KVDType::Q8_INT6 || dt == KVDType::Q8_INT8)
         return KVDType::Q8_NVFP4;
     return dt;
 }
 
 inline constexpr KVDType kv_v_dtype(KVDType dt) noexcept {
     if (dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) return KVDType::NVFP4;
+    if (dt == KVDType::Q8_INT4 || dt == KVDType::F16_INT4) return KVDType::Q8_INT4;
     if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) return KVDType::Q8_INT4_2P;
     if (dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P) return KVDType::Q8_INT4_J2P;
+    if (dt == KVDType::Q8_INT5) return KVDType::Q8_INT5;
+    if (dt == KVDType::Q8_INT6) return KVDType::Q8_INT6;
+    if (dt == KVDType::Q8_INT8 || dt == KVDType::F16_INT8) return KVDType::Q8_NVFP4;
     return dt;
 }
 
 inline constexpr bool kv_dtype_is_mixed(KVDType dt) noexcept {
-    return dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4 || kv_dtype_is_int4_2p(dt);
+    return dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4 || kv_dtype_is_qs_int(dt);
 }
 
 inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
@@ -304,12 +343,48 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
         }
         case KVDType::Q8_INT4_J2P:
         case KVDType::F16_INT4_J2P: {
-            // Canonical Joint-2P Signed-Magnitude INT4 V: 4B f32 g + 2 * align4(ceil(hd/16)) UE4M3 s0,s1 + 2 * align4(ceil(hd/2)) signed-mag INT4 planes
+            // Explicit Joint-2P Signed-Magnitude INT4 V: 4B f32 g + 2 * align4(ceil(hd/16)) UE4M3 s0,s1 + 2 * align4(ceil(hd/2)) signed-mag INT4 planes
             const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 15u) / 16u;
             const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
             const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
             return 4u + 2u * sc_b + 2u * dat_b;
         }
+        case KVDType::Q8_INT4:
+        case KVDType::F16_INT4: {
+            // Canonical Single-Plane Affine Signed-Magnitude INT4 V: 4B f32 g + align4(ceil(hd/16)) UE4M3 s + align4(ceil(hd/16)) SE4M3 z + align4(ceil(hd/2)) signed-mag INT4 nibbles
+            // 44 B @ d=64, 84 B @ d=128 (Q8_INT4 = 220 B/hd, -16.7% vs I8; F16_INT4 = 340 B/hd, -33.6% vs F16)
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 15u) / 16u;
+            const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
+            const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            return 4u + 2u * sc_b + dat_b;
+        }
+        case KVDType::Q8_INT5: {
+            // TightAff INT5 V: 4B f16(g_span, g_z) + sc_b u8 s + sc_b i8 z + lo4 + hi1
+            // 52 B @ d=64, 100 B @ d=128 (Q8_INT5 = 236 B/hd, -10.6% vs I8)
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 15u) / 16u;
+            const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
+            const std::size_t lo4_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            const std::size_t hi1_b  = ((((static_cast<std::size_t>(head_dim) + 7u) / 8u) + 3u) & ~std::size_t(3u));
+            return 4u + 2u * sc_b + lo4_b + hi1_b;
+        }
+        case KVDType::Q8_INT6: {
+            // TightAff INT6 V: 4B f16(g_span, g_z) + sc_b u8 s + sc_b i8 z + lo4 + hi2
+            // 60 B @ d=64, 116 B @ d=128 (Q8_INT6 = 252 B/hd, -4.5% vs I8, beats I8 KLD across models)
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 15u) / 16u;
+            const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
+            const std::size_t lo4_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            const std::size_t hi2_b  = ((((static_cast<std::size_t>(head_dim) + 3u) / 4u) + 3u) & ~std::size_t(3u));
+            return 4u + 2u * sc_b + lo4_b + hi2_b;
+        }
+        case KVDType::Q8_INT8: {
+            // Planar FP16-per-32 Q8_0 (same layout as Q8_NVFP4 K): 68 B @ d=64, 136 B @ d=128 (total 272 B/hd)
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = ((n_blks * 2u) + 3u) & ~std::size_t(3u);
+            const std::size_t dat_b  = (static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u);
+            return sc_b + dat_b;
+        }
+        case KVDType::F16_INT8:
+            return static_cast<std::size_t>(head_dim) * 2u;
     }
     return static_cast<std::size_t>(head_dim) * 4u;
 }

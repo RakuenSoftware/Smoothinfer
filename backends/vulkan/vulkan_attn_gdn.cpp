@@ -95,9 +95,9 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
 
     // Direct Zero-FP16/FP32 DP4A Split-K GQA (8-wave cooperative LDS) for NVFP4/FP8/MXFP8/MXFP4 & INT4 2P/J2P!
     // Handles seq_q <= 15 (decode & draft verify) AND seq_q >= 16 fallback when INT8 WMMA isn't available!
-    const bool is_fp_micro = (kv_dt >= 5u && kv_dt <= 9u) || (kv_dt >= 11u && kv_dt <= 14u);
+    const bool is_fp_micro = (kv_dt >= 5u && kv_dt <= 9u) || (kv_dt >= 11u && kv_dt <= 20u);
     const uint32_t hi_fp = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : ((p.head_dim == 256u) ? 2u : 3u));
-    const uint32_t hp_fp = (scale > 0.25f || kv_dt == 12u || kv_dt == 14u) ? 1u : 0u;
+    const uint32_t hp_fp = (scale > 0.25f || kv_dt == 12u || kv_dt == 14u || kv_dt == 16u || kv_dt == 20u) ? 1u : 0u;
     const bool can_wmma_i8 = (p.seq_q >= 16u) && is_fp_micro &&
                              (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
                              has_attn_wmma_i8_[hi_fp][hp_fp];

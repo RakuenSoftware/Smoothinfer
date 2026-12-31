@@ -224,12 +224,12 @@ struct Sm120E0m3DeviceState {
     bool attempted = false;
     bool loaded    = false;
     CUmodule mod   = nullptr;
-    // [hd_idx 0..3][dt_idx 0..1 (9,10)][m_idx 0..1 (1,2)][sk 0..1]
-    CUfunction pre_fn[4][2][2][2]       = {};
-    std::size_t pre_smem[4][2][2]       = {};
-    // [hd_idx 0..3][dt_idx 0..1 (9,10)][m_idx 0..1 (1,2)][sk 0..1][r1 0..1]
-    CUfunction dec_fn[4][2][2][2][2]    = {};
-    std::size_t dec_smem[4][2][2][2]    = {};
+    // [hd_idx 0..3][dt_idx 0..1 (9,10)][m_idx 0..2 (1=2P, 2=J2P, 3=Affine1P)][sk 0..1]
+    CUfunction pre_fn[4][2][3][2]       = {};
+    std::size_t pre_smem[4][2][3]       = {};
+    // [hd_idx 0..3][dt_idx 0..1 (9,10)][m_idx 0..2 (1=2P, 2=J2P, 3=Affine1P)][sk 0..1][r1 0..1]
+    CUfunction dec_fn[4][2][3][2][2]    = {};
+    std::size_t dec_smem[4][2][3][2]    = {};
     uint32_t dec_threads[4][2]          = {};
 };
 
@@ -295,8 +295,10 @@ template <uint32_t HD_V>
 bool init_e0m3_hd(const CuDriverApi& api, Sm120E0m3DeviceState& st, int hi) {
     return init_e0m3_group<HD_V, 9u,  1>(api, st, hi, 0, 0) &&
            init_e0m3_group<HD_V, 9u,  2>(api, st, hi, 0, 1) &&
+           init_e0m3_group<HD_V, 9u,  3>(api, st, hi, 0, 2) &&
            init_e0m3_group<HD_V, 10u, 1>(api, st, hi, 1, 0) &&
-           init_e0m3_group<HD_V, 10u, 2>(api, st, hi, 1, 1);
+           init_e0m3_group<HD_V, 10u, 2>(api, st, hi, 1, 1) &&
+           init_e0m3_group<HD_V, 10u, 3>(api, st, hi, 1, 2);
 }
 
 const uint8_t* select_e0m3_cubin(int cc_major, int cc_minor) noexcept {
@@ -374,9 +376,9 @@ bool launch_fa2_sm120_e0m3(
     const uint32_t* pos_ptr) {
     if (dev_id < 0 || dev_id >= kMaxE0m3Devs || !g_e0m3_dev[dev_id].loaded) return false;
     const int hi = hd_to_idx(head_dim);
-    if (hi < 0 || kv_dt < 11u || kv_dt > 14u) return false;
-    const int di = (kv_dt == 12u || kv_dt == 14u) ? 1 : 0; // 0=Q8 K (9), 1=F16 K (10)
-    const int mi = (kv_dt == 13u || kv_dt == 14u) ? 1 : 0; // 0=2P (m1),  1=J2P (m2)
+    if (hi < 0 || kv_dt < 11u || kv_dt > 16u) return false;
+    const int di = (kv_dt == 12u || kv_dt == 14u || kv_dt == 16u) ? 1 : 0; // 0=Q8 K (9), 1=F16 K (10)
+    const int mi = (kv_dt >= 15u) ? 2 : ((kv_dt == 13u || kv_dt == 14u) ? 1 : 0); // 0=2P, 1=J2P, 2=Affine1P
     const int sk = split_k ? 1 : 0;
     const auto& st = g_e0m3_dev[dev_id];
     CUfunction fn = st.pre_fn[hi][di][mi][sk];
@@ -405,9 +407,9 @@ bool launch_decode_sm120_e0m3(
     const uint32_t* pos_ptr) {
     if (dev_id < 0 || dev_id >= kMaxE0m3Devs || !g_e0m3_dev[dev_id].loaded) return false;
     const int hi = hd_to_idx(head_dim);
-    if (hi < 0 || kv_dt < 11u || kv_dt > 14u) return false;
-    const int di = (kv_dt == 12u || kv_dt == 14u) ? 1 : 0;
-    const int mi = (kv_dt == 13u || kv_dt == 14u) ? 1 : 0;
+    if (hi < 0 || kv_dt < 11u || kv_dt > 16u) return false;
+    const int di = (kv_dt == 12u || kv_dt == 14u || kv_dt == 16u) ? 1 : 0;
+    const int mi = (kv_dt >= 15u) ? 2 : ((kv_dt == 13u || kv_dt == 14u) ? 1 : 0);
     const uint32_t gqa = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
     const int r1 = ((gqa > 8u) || (seq_q > 1u)) ? 1 : 0;
     const int sk = split_k ? 1 : 0;

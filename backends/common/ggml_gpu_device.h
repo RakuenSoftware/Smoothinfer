@@ -451,6 +451,23 @@ __device__ __forceinline__ float si_nvfp4_e2m1_f32(uint32_t nib) {
     return 0.5f * si_nvfp4_e2m1_x2_f32(nib);
 }
 
+// Branchless exact unpack of 8 consecutive E2M1 nibbles in a uint32_t word into two packed
+// int8x4 words containing 2 * E2M1 in [-12..+12] (hardware v_perm_b32 on AMD / __byte_perm on CUDA).
+__device__ __forceinline__ void si_nvfp4_w8_to_i8x4x2(uint32_t w, int32_t& lo_i8x4, int32_t& hi_i8x4) {
+    const uint32_t n_lo = (w & 0x000Fu) | ((w & 0x00F0u) << 4u) |
+                          ((w & 0x0F00u) << 8u) | ((w & 0xF000u) << 12u);
+    const uint32_t w_hi = w >> 16u;
+    const uint32_t n_hi = (w_hi & 0x000Fu) | ((w_hi & 0x00F0u) << 4u) |
+                          ((w_hi & 0x0F00u) << 8u) | ((w_hi & 0xF000u) << 12u);
+#if defined(__CUDACC__)
+    lo_i8x4 = mxfp4_nib4_to_i8x4_gpu(n_lo);
+    hi_i8x4 = mxfp4_nib4_to_i8x4_gpu(n_hi);
+#else
+    lo_i8x4 = mxfp4_4nib_to_i8x4(n_lo);
+    hi_i8x4 = mxfp4_4nib_to_i8x4(n_hi);
+#endif
+}
+
 __device__ __forceinline__ float si_nvfp4_dot8_x2_f4(float4 x0, float4 x1, uint32_t w) {
     return fmaf(x0.x, si_nvfp4_e2m1_x2_f32(w & 0x0Fu),
            fmaf(x0.y, si_nvfp4_e2m1_x2_f32((w >>  4u) & 0x0Fu),

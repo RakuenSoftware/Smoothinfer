@@ -46,6 +46,11 @@ __device__ __forceinline__ float sm120_fp8_e4m3_pos_to_f32(uint32_t b) {
 #endif
 }
 
+__device__ __forceinline__ float sm120_fp8_e4m3_signed_to_f32(uint32_t u) {
+    const float v = sm120_fp8_e4m3_pos_to_f32(u & 0x7Fu);
+    return (u & 0x80u) ? -v : v;
+}
+
 __device__ __forceinline__ uint32_t sm120_kv_head_words(uint32_t kv_dt, uint32_t hd) {
     if (kv_dt == 10u) return hd >> 1u;
     if (kv_dt == 9u) {
@@ -58,6 +63,7 @@ __device__ __forceinline__ uint32_t sm120_kv_head_words(uint32_t kv_dt, uint32_t
     const uint32_t dat_w = (hd + 7u) >> 3u;
     if (kv_dt == 11u || kv_dt == 12u) return 1u + sc_w + 2u * dat_w;
     if (kv_dt == 13u || kv_dt == 14u) return 1u + 2u * sc_w + 2u * dat_w;
+    if (kv_dt == 15u || kv_dt == 16u) return 1u + 2u * sc_w + dat_w;
     // KV_DT == 5 (NVFP4): 1 word outer f32 scale + ceil(ceil(hd/16)/4) u32 ue4m3 scales + hd/8 u32 nibbles
     return 1u + sc_w + dat_w;
 }
@@ -349,9 +355,9 @@ __host__ __device__ constexpr std::size_t sm120_fa2_dyn_smem() {
         : ((DT_V == 9u)
             ? (static_cast<std::size_t>(64u) * (HD_V + 16u))
             : (static_cast<std::size_t>(64u) * ((HD_V >> 3u) + 1u) * sizeof(uint32_t)));
-    constexpr bool kAliasKV = (HD_V == 512u) || (HD_V == 256u && DT_V == 10u) || (HD_V == 128u && DT_V == 10u && E0M3_MODE != 0);
+    constexpr bool kAliasKV = (HD_V == 512u) || (HD_V == 256u && DT_V == 10u) || (HD_V == 128u && DT_V == 10u && (E0M3_MODE == 1 || E0M3_MODE == 2));
     constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
-    constexpr std::size_t kVtPlanes = (E0M3_MODE != 0 && HD_V <= 256u) ? 2u : 1u;
+    constexpr std::size_t kVtPlanes = ((E0M3_MODE == 1 || E0M3_MODE == 2) && HD_V <= 256u) ? 2u : 1u;
     constexpr std::size_t kVtBytes = kVtPlanes * static_cast<std::size_t>(HD_V) * 9u * sizeof(uint32_t);
     if constexpr (kAliasKV) {
         const std::size_t off = (kQBytes + 15u) & ~std::size_t{15u};
@@ -448,10 +454,10 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
         }
     }
 
-    constexpr uint32_t kVDtLocal = (E0M3_MODE == 1) ? 11u : ((E0M3_MODE == 2) ? 13u : 5u);
-    constexpr uint32_t kVDatBase0 = 1u + ((E0M3_MODE == 2) ? (2u * kVScW) : kVScW);
+    constexpr uint32_t kVDtLocal = (E0M3_MODE == 3) ? 15u : ((E0M3_MODE == 1) ? 11u : ((E0M3_MODE == 2) ? 13u : 5u));
+    constexpr uint32_t kVDatBase0 = 1u + ((E0M3_MODE == 2 || E0M3_MODE == 3) ? (2u * kVScW) : kVScW);
     constexpr uint32_t kVDatBase1 = kVDatBase0 + kVDataW;
-    constexpr bool kKeepVT1 = (E0M3_MODE != 0) && (HD <= 256u);
+    constexpr bool kKeepVT1 = (E0M3_MODE == 1 || E0M3_MODE == 2) && (HD <= 256u);
     const uint32_t h_words_k = sm120_kv_head_words(KV_DT, HD);
     const uint32_t h_words_v = sm120_kv_head_words(kVDtLocal, HD);
 
@@ -472,7 +478,7 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
         : ((KV_DT == 9u)
             ? (static_cast<std::size_t>(kBc) * kLdmB)
             : (static_cast<std::size_t>(kBc) * kFp4LdmW * sizeof(uint32_t)));
-    constexpr bool kAliasKV = (HD == 512u) || (HD == 256u && KV_DT == 10u) || (HD == 128u && KV_DT == 10u && E0M3_MODE != 0);
+    constexpr bool kAliasKV = (HD == 512u) || (HD == 256u && KV_DT == 10u) || (HD == 128u && KV_DT == 10u && (E0M3_MODE == 1 || E0M3_MODE == 2));
     constexpr std::size_t kKRegionBytes = (kDWarps > 1u && kKBytes < 16384u) ? std::size_t{16384u} : kKBytes;
     constexpr std::size_t kVtOff = kAliasKV
         ? ((kQBytes + 15u) & ~std::size_t{15u})
@@ -504,7 +510,7 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
     __shared__ uint32_t s_K_sf[(KV_DT == 5u) ? kBc : 1u][(KV_DT == 5u) ? kVScW : 1u];
     __shared__ float    s_ksc[kBc][kKScCols];
     __shared__ float    s_vsc[kNBlk16][kBc];
-    __shared__ float    s_vsc1[(E0M3_MODE == 2 && kKeepVT1) ? kNBlk16 : 1u][(E0M3_MODE == 2 && kKeepVT1) ? kBc : 1u];
+    __shared__ float    s_vsc1[((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) ? kNBlk16 : 1u][((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) ? kBc : 1u];
 
     // 1. Load Q[kBr][HD] ONCE (native 2-plane FP16 for KV_DT==10u; 15-bit INT8 for 9u; Quad-FP4 for 5u)
     if constexpr (KV_DT == 10u) {
@@ -885,22 +891,23 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                     const float2 sf2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
                     s_vsc[b0][kt0 + t]      = gt * sf2.x;
                     s_vsc[b0 + 1u][kt0 + t] = gt * sf2.y;
-                    if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                    if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                         const uint32_t sw1 = __ldg(V + vbt + 1u + kVScW + (bp >> 1u));
-                        const uint32_t p1_u = (sw1 >> ((bp & 1u) * 16u)) & 0x7F7Fu;
+                        const uint32_t p1_u = (sw1 >> ((bp & 1u) * 16u)) & ((E0M3_MODE == 3) ? 0xFFFFu : 0x7F7Fu);
                         const uint16_t e4_1 = static_cast<uint16_t>(
-                            min(p1_u & 0x7Fu, 0x7Eu) | (min((p1_u >> 8u) & 0x7Fu, 0x7Eu) << 8u));
+                            ((p1_u & 0x80u) | min(p1_u & 0x7Fu, 0x7Eu)) |
+                            ((((p1_u >> 8u) & 0x80u) | min((p1_u >> 8u) & 0x7Fu, 0x7Eu)) << 8u));
                         uint32_t h2_1 = 0u;
                         asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_1) : "h"(e4_1));
                         const float2 sf2_1 = __half22float2(*reinterpret_cast<const __half2*>(&h2_1));
-                        const float gt1 = gt * 0.0625f;
+                        const float gt1 = (E0M3_MODE == 3) ? (gt * 7.0f) : (gt * 0.0625f);
                         s_vsc1[b0][kt0 + t]      = gt1 * sf2_1.x;
                         s_vsc1[b0 + 1u][kt0 + t] = gt1 * sf2_1.y;
                     }
                 } else {
                     s_vsc[b0][kt0 + t]      = 0.0f;
                     s_vsc[b0 + 1u][kt0 + t] = 0.0f;
-                    if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                    if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                         s_vsc1[b0][kt0 + t]      = 0.0f;
                         s_vsc1[b0 + 1u][kt0 + t] = 0.0f;
                     }
@@ -924,22 +931,23 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                         const float2 sf2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
                         s_vsc[b0][kt0 + t]      = gt * sf2.x;
                         s_vsc[b0 + 1u][kt0 + t] = gt * sf2.y;
-                        if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                        if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                             const uint32_t sw1 = __ldg(V + vbt + 1u + kVScW);
-                            const uint32_t p1_u = (sw1 >> (bp * 16u)) & 0x7F7Fu;
+                            const uint32_t p1_u = (sw1 >> (bp * 16u)) & ((E0M3_MODE == 3) ? 0xFFFFu : 0x7F7Fu);
                             const uint16_t e4_1 = static_cast<uint16_t>(
-                                min(p1_u & 0x7Fu, 0x7Eu) | (min((p1_u >> 8u) & 0x7Fu, 0x7Eu) << 8u));
+                                ((p1_u & 0x80u) | min(p1_u & 0x7Fu, 0x7Eu)) |
+                                ((((p1_u >> 8u) & 0x80u) | min((p1_u >> 8u) & 0x7Fu, 0x7Eu)) << 8u));
                             uint32_t h2_1 = 0u;
                             asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_1) : "h"(e4_1));
                             const float2 sf2_1 = __half22float2(*reinterpret_cast<const __half2*>(&h2_1));
-                            const float gt1 = gt * 0.0625f;
+                            const float gt1 = (E0M3_MODE == 3) ? (gt * 7.0f) : (gt * 0.0625f);
                             s_vsc1[b0][kt0 + t]      = gt1 * sf2_1.x;
                             s_vsc1[b0 + 1u][kt0 + t] = gt1 * sf2_1.y;
                         }
                     } else {
                         s_vsc[b0][kt0 + t]      = 0.0f;
                         s_vsc[b0 + 1u][kt0 + t] = 0.0f;
-                        if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                        if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                             s_vsc1[b0][kt0 + t]      = 0.0f;
                             s_vsc1[b0 + 1u][kt0 + t] = 0.0f;
                         }
@@ -956,13 +964,17 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                             const uint32_t sw = __ldg(V + vb[t] + 1u + sc_w);
                             const uint32_t f8 = (sw >> sc_sh) & 0x7Fu;
                             s_vsc[lane][kt0 + t] = gt * sm120_fp8_e4m3_pos_to_f32(f8);
-                            if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                            if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                                 const uint32_t sw1 = __ldg(V + vb[t] + 1u + kVScW + sc_w);
-                                s_vsc1[lane][kt0 + t] = (gt * 0.0625f) * sm120_fp8_e4m3_pos_to_f32((sw1 >> sc_sh) & 0x7Fu);
+                                if constexpr (E0M3_MODE == 3) {
+                                    s_vsc1[lane][kt0 + t] = (gt * 7.0f) * sm120_fp8_e4m3_signed_to_f32((sw1 >> sc_sh) & 0xFFu);
+                                } else {
+                                    s_vsc1[lane][kt0 + t] = (gt * 0.0625f) * sm120_fp8_e4m3_pos_to_f32((sw1 >> sc_sh) & 0x7Fu);
+                                }
                             }
                         } else {
                             s_vsc[lane][kt0 + t] = 0.0f;
-                            if constexpr (E0M3_MODE == 2 && kKeepVT1) s_vsc1[lane][kt0 + t] = 0.0f;
+                            if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) s_vsc1[lane][kt0 + t] = 0.0f;
                         }
                     }
                 }
@@ -1767,7 +1779,7 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
             }
         };
 
-        constexpr int kPvUnroll = (E0M3_MODE != 0) ? 1 : 8;
+        constexpr int kPvUnroll = (E0M3_MODE == 1 || E0M3_MODE == 2) ? 1 : 8;
         #pragma unroll kPvUnroll
         for (uint32_t bi = 0u; bi < kBPerWarp; ++bi) {
             const uint32_t b_blk = b_base + bi;
@@ -1853,6 +1865,46 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                 fa2_mma_m16n8k64_e2m1(d10, d11, d12, d13, a0, a1, a2, a3, b10, b11, sfa, kUnitSfb);
 
                 fma_o_pair(bi, d00, d01, d02, d03, d10, d11, d12, d13, out_sc0, out_sc1);
+
+                if constexpr (E0M3_MODE == 3) {
+                    const float4 zl0 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_lo_off]);
+                    const float4 zl1 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_lo_off + 4u]);
+                    const float4 zh0 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_hi_off]);
+                    const float4 zh1 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_hi_off + 4u]);
+                    float z0 = 0.0f, z1 = 0.0f;
+                    if constexpr (kPInSmem) {
+                        const float4 (*s_P4)[32][8] = reinterpret_cast<const float4 (*)[32][8]>(fa2_fp4_smem + kQBytes);
+                        const uint32_t swz = lane & 7u;
+                        auto dot_p4 = [&](uint32_t p_base) -> float {
+                            const float4 pl0 = s_P4[warp_r][lane][(p_base + 0u) ^ swz];
+                            const float4 pl1 = s_P4[warp_r][lane][(p_base + 1u) ^ swz];
+                            const float4 ph0 = s_P4[warp_r][lane][(p_base + 2u) ^ swz];
+                            const float4 ph1 = s_P4[warp_r][lane][(p_base + 3u) ^ swz];
+                            float s = fmaf(pl0.x, zl0.x, fmaf(pl0.y, zl0.y, fmaf(pl0.z, zl0.z, pl0.w * zl0.w)));
+                            s = fmaf(pl1.x, zl1.x, fmaf(pl1.y, zl1.y, fmaf(pl1.z, zl1.z, fmaf(pl1.w, zl1.w, s))));
+                            s = fmaf(ph0.x, zh0.x, fmaf(ph0.y, zh0.y, fmaf(ph0.z, zh0.z, fmaf(ph0.w, zh0.w, s))));
+                            s = fmaf(ph1.x, zh1.x, fmaf(ph1.y, zh1.y, fmaf(ph1.z, zh1.z, fmaf(ph1.w, zh1.w, s))));
+                            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                            return s;
+                        };
+                        z0 = dot_p4(0u);
+                        z1 = dot_p4(4u);
+                    } else {
+                        auto dot_reg = [&](const float p_lo[8], const float p_hi[8]) -> float {
+                            float s = fmaf(p_lo[0], zl0.x, fmaf(p_lo[1], zl0.y, fmaf(p_lo[2], zl0.z, p_lo[3] * zl0.w)));
+                            s = fmaf(p_lo[4], zl1.x, fmaf(p_lo[5], zl1.y, fmaf(p_lo[6], zl1.z, fmaf(p_lo[7], zl1.w, s))));
+                            s = fmaf(p_hi[0], zh0.x, fmaf(p_hi[1], zh0.y, fmaf(p_hi[2], zh0.z, fmaf(p_hi[3], zh0.w, s))));
+                            s = fmaf(p_hi[4], zh1.x, fmaf(p_hi[5], zh1.y, fmaf(p_hi[6], zh1.z, fmaf(p_hi[7], zh1.w, s))));
+                            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                            return s;
+                        };
+                        z0 = dot_reg(p0_lo, p0_hi);
+                        z1 = dot_reg(p1_lo, p1_hi);
+                    }
+                    fma_o_pair(bi, z0, z0, z1, z1, z0, z0, z1, z1, 1.0f, 1.0f);
+                }
 
                 if constexpr (kKeepVT1 && E0M3_MODE == 1) {
                     const uint32_t c00 = s_VT1_fp4[dc0][tig];
@@ -1969,7 +2021,7 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
             }
         }
 
-        if constexpr (E0M3_MODE != 0 && !kKeepVT1) {
+        if constexpr ((E0M3_MODE == 1 || E0M3_MODE == 2) && !kKeepVT1) {
             __syncthreads();
             const uint32_t kt0 = warp * 8u;
             uint32_t vb[8];
@@ -2279,7 +2331,7 @@ __host__ __device__ constexpr std::size_t sm120_dec_dyn_smem() {
     constexpr uint32_t kSRedRows = HAS_R1 ? 32u : 16u;
     constexpr std::size_t kSRedBytes = static_cast<std::size_t>(kWarps) * kSRedRows * 32u * sizeof(float);
     constexpr std::size_t kKRegBytes = (kKBytes > kSRedBytes) ? kKBytes : kSRedBytes;
-    constexpr std::size_t kVtPlanes  = (E0M3_MODE != 0 && HD <= 256u) ? 2u : 1u;
+    constexpr std::size_t kVtPlanes  = ((E0M3_MODE == 1 || E0M3_MODE == 2) && HD <= 256u) ? 2u : 1u;
     constexpr std::size_t kVtBytes   = kVtPlanes * static_cast<std::size_t>(HD) * 9u * sizeof(uint32_t);
     constexpr bool kAliasKV = (HD >= 256u && KV_DT == 10u);
     if constexpr (kAliasKV) {
@@ -2399,10 +2451,10 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
         }
     }
 
-    constexpr uint32_t kVDtLocal = (E0M3_MODE == 1) ? 11u : ((E0M3_MODE == 2) ? 13u : 5u);
-    constexpr uint32_t kVDatBase0 = 1u + ((E0M3_MODE == 2) ? (2u * kVScW) : kVScW);
+    constexpr uint32_t kVDtLocal = (E0M3_MODE == 3) ? 15u : ((E0M3_MODE == 1) ? 11u : ((E0M3_MODE == 2) ? 13u : 5u));
+    constexpr uint32_t kVDatBase0 = 1u + ((E0M3_MODE == 2 || E0M3_MODE == 3) ? (2u * kVScW) : kVScW);
     constexpr uint32_t kVDatBase1 = kVDatBase0 + kVDataW;
-    constexpr bool kKeepVT1 = (E0M3_MODE != 0) && (HD <= 256u);
+    constexpr bool kKeepVT1 = (E0M3_MODE == 1 || E0M3_MODE == 2) && (HD <= 256u);
     const uint32_t h_words_k = sm120_kv_head_words(KV_DT, HD);
     const uint32_t h_words_v = sm120_kv_head_words(kVDtLocal, HD);
 
@@ -2450,7 +2502,7 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
     __shared__ uint32_t s_K_sf[(KV_DT == 5u) ? kBc : 1u][(KV_DT == 5u) ? kVScW : 1u];
     __shared__ float    s_ksc[kBc][kKScCols];
     __shared__ float    s_vsc[kNBlk16][kBc];
-    __shared__ float    s_vsc1[(E0M3_MODE == 2 && kKeepVT1) ? kNBlk16 : 1u][(E0M3_MODE == 2 && kKeepVT1) ? kBc : 1u];
+    __shared__ float    s_vsc1[((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) ? kNBlk16 : 1u][((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) ? kBc : 1u];
 
     // 1. Load Q[16][HD] ONCE
     if constexpr (KV_DT == 10u) {
@@ -2906,22 +2958,23 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                     const float2 sf2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
                     s_vsc[b0][kt0 + t]      = gt * sf2.x;
                     s_vsc[b0 + 1u][kt0 + t] = gt * sf2.y;
-                    if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                    if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                         const uint32_t sw1 = __ldg(V + vbt + 1u + kVScW + (bp >> 1u));
-                        const uint32_t p1_u = (sw1 >> ((bp & 1u) * 16u)) & 0x7F7Fu;
+                        const uint32_t p1_u = (sw1 >> ((bp & 1u) * 16u)) & ((E0M3_MODE == 3) ? 0xFFFFu : 0x7F7Fu);
                         const uint16_t e4_1 = static_cast<uint16_t>(
-                            min(p1_u & 0x7Fu, 0x7Eu) | (min((p1_u >> 8u) & 0x7Fu, 0x7Eu) << 8u));
+                            ((p1_u & 0x80u) | min(p1_u & 0x7Fu, 0x7Eu)) |
+                            ((((p1_u >> 8u) & 0x80u) | min((p1_u >> 8u) & 0x7Fu, 0x7Eu)) << 8u));
                         uint32_t h2_1 = 0u;
                         asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_1) : "h"(e4_1));
                         const float2 sf2_1 = __half22float2(*reinterpret_cast<const __half2*>(&h2_1));
-                        const float gt1 = gt * 0.0625f;
+                        const float gt1 = (E0M3_MODE == 3) ? (gt * 7.0f) : (gt * 0.0625f);
                         s_vsc1[b0][kt0 + t]      = gt1 * sf2_1.x;
                         s_vsc1[b0 + 1u][kt0 + t] = gt1 * sf2_1.y;
                     }
                 } else {
                     s_vsc[b0][kt0 + t]      = 0.0f;
                     s_vsc[b0 + 1u][kt0 + t] = 0.0f;
-                    if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                    if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                         s_vsc1[b0][kt0 + t]      = 0.0f;
                         s_vsc1[b0 + 1u][kt0 + t] = 0.0f;
                     }
@@ -2943,22 +2996,23 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                         const float2 sf2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
                         s_vsc[b0][kt0 + t]      = gt * sf2.x;
                         s_vsc[b0 + 1u][kt0 + t] = gt * sf2.y;
-                        if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                        if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                             const uint32_t sw1 = __ldg(V + vbt + 1u + kVScW);
-                            const uint32_t p1_u = (sw1 >> (bp * 16u)) & 0x7F7Fu;
+                            const uint32_t p1_u = (sw1 >> (bp * 16u)) & ((E0M3_MODE == 3) ? 0xFFFFu : 0x7F7Fu);
                             const uint16_t e4_1 = static_cast<uint16_t>(
-                                min(p1_u & 0x7Fu, 0x7Eu) | (min((p1_u >> 8u) & 0x7Fu, 0x7Eu) << 8u));
+                                ((p1_u & 0x80u) | min(p1_u & 0x7Fu, 0x7Eu)) |
+                                ((((p1_u >> 8u) & 0x80u) | min((p1_u >> 8u) & 0x7Fu, 0x7Eu)) << 8u));
                             uint32_t h2_1 = 0u;
                             asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_1) : "h"(e4_1));
                             const float2 sf2_1 = __half22float2(*reinterpret_cast<const __half2*>(&h2_1));
-                            const float gt1 = gt * 0.0625f;
+                            const float gt1 = (E0M3_MODE == 3) ? (gt * 7.0f) : (gt * 0.0625f);
                             s_vsc1[b0][kt0 + t]      = gt1 * sf2_1.x;
                             s_vsc1[b0 + 1u][kt0 + t] = gt1 * sf2_1.y;
                         }
                     } else {
                         s_vsc[b0][kt0 + t]      = 0.0f;
                         s_vsc[b0 + 1u][kt0 + t] = 0.0f;
-                        if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                        if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                             s_vsc1[b0][kt0 + t]      = 0.0f;
                             s_vsc1[b0 + 1u][kt0 + t] = 0.0f;
                         }
@@ -2975,13 +3029,17 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                             const float gt = __uint_as_float(__ldg(V + vbt));
                             const uint32_t sw = __ldg(V + vbt + 1u + sc_w);
                             s_vsc[lane][kt0 + t] = gt * sm120_fp8_e4m3_pos_to_f32((sw >> sc_sh) & 0x7Fu);
-                            if constexpr (E0M3_MODE == 2 && kKeepVT1) {
+                            if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) {
                                 const uint32_t sw1 = __ldg(V + vbt + 1u + kVScW + sc_w);
-                                s_vsc1[lane][kt0 + t] = (gt * 0.0625f) * sm120_fp8_e4m3_pos_to_f32((sw1 >> sc_sh) & 0x7Fu);
+                                if constexpr (E0M3_MODE == 3) {
+                                    s_vsc1[lane][kt0 + t] = (gt * 7.0f) * sm120_fp8_e4m3_signed_to_f32((sw1 >> sc_sh) & 0xFFu);
+                                } else {
+                                    s_vsc1[lane][kt0 + t] = (gt * 0.0625f) * sm120_fp8_e4m3_pos_to_f32((sw1 >> sc_sh) & 0x7Fu);
+                                }
                             }
                         } else {
                             s_vsc[lane][kt0 + t] = 0.0f;
-                            if constexpr (E0M3_MODE == 2 && kKeepVT1) s_vsc1[lane][kt0 + t] = 0.0f;
+                            if constexpr ((E0M3_MODE == 2 && kKeepVT1) || E0M3_MODE == 3) s_vsc1[lane][kt0 + t] = 0.0f;
                         }
                     }
                 }
@@ -3443,6 +3501,30 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                 o_acc[nt1][3] = fmaf(d13, out_sc1, o_acc[nt1][3]);
             }
 
+            if constexpr (E0M3_MODE == 3) {
+                const float4 zl0 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_lo_off]);
+                const float4 zl1 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_lo_off + 4u]);
+                const float4 zh0 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_hi_off]);
+                const float4 zh1 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_hi_off + 4u]);
+                auto dot_z = [&](const float p_lo[8], const float p_hi[8]) -> float {
+                    float s = fmaf(p_lo[0], zl0.x, fmaf(p_lo[1], zl0.y, fmaf(p_lo[2], zl0.z, p_lo[3] * zl0.w)));
+                    s = fmaf(p_lo[4], zl1.x, fmaf(p_lo[5], zl1.y, fmaf(p_lo[6], zl1.z, fmaf(p_lo[7], zl1.w, s))));
+                    s = fmaf(p_hi[0], zh0.x, fmaf(p_hi[1], zh0.y, fmaf(p_hi[2], zh0.z, fmaf(p_hi[3], zh0.w, s))));
+                    s = fmaf(p_hi[4], zh1.x, fmaf(p_hi[5], zh1.y, fmaf(p_hi[6], zh1.z, fmaf(p_hi[7], zh1.w, s))));
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    return s;
+                };
+                const float z0 = dot_z(p0_lo, p0_hi);
+                o_acc[nt0][0] += z0; o_acc[nt0][1] += z0;
+                o_acc[nt1][0] += z0; o_acc[nt1][1] += z0;
+                if constexpr (HAS_R1) {
+                    const float z1 = dot_z(p1_lo, p1_hi);
+                    o_acc[nt0][2] += z1; o_acc[nt0][3] += z1;
+                    o_acc[nt1][2] += z1; o_acc[nt1][3] += z1;
+                }
+            }
+
             if constexpr (kKeepVT1 && E0M3_MODE == 2) {
                 const float4 u_vl0 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_lo_off]);
                 const float4 u_vl1 = *reinterpret_cast<const float4*>(&s_vsc1[b_blk][v_lo_off + 4u]);
@@ -3523,7 +3605,7 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
             }
         }
 
-        if constexpr (E0M3_MODE != 0 && !kKeepVT1) {
+        if constexpr ((E0M3_MODE == 1 || E0M3_MODE == 2) && !kKeepVT1) {
             __syncthreads();
             if constexpr (E0M3_MODE == 2) {
                 for (uint32_t tg = warp; tg < 8u; tg += kWarps) {

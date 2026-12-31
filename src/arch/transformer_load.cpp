@@ -518,6 +518,8 @@ struct ModelLoader {
     bool emb_dev_is_gpu = false;
     bool single_q8_dense = false;
     bool use_lang_model_prefix = false;
+    bool defer_auto_kv_init = false;
+    uint32_t kv_max_cached = 0u;
 
     std::unordered_map<Device*, std::pair<BufferPtr, BufferPtr>> weightless_qk_bufs{};
 
@@ -802,28 +804,104 @@ struct ModelLoader {
         return true;
     }
 
-    Status init_model_and_kv() {
-        model = std::make_unique<TransformerModel>();
-        model->cfg_ = cfg;
-        if (model->cfg_.is_mla()) {
-            if (model->cfg_.qk_nope_head_dim == 0 && model->cfg_.qk_rope_head_dim == 0) {
-                model->cfg_.qk_rope_head_dim = model->cfg_.head_dim / 2;
-                model->cfg_.qk_nope_head_dim = model->cfg_.head_dim - model->cfg_.qk_rope_head_dim;
-            }
-            model->cfg_.head_dim = model->cfg_.qk_nope_head_dim + model->cfg_.qk_rope_head_dim;
-            if (model->cfg_.v_head_dim == 0) model->cfg_.v_head_dim = model->cfg_.head_dim;
-            model->cfg_.num_kv_heads = model->cfg_.num_heads;
+    uint64_t est_kv_bytes_for_dtype(KVDType dt, uint32_t kv_max) const {
+        const uint32_t kv_blocks = (std::max<uint32_t>(PagedKVCache::kBlockSize, kv_max) + PagedKVCache::kBlockSize - 1u) /
+                                   PagedKVCache::kBlockSize;
+        const uint64_t kv_toks = static_cast<uint64_t>(kv_blocks) * PagedKVCache::kBlockSize;
+        uint64_t total = 0u;
+        const uint32_t n_slots = model->cfg_.has_loop() ? model->cfg_.num_layer_apps() : model->cfg_.num_layers;
+        for (uint32_t l = 0u; l < n_slots; ++l) {
+            const uint32_t phys = model->cfg_.has_loop() ? model->cfg_.app_to_phys_layer(l) : l;
+            const uint32_t src_l = model->cfg_.has_loop() ? l : model->cfg_.layer_kv_src(l);
+            if (model->cfg_.is_hy4_flash() || model->cfg_.is_gdn_layer(phys) ||
+                model->cfg_.layer_num_kv_heads(phys) == 0u || src_l != l) continue;
+            const uint32_t lhd = model->cfg_.layer_hd(phys);
+            const uint64_t per_tok = static_cast<uint64_t>(model->cfg_.layer_num_kv_heads(phys)) *
+                (kv_k_head_stride_bytes(dt, lhd) + kv_v_head_stride_bytes(dt, lhd));
+            total += kv_toks * per_tok;
         }
-        model->plan_ = plan;
-        model->tokenizer_ = Tokenizer(archive.tokenizer);
-        model->chat_template_ = archive.tokenizer.chat_template;
+        return total;
+    }
 
+    KVDType select_auto_kv_dtype_for_budget(uint32_t kv_max, bool post_weights) const {
+        const uint64_t kv_b8 = est_kv_bytes_for_dtype(KVDType::Q8_INT8, kv_max);
+        const uint64_t kv_b6 = est_kv_bytes_for_dtype(KVDType::Q8_INT6, kv_max);
+        const uint64_t kv_b4 = est_kv_bytes_for_dtype(KVDType::Q8_INT4, kv_max);
+        uint64_t free_mem = 0u, total_mem = 0u;
+        if (emb_dev_is_gpu) {
+            for (Device* d : plan.active_devices) {
+                if (d && d->info().kind != DeviceKind::Cpu) {
+                    free_mem += d->query_free_mem_bytes();
+                    total_mem += d->info().mem_total_bytes;
+                }
+            }
+            if (free_mem == 0u) {
+                free_mem = plan.embed_device->query_free_mem_bytes();
+                total_mem = plan.embed_device->info().mem_total_bytes;
+            }
+        } else {
+            free_mem = query_host_mem_available_bytes();
+            total_mem = free_mem;
+        }
+        uint64_t avail_kv_budget = 0u;
+        if (post_weights) {
+            const uint64_t reserve = emb_dev_is_gpu
+                ? ((total_mem >= 4ULL * 1024ULL * 1024ULL * 1024ULL) ? (256ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL))
+                : host_ram_headroom_bytes(free_mem);
+            avail_kv_budget = (free_mem > reserve) ? (free_mem - reserve) : 0u;
+        } else {
+            // Pre-weight estimate (MoE / TP2 / early-return paths): exclude host-kept embeddings, optional
+            // vision/audio towers, and CPU-placed layers so GPU VRAM headroom isn't falsely zeroed.
+            const uint64_t reserve = emb_dev_is_gpu
+                ? ((total_mem >= 4ULL * 1024ULL * 1024ULL * 1024ULL) ? (512ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL))
+                : host_ram_headroom_bytes(free_mem);
+            uint64_t est_weights = total_archive_bytes;
+            if (emb_dev_is_gpu) {
+                uint64_t excl = 0u;
+                for (const auto& [tname, wt] : archive.tensors) {
+                    if (is_vision_tensor_name(tname) || is_audio_tensor_name(tname)) {
+                        excl += wt.nbytes;
+                    }
+                }
+                const WeightTensor* ew = find_any(archive, {"token_embd.weight", "model.embed_tokens.weight",
+                                                            "model.language_model.embed_tokens.weight", "model.embed.weight"});
+                if (ew && (cfg.embed_norm || ew->dtype == DType::NVFP4 || ew->dtype == DType::NVFP4_SPLIT ||
+                           ew->dtype == DType::MXFP8)) {
+                    excl += ew->nbytes;
+                }
+                if (excl < est_weights) est_weights -= excl; else est_weights = 0u;
+                uint32_t gpu_layers = 0u;
+                for (const auto& lp : plan.layers) {
+                    if ((lp.ffn_device && lp.ffn_device->info().kind != DeviceKind::Cpu) || (lp.attn_device && lp.attn_device->info().kind != DeviceKind::Cpu)) ++gpu_layers;
+                }
+                if (!plan.layers.empty() && gpu_layers < plan.layers.size()) {
+                    est_weights = static_cast<uint64_t>(
+                        static_cast<double>(est_weights) * (static_cast<double>(gpu_layers) / static_cast<double>(plan.layers.size())));
+                }
+            }
+            const uint64_t need_weights = est_weights + reserve;
+            avail_kv_budget = (free_mem > need_weights) ? (free_mem - need_weights) : 0u;
+        }
+        const char* auto_reason = "";
+        const KVDType chosen = qs_select_auto_kv_dtype(kv_b8, kv_b6, kv_b4, avail_kv_budget, kv_max, &auto_reason);
+        SI_LOG_INFO("qs_auto: selected %s (kv_max=%u, qs8=%.1f MiB, qs6=%.1f MiB, qs4=%.1f MiB, kv_budget=%.1f MiB, mode=%s, reason=%s)",
+                    kv_dtype_name(chosen), kv_max,
+                    static_cast<double>(kv_b8) / (1024.0 * 1024.0),
+                    static_cast<double>(kv_b6) / (1024.0 * 1024.0),
+                    static_cast<double>(kv_b4) / (1024.0 * 1024.0),
+                    static_cast<double>(avail_kv_budget) / (1024.0 * 1024.0),
+                    post_weights ? "post_weights" : "pre_weights",
+                    auto_reason);
+        return chosen;
+    }
+
+    Status apply_qs_and_init_kv(uint32_t kv_max, KVDType eff_kv_dtype) {
         QsPolicy eff_qs = qs_policy;
-        eff_qs.kv_dtype = kv_dtype;
+        eff_qs.kv_dtype = eff_kv_dtype;
         eff_qs.policy_id = qs_compute_policy_id(eff_qs);
         model->qs_policy_ = eff_qs;
         model->apply_qs_policy_to_devices();
-        if (eff_qs.tier != QsTier::Off || qs_kv_codec_for_dtype(kv_dtype) != QsKvCodec::None || eff_qs.strict_packed) {
+        if (eff_qs.tier != QsTier::Off || qs_kv_codec_for_dtype(eff_kv_dtype) != QsKvCodec::None || eff_qs.strict_packed) {
             std::unordered_set<Device*> seen_qs_devs;
             auto log_qs_dev = [&](Device* d) -> Status {
                 if (!d || !seen_qs_devs.insert(d).second) return Status::ok();
@@ -842,20 +920,59 @@ struct ModelLoader {
                 if (Status qst = log_qs_dev(d); !qst) return qst;
             }
         }
+        return model->kv_cache_.init(model->cfg_, plan, kv_max, eff_kv_dtype);
+    }
 
-        const uint32_t kv_max = (max_seq_len > 0) ? max_seq_len : std::min<uint32_t>(model->cfg_.max_seq_len, 4096);
-        if (Status st = model->kv_cache_.init(model->cfg_, plan, kv_max, kv_dtype); !st) return st;
-        if (cfg.is_moe()) {
-            model->moe_heat_.init(cfg.num_layers, cfg.num_experts);
+    Status init_model_and_kv() {
+        model = std::make_unique<TransformerModel>();
+        model->cfg_ = cfg;
+        if (model->cfg_.is_mla()) {
+            if (model->cfg_.qk_nope_head_dim == 0 && model->cfg_.qk_rope_head_dim == 0) {
+                model->cfg_.qk_rope_head_dim = model->cfg_.head_dim / 2;
+                model->cfg_.qk_nope_head_dim = model->cfg_.head_dim - model->cfg_.qk_rope_head_dim;
+            }
+            model->cfg_.head_dim = model->cfg_.qk_nope_head_dim + model->cfg_.qk_rope_head_dim;
+            if (model->cfg_.v_head_dim == 0) model->cfg_.v_head_dim = model->cfg_.head_dim;
+            model->cfg_.num_kv_heads = model->cfg_.num_heads;
         }
+        model->plan_ = plan;
+        model->tokenizer_ = Tokenizer(archive.tokenizer);
+        model->chat_template_ = archive.tokenizer.chat_template;
 
         // Compute total archive weight footprint (excluding optional PLE table which has its own RAM/NVMe tiering)
-        // so we strictly enforce Regime 1 (All-in-VRAM) -> Regime 2 (Full-RAM + Hot-VRAM) -> Regime 3 (NVMe + RAM/VRAM caches).
+        // so both adaptive QsTier::Auto and Regime 1/2/3 placement see exact memory pressure.
         for (const auto& [tname, wt] : archive.tensors) {
             if (tname == "per_layer_token_embd.weight" || tname == "model.embed_tokens_per_layer.weight") continue;
             total_archive_bytes += wt.nbytes;
         }
         emb_dev_is_gpu = (plan.embed_device->info().kind != DeviceKind::Cpu);
+
+        const uint32_t kv_max = (max_seq_len > 0) ? max_seq_len : std::min<uint32_t>(model->cfg_.max_seq_len, 4096);
+        kv_max_cached = kv_max;
+
+        const bool is_tp2_fast = (plan.parallel_mode == "hetero_tp" && !plan.layers.empty() &&
+            plan.layers[0].tp_shards.size() == 2 &&
+            (cfg.is_moe() || cfg.is_hc() || !cfg.layer_is_gdn.empty() || cfg.arch == "museglimmer" || cfg.arch == "gemma4"));
+        const bool can_defer_auto_kv =
+            (qs_policy.tier == QsTier::Auto && !qs_policy.kv_explicit) &&
+            !cfg.is_moe() && !cfg.is_inkling2() && !cfg.is_hy4_flash() && !is_tp2_fast;
+
+        if (can_defer_auto_kv) {
+            // Defer adaptive Auto KV tier selection & allocation until right after load_dense_trunk()
+            // so we read true post-weight free VRAM/RAM instead of overestimating from raw archive bytes.
+            defer_auto_kv_init = true;
+            model->qs_policy_ = qs_policy;
+            model->apply_qs_policy_to_devices();
+        } else {
+            KVDType eff_kv_dtype = kv_dtype;
+            if (qs_policy.tier == QsTier::Auto && !qs_policy.kv_explicit) {
+                eff_kv_dtype = select_auto_kv_dtype_for_budget(kv_max, /*post_weights=*/false);
+            }
+            if (Status st = apply_qs_and_init_kv(kv_max, eff_kv_dtype); !st) return st;
+        }
+        if (cfg.is_moe()) {
+            model->moe_heat_.init(cfg.num_layers, cfg.num_experts);
+        }
         for (Device* d : plan.active_devices) {
             if (d && d->info().kind != DeviceKind::Cpu) {
                 free_vram_start += d->query_free_mem_bytes();
@@ -2528,6 +2645,10 @@ struct ModelLoader {
         }
 
         if (Status st = load_dense_trunk(); !st) return st;
+        if (defer_auto_kv_init) {
+            const KVDType eff_kv_dtype = select_auto_kv_dtype_for_budget(kv_max_cached, /*post_weights=*/true);
+            if (Status st = apply_qs_and_init_kv(kv_max_cached, eff_kv_dtype); !st) return st;
+        }
         if (Status st = load_moe_experts_3regime(); !st) return st;
         finalize_runtime_flags_and_streaming();
         load_optional_mtp_and_multimodal();

@@ -1463,6 +1463,55 @@ bool CudaDevice::try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer
 }
 #endif
 
+bool CudaDevice::try_gemm_nvfp4_qs_i8(const Buffer& a, const Buffer& b, Buffer& c,
+                                      const GemmParams& p, Status& out_st) {
+    if ((p.b_dtype != DType::NVFP4 && p.b_dtype != DType::NVFP4_SPLIT) ||
+        !p.trans_b || (p.K & 63u) != 0u || p.M < 16u ||
+        p.ldc != 0u || p.c_col_offset != 0u) {
+        return false;
+    }
+    const bool allow_path = (!has_fp4_tc_ || nvfp4_lt_disabled() ||
+                             qs_policy_.tier != QsTier::Off || p.qs_act_levels > 0u);
+    if (!allow_path) return false;
+    const uint32_t planes = qs_resolve_i8_planes(qs_policy_, p.M, p.qs_role, p.N, p.qs_act_levels);
+    const std::size_t total_blk16 = static_cast<std::size_t>(p.M) * (p.K >> 4u);
+    const std::size_t q_bytes = static_cast<std::size_t>(planes) * total_blk16 * sizeof(int4);
+    const std::size_t d_bytes = static_cast<std::size_t>(planes) * total_blk16 * sizeof(float);
+    if (!ensure_dev_buf_opt(qs_a_i8_q_, q_bytes, q_bytes) ||
+        !ensure_dev_buf_opt(qs_a_i8_d_, d_bytes, d_bytes)) {
+        return false;
+    }
+    const void* a_ptr = a.native_handle();
+    const bool cache_hit = p.reuse_a_preq && qs_a_i8_src_ == a_ptr &&
+                           qs_a_i8_m_ == p.M && qs_a_i8_k_ == p.K &&
+                           qs_a_i8_planes_ == planes &&
+                           c.native_handle() != a_ptr;
+    auto* aq = static_cast<int4*>(qs_a_i8_q_->native_handle());
+    auto* ad = static_cast<float*>(qs_a_i8_d_->native_handle());
+    if (!cache_hit) {
+        si::gpu::launch_quantize_qs_i8_blk16(
+            stream_->handle(), static_cast<const float*>(a_ptr), aq, ad, p.M, p.K, planes);
+        if (c.native_handle() != a_ptr) {
+            qs_a_i8_src_ = a_ptr;
+            qs_a_i8_m_ = p.M;
+            qs_a_i8_k_ = p.K;
+            qs_a_i8_planes_ = planes;
+        } else {
+            qs_a_i8_src_ = nullptr;
+        }
+    }
+    const auto mma = has_tensor_cores_ ? si::gpu::GpuMmaKind::CudaWmma : si::gpu::GpuMmaKind::None;
+    if (!si::gpu::launch_nvfp4_qs_i8_gemm(
+            p.b_dtype, stream_->handle(), mma, aq, ad,
+            static_cast<const uint8_t*>(b.native_handle()),
+            static_cast<float*>(c.native_handle()),
+            p.M, p.N, p.K, p.alpha, p.beta, planes)) {
+        return false;
+    }
+    out_st = check_launch();
+    return true;
+}
+
 bool CudaDevice::try_gemm_cublas_dequant(const Buffer& a, const Buffer& b, Buffer& c,
                                          const GemmParams& p, Status& out_st) {
     if (!cublas_ || !p.trans_b || capturing_graph_) return false;
@@ -1591,6 +1640,7 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     if (try_gemm_nvfp4_dequant(a, b, c, p, fast_st)) return fast_st;
 #endif
+    if (try_gemm_nvfp4_qs_i8(a, b, c, p, fast_st)) return fast_st;
     if (try_gemm_cublas_dequant(a, b, c, p, fast_st)) return fast_st;
 
     const auto mma = has_tensor_cores_ ? si::gpu::GpuMmaKind::CudaWmma : si::gpu::GpuMmaKind::None;

@@ -1030,7 +1030,9 @@ int main() {
     {
         // Verify legacy/NVIDIA aliases map to canonical INT4 enums
         si::KVDType alias_dt = si::KVDType::F32;
-        check(si::parse_kv_dtype("q8-nvint4", alias_dt) && alias_dt == si::KVDType::Q8_INT4_2P, "M9 alias q8-nvint4");
+        check(si::parse_kv_dtype("q8-nvint4", alias_dt) && alias_dt == si::KVDType::Q8_INT4, "M9 alias q8-nvint4 -> Q8_INT4");
+        check(si::parse_kv_dtype("f16-nvint4", alias_dt) && alias_dt == si::KVDType::F16_INT4, "M9 alias f16-nvint4 -> F16_INT4");
+        check(si::parse_kv_dtype("q8-int4-2p", alias_dt) && alias_dt == si::KVDType::Q8_INT4_2P, "M9 alias q8-int4-2p");
         check(si::parse_kv_dtype("f16-int4-2p", alias_dt) && alias_dt == si::KVDType::F16_INT4_2P, "M9 alias f16-int4-2p");
         check(si::parse_kv_dtype("q8-nvint4-j2p", alias_dt) && alias_dt == si::KVDType::Q8_INT4_J2P, "M9 alias q8-nvint4-j2p");
         check(si::parse_kv_dtype("f16-nvint4-j2p", alias_dt) && alias_dt == si::KVDType::F16_INT4_J2P, "M9 alias f16-nvint4-j2p");
@@ -1039,12 +1041,19 @@ int main() {
             const char* parse_s;
             std::size_t k128;
             std::size_t v128;
+            double max_rel_l2;
         };
-        const M9Cfg cfgs[4] = {
-            {si::KVDType::Q8_INT4_2P,   "q8-int4",      136u, 140u},
-            {si::KVDType::F16_INT4_2P,  "f16-int4",     256u, 140u},
-            {si::KVDType::Q8_INT4_J2P,  "q8-int4-j2p",  136u, 148u},
-            {si::KVDType::F16_INT4_J2P, "f16-int4-j2p", 256u, 148u},
+        const M9Cfg cfgs[10] = {
+            {si::KVDType::Q8_INT4,      "q8-int4",      136u,  84u, 0.085},
+            {si::KVDType::Q8_INT5,      "q8-int5",      136u, 100u, 0.045},
+            {si::KVDType::Q8_INT6,      "q8-int6",      136u, 116u, 0.025},
+            {si::KVDType::Q8_INT8,      "q8-int8",      136u, 136u, 0.015},
+            {si::KVDType::F16_INT8,     "f16-int8",     256u, 136u, 0.012},
+            {si::KVDType::F16_INT4,     "f16-int4",     256u,  84u, 0.085},
+            {si::KVDType::Q8_INT4_2P,   "q8-int4-2p",   136u, 140u, 0.020},
+            {si::KVDType::F16_INT4_2P,  "f16-int4-2p",  256u, 140u, 0.020},
+            {si::KVDType::Q8_INT4_J2P,  "q8-int4-j2p",  136u, 148u, 0.020},
+            {si::KVDType::F16_INT4_J2P, "f16-int4-j2p", 256u, 148u, 0.020},
         };
         for (const auto& mc : cfgs) {
             si::KVDType pdt = si::KVDType::F32;
@@ -1082,10 +1091,10 @@ int main() {
                     }
                 }
                 const double rel_l2 = std::sqrt(mse / std::max(1e-12, ref_sq));
-                if (rel_l2 >= 0.02) {
-                    std::fprintf(stderr, "  [M9 V REL_L2] %s HD=%u rel_l2=%.6f\n", mc.parse_s, hd, rel_l2);
+                if (rel_l2 >= mc.max_rel_l2) {
+                    std::fprintf(stderr, "  [M9 V REL_L2] %s HD=%u rel_l2=%.6f (limit=%.3f)\n", mc.parse_s, hd, rel_l2, mc.max_rel_l2);
                 }
-                check(rel_l2 < 0.02, "M9 V rel_l2 < 0.02 (vs ~0.08 single-plane NVFP4)");
+                check(rel_l2 < mc.max_rel_l2, "M9 V rel_l2 within budget");
 
                 auto bk_cpu = cpu->allocate(k_cpu_enc.size(), si::MemDomain::HostPinned);
                 auto bv_cpu = cpu->allocate(v_cpu_enc.size(), si::MemDomain::HostPinned);
@@ -1144,7 +1153,12 @@ int main() {
                                     s2 += static_cast<double>(dc[d]) * static_cast<double>(dc[d]);
                                 }
                             }
-                            check(std::sqrt(d2 / std::max(1e-12, s2)) < 5e-4, "M9 gpu vs cpu V decode parity");
+                            const double v_rel = std::sqrt(d2 / std::max(1e-12, s2));
+                            if (v_rel >= 5e-4) {
+                                std::fprintf(stderr, "  [M9 V PARITY] %s %s HD=%u rel=%.6f\n",
+                                             mc.parse_s, gpu->info().id.c_str(), hd, v_rel);
+                            }
+                            check(v_rel < 5e-4, "M9 gpu vs cpu V decode parity");
                         }
                         // Use identical CPU-encoded KV buffers to isolate attention kernel parity
                         check(gpu->copy_to_device(**gk, 0, k_cpu_enc.data(), k_cpu_enc.size()).is_ok(), "M9 h2d k");
@@ -1169,7 +1183,7 @@ int main() {
                 }
             }
         }
-        std::printf("  [M9] INT4 2P/J2P (276/396/284/404 B/hd @ HD=128) parity across HD=64..512 PASS\n");
+        std::printf("  [M9] INT4 1P/2P/J2P (220/340/276/396/284/404 B/hd @ HD=128) parity across HD=64..512 PASS\n");
     }
 
     if (g_fail == 0) {
