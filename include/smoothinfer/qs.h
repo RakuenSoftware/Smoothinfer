@@ -23,11 +23,11 @@ namespace si {
 
 enum class QsTier : uint8_t {
     Off  = 0, // No QS preset active; preserve default runtime behavior
-    QS1  = 1, // Throughput tier: Q8_NVFP4 KV + 1-plane (L=1) quantized activations
-    QS2  = 2, // Balanced tier:   Q8_NVFP4 KV + 2-plane (L=2) quantized activations
-    QS3  = 3, // High-fidelity:   Q8_INT4_J2P KV + 3-plane (L=3) quantized activations
-    QS4  = 4, // Maximum fidelity: F16_INT4_J2P KV + 3-plane (L=3) quantized activations
-    Auto = 5, // Fidelity-first adaptive: Q8_INT4_2P KV + role/batch-adaptive L2/L3
+    QS1  = 1, // Throughput tier: Q8_INT4 KV (220 B/hd) + 1-plane (L=1) quantized activations
+    QS2  = 2, // Balanced tier:   Q8_INT4 KV (220 B/hd) + 2-plane (L=2) quantized activations
+    QS3  = 3, // High-fidelity:   Q8_INT4 KV (220 B/hd) + 3-plane (L=3) quantized activations
+    QS4  = 4, // Maximum fidelity: F16_INT4 KV (340 B/hd) + 3-plane (L=3) quantized activations
+    Auto = 5, // Fidelity-first adaptive: Q8_INT4 KV (220 B/hd) + role/batch-adaptive L2/L3
 };
 
 enum class QsGemmRole : uint8_t {
@@ -49,10 +49,11 @@ enum class QsActLevels : uint8_t {
 };
 
 enum class QsKvCodec : uint8_t {
-    None           = 0, // Non-QS KV format (F32, F16, I8, FP8, MXFP8, etc.)
-    SinglePlaneFp4 = 1, // Single-plane E2M1 FP4 with SOAR-LS v3 (NVFP4, Q8_NVFP4, F16_NVFP4)
-    Shared2pInt4   = 2, // Bijective R=15 Shared-2P signed-magnitude INT4 (Q8_INT4_2P, F16_INT4_2P)
-    Joint2pInt4    = 3, // Joint-2P signed-magnitude INT4 with independent scales (Q8_INT4_J2P, F16_INT4_J2P)
+    None            = 0, // Non-QS KV format (F32, F16, I8, FP8, MXFP8, etc.)
+    SinglePlaneFp4  = 1, // Legacy single-plane E2M1 FP4 with SOAR-LS v3 (NVFP4, Q8_NVFP4, F16_NVFP4)
+    Shared2pInt4    = 2, // Explicit bijective R=15 Shared-2P signed-magnitude INT4 (Q8_INT4_2P, F16_INT4_2P)
+    Joint2pInt4     = 3, // Explicit Joint-2P signed-magnitude INT4 with independent scales (Q8_INT4_J2P, F16_INT4_J2P)
+    SinglePlaneInt4 = 4, // Canonical single-plane affine signed-magnitude INT4 (Q8_INT4, F16_INT4)
 };
 
 enum class QsArithmetic : uint8_t {
@@ -149,10 +150,11 @@ inline constexpr const char* qs_act_levels_name(QsActLevels l) noexcept {
 
 inline constexpr const char* qs_kv_codec_name(QsKvCodec c) noexcept {
     switch (c) {
-        case QsKvCodec::None:           return "none";
-        case QsKvCodec::SinglePlaneFp4: return "fp4-e2m1-1p";
-        case QsKvCodec::Shared2pInt4:   return "int4-shared-2p";
-        case QsKvCodec::Joint2pInt4:    return "int4-joint-2p";
+        case QsKvCodec::None:            return "none";
+        case QsKvCodec::SinglePlaneFp4:  return "fp4-e2m1-1p";
+        case QsKvCodec::Shared2pInt4:    return "int4-shared-2p";
+        case QsKvCodec::Joint2pInt4:     return "int4-joint-2p";
+        case QsKvCodec::SinglePlaneInt4: return "int4-affine-1p";
     }
     return "unknown";
 }
@@ -199,11 +201,11 @@ inline bool parse_qs_tier(std::string_view s, QsTier& out) noexcept {
 inline constexpr KVDType qs_tier_default_kv_dtype(QsTier tier) noexcept {
     switch (tier) {
         case QsTier::Off:  return KVDType::F32;
-        case QsTier::QS1:  return KVDType::Q8_NVFP4;
-        case QsTier::QS2:  return KVDType::Q8_NVFP4;
-        case QsTier::QS3:  return KVDType::Q8_INT4_J2P;
-        case QsTier::QS4:  return KVDType::F16_INT4_J2P;
-        case QsTier::Auto: return KVDType::Q8_INT4_2P;
+        case QsTier::QS1:  return KVDType::Q8_INT4;
+        case QsTier::QS2:  return KVDType::Q8_INT4;
+        case QsTier::QS3:  return KVDType::Q8_INT4;
+        case QsTier::QS4:  return KVDType::F16_INT4;
+        case QsTier::Auto: return KVDType::Q8_INT4;
     }
     return KVDType::F32;
 }
@@ -221,6 +223,9 @@ inline constexpr QsActLevels qs_tier_default_act_levels(QsTier tier) noexcept {
 }
 
 inline constexpr QsKvCodec qs_kv_codec_for_dtype(KVDType dt) noexcept {
+    if (dt == KVDType::Q8_INT4 || dt == KVDType::F16_INT4) {
+        return QsKvCodec::SinglePlaneInt4;
+    }
     if (dt == KVDType::NVFP4 || dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) {
         return QsKvCodec::SinglePlaneFp4;
     }
@@ -364,7 +369,8 @@ inline QsResolvedPlan qs_resolve_plan(const QsPolicy& policy, const QsBackendCap
     plan.packed_kv_native = (plan.kv_codec == QsKvCodec::None) || caps.supports_packed_int4_kv;
     plan.multiplane_gemm_native = caps.supports_multiplane_gemm;
 
-    if (plan.kv_codec == QsKvCodec::Shared2pInt4 || plan.kv_codec == QsKvCodec::Joint2pInt4) {
+    if (plan.kv_codec == QsKvCodec::SinglePlaneInt4 ||
+        plan.kv_codec == QsKvCodec::Shared2pInt4 || plan.kv_codec == QsKvCodec::Joint2pInt4) {
         if (caps.has_sm120_e0m3) plan.kv_arith = QsArithmetic::GpuSm120E0M3;
         else plan.kv_arith = caps.preferred_kv_arith;
     } else if (plan.kv_codec == QsKvCodec::SinglePlaneFp4) {

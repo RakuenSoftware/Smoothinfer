@@ -32,8 +32,8 @@ inline int sm120_fp4_attn_mode() {
 }
 
 inline uint32_t sm120_base_kv_dt(uint32_t dt) noexcept {
-    if (dt == 11u || dt == 13u) return 9u;
-    if (dt == 12u || dt == 14u) return 10u;
+    if (dt == 11u || dt == 13u || dt == 15u) return 9u;
+    if (dt == 12u || dt == 14u || dt == 16u) return 10u;
     return dt;
 }
 
@@ -76,7 +76,7 @@ inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
         static_cast<std::size_t>(br) * 4u +
         ((bdt == 5u) ? (static_cast<std::size_t>(br + 64u) * vsc_w * 4u) : 12u) +
         ((bdt == 9u) ? (64u * (hd >> 5u) * 4u) : 256u) +
-        static_cast<std::size_t>(nblk16) * 64u * 4u * ((dt == 13u || dt == 14u) && hd <= 256u ? 2u : 1u) + 256u;
+        static_cast<std::size_t>(nblk16) * 64u * 4u * (((dt == 13u || dt == 14u) && hd <= 256u) || (dt == 15u || dt == 16u) ? 2u : 1u) + 256u;
     return dyn_b + static_b;
 }
 } // namespace
@@ -311,6 +311,8 @@ void dispatch_kv_dt_i8_fp(uint32_t kv_dt, Fn&& fn) {
     else if (kv_dt == 12u) fn.template operator()<12u>();
     else if (kv_dt == 13u) fn.template operator()<13u>();
     else if (kv_dt == 14u) fn.template operator()<14u>();
+    else if (kv_dt == 15u) fn.template operator()<15u>();
+    else if (kv_dt == 16u) fn.template operator()<16u>();
     else                   fn.template operator()<2u>();
 }
 
@@ -346,7 +348,7 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     static const bool disable_nvfp4_fa2_sk = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
     static const bool disable_splitk_fa2_i8 = env_flag_enabled("SI_DISABLE_SPLITK_FA2_I8");
     const std::size_t fa2_i8_smem = (128u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
-    const bool is_e0m3_dt = (kv_dt >= 11u && kv_dt <= 14u);
+    const bool is_e0m3_dt = (kv_dt >= 11u && kv_dt <= 16u);
     const bool allow_e0m3_sk = is_e0m3_dt && has_fp4_mma_ && !disable_nvfp4_fa2_sk &&
         (sm120_fp4_attn_mode() != 0) && has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
     const bool allow_int4_i8_sk = is_e0m3_dt && !disable_nvfp4_fa2_sk;
@@ -493,7 +495,7 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
 
     // Native Blackwell SM120 OMMA.SF.16864 Quad-P decode for ALL NVFP4/Q8_NVFP4/F16_NVFP4 shapes
     // (seq_q=1..16, HD=64/128/256/512, any seq_kv >= 1): ZERO float extraction or INT8 expansion of NVFP4 KV!
-    const bool is_e0m3_dec = (kv_dt >= 11u && kv_dt <= 14u) &&
+    const bool is_e0m3_dec = (kv_dt >= 11u && kv_dt <= 16u) &&
         has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
     if (has_fp4_mma_ && (sm120_fp4_attn_mode() != 0) &&
         (kv_dt == 5u || kv_dt == 9u || kv_dt == 10u || is_e0m3_dec) &&
@@ -601,7 +603,7 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
     const bool use_gqa_fast = (p.seq_q == 1u || p.causal) &&
         (gqa >= 1u && gqa <= 16u && (p.n_heads % p.n_kv_heads == 0u)) &&
         (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
-        (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 14u));
+        (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 16u));
 
     if (use_gqa_fast) {
         // Saturate all SMs without excessive empty splits in CUDA Graphs (sliding window <= 2048 -> 32 splits max!)
@@ -649,6 +651,8 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
             else if (kv_dt == 12u) launch_gqa.template operator()<HD_V, 12u>();
             else if (kv_dt == 13u) launch_gqa.template operator()<HD_V, 13u>();
             else if (kv_dt == 14u) launch_gqa.template operator()<HD_V, 14u>();
+            else if (kv_dt == 15u) launch_gqa.template operator()<HD_V, 15u>();
+            else if (kv_dt == 16u) launch_gqa.template operator()<HD_V, 16u>();
             else if (kv_dt == 1u)  launch_gqa.template operator()<HD_V, 1u>();
             else                  launch_gqa.template operator()<HD_V, 0u>();
         };
@@ -762,7 +766,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
                                           float scale, uint32_t kv_dt, Status& out_st) {
     // All FA2/WMMA prefill attention kernels use sm_80+ mma.sync.aligned -> gate on has_int8_mma_ & opt-in smem!
     if (!has_int8_mma_ || p.seq_q < 8u ||
-        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 14u)) ||
+        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 16u)) ||
         !(p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u)) {
         return false;
     }
@@ -805,7 +809,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
     // 0b. Blackwell SM120/SM121 Native FP4 Tensor Core Hybrid FA2 (OMMA.SF.16864.UE4M3.4X — ZERO NVFP4 V conversion!):
     {
         const int fp4_mode = sm120_fp4_attn_mode();
-        const bool is_e0m3_pre = (kv_dt >= 11u && kv_dt <= 14u) &&
+        const bool is_e0m3_pre = (kv_dt >= 11u && kv_dt <= 16u) &&
             has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
         const bool eligible_dt = (kv_dt == 9u || kv_dt == 5u || kv_dt == 10u || is_e0m3_pre);
         const bool auto_sm120_fp4 = (fp4_mode < 0) && eligible_dt;
@@ -855,7 +859,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
 
     // 1. Native INT8 Tensor Core FA2 for I8 and non-SM120/portable path for NVFP4/FP8/MXFP8/MXFP4/Q8_NVFP4 & INT4 2P/J2P KV caches:
     static const bool disable_nvfp4_fa2_i8 = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
-    const bool is_int4_2p_pre = (kv_dt >= 11u && kv_dt <= 14u);
+    const bool is_int4_2p_pre = (kv_dt >= 11u && kv_dt <= 16u);
     if (i8_smem_req <= max_optin_smem_ &&
         (kv_dt == 2u || (((kv_dt >= 5u && kv_dt <= 9u) || is_int4_2p_pre) && !disable_nvfp4_fa2_i8 && !(kv_dt == 5u && scale > 0.25f))) &&
         p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) {

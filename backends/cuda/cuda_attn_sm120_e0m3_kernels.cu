@@ -54,12 +54,16 @@ si_e0m3_dec_##HD##_##DT##_m##M##_sk##SK##_r##R1(                                
 #define SI_DEF_E0M3_ALL_FOR_HD(HD) \
     SI_DEF_E0M3_PRE_PAIR(HD, 9,  1) \
     SI_DEF_E0M3_PRE_PAIR(HD, 9,  2) \
+    SI_DEF_E0M3_PRE_PAIR(HD, 9,  3) \
     SI_DEF_E0M3_PRE_PAIR(HD, 10, 1) \
     SI_DEF_E0M3_PRE_PAIR(HD, 10, 2) \
+    SI_DEF_E0M3_PRE_PAIR(HD, 10, 3) \
     SI_DEF_E0M3_DEC_QUAD(HD, 9,  1) \
     SI_DEF_E0M3_DEC_QUAD(HD, 9,  2) \
+    SI_DEF_E0M3_DEC_QUAD(HD, 9,  3) \
     SI_DEF_E0M3_DEC_QUAD(HD, 10, 1) \
-    SI_DEF_E0M3_DEC_QUAD(HD, 10, 2)
+    SI_DEF_E0M3_DEC_QUAD(HD, 10, 2) \
+    SI_DEF_E0M3_DEC_QUAD(HD, 10, 3)
 
 SI_DEF_E0M3_ALL_FOR_HD(64)
 SI_DEF_E0M3_ALL_FOR_HD(128)

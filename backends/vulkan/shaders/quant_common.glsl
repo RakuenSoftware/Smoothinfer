@@ -54,8 +54,8 @@ float fp8_e4m3_to_f32(uint v) {
 }
 
 uint kv_k_dt(uint dt) {
-    if (dt == 10u || dt == 12u || dt == 14u) return 1u;
-    if (dt == 11u || dt == 13u) return 9u;
+    if (dt == 10u || dt == 12u || dt == 14u || dt == 16u) return 1u;
+    if (dt == 11u || dt == 13u || dt == 15u) return 9u;
     return dt;
 }
 
@@ -63,6 +63,7 @@ uint kv_v_dt(uint dt) {
     if (dt == 9u || dt == 10u) return 5u;
     if (dt == 11u || dt == 12u) return 11u;
     if (dt == 13u || dt == 14u) return 13u;
+    if (dt == 15u || dt == 16u) return 15u;
     return dt;
 }
 
@@ -95,6 +96,10 @@ uint kv_head_words(uint dt, uint hd) {
     if (dt == 13u || dt == 14u) {
         uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
         return 1u + 2u * sc_w + 2u * lo_w;
+    }
+    if (dt == 15u || dt == 16u) {
+        uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
+        return 1u + 2u * sc_w + lo_w;
     }
     uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
     return 1u + lo_w + hi_w;
@@ -552,6 +557,16 @@ float load_v_elem(uint base_w, uint d, float sc) {
         int q1    = ((n1 & 8u) != 0u) ? -int(n1 & 7u) : int(n1 & 7u);
         return sc * (fp8_e4m3_pos_to_f32(f0) * float(q0) + 0.0625 * fp8_e4m3_pos_to_f32(f1) * float(q1));
     }
+    if (vdt == 15u) {
+        uint blk  = d >> 4u;
+        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+        uint f0   = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+        uint fz   = (V[base_w + 1u + sc_w + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+        uint sh   = (d & 7u) * 4u;
+        uint n0   = (V[base_w + 1u + 2u * sc_w + (d >> 3u)] >> sh) & 0x0Fu;
+        int q0    = ((n0 & 8u) != 0u) ? -int(n0 & 7u) : int(n0 & 7u);
+        return sc * (fp8_e4m3_pos_to_f32(f0) * float(q0) + 7.0 * fp8_e4m3_signed_to_f32(fz));
+    }
     if (vdt == 6u) {
         uint b = (V[base_w + 1u + (d >> 2u)] >> ((d & 3u) * 8u)) & 0xFFu;
         return fp8_e4m3_signed_to_f32(b) * sc;
@@ -684,6 +699,128 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
 bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
     bool use_x05 = (pc.kv_dtype == 5u) || ((pc.kv_dtype == 9u || pc.kv_dtype == 10u) && is_v);
     uint eff_dt = is_v ? kv_v_dt(pc.kv_dtype) : kv_k_dt(pc.kv_dtype);
+    if (eff_dt == 15u) {
+        uint n_blks = (pc.head_dim + 15u) >> 4u;
+        uint sc_w   = (n_blks + 3u) >> 2u;
+        uint dat_w  = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+        uint tot_w  = 1u + 2u * sc_w + dat_w;
+        if (!(amax > 0.0)) {
+            for (uint w = tid; w < tot_w; w += 32u) write_dst(is_v, dst_base + w, 0u);
+            return true;
+        }
+        float g = amax / (448.0 * 7.0);
+        float inv_g = 1.0 / g;
+        float inv_7g = inv_g * (1.0 / 7.0);
+        if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(g));
+        if (tid < n_blks) {
+            uint d0 = tid << 4u;
+            uint d1 = min(d0 + 16u, pc.head_dim);
+            uint blen = d1 - d0;
+            float bx[16];
+            float vmin = s_vec[d0], vmax = s_vec[d0], x_sum = 0.0;
+            for (uint i = 0u; i < 16u; ++i) {
+                float v = (i < blen) ? s_vec[d0 + i] : 0.0;
+                bx[i] = v;
+                if (i < blen) {
+                    vmin = min(vmin, v);
+                    vmax = max(vmax, v);
+                    x_sum += v;
+                }
+            }
+            float x_mean = x_sum / float(blen);
+            float mid = 0.5 * (vmin + vmax);
+            uint best_sc = 0u, best_zc = 0u;
+            uint bp_lo = 0u, bp_hi = 0u;
+            if (!(vmax > vmin)) {
+                best_sc = 0u;
+                best_zc = f32_to_fp8_e4m3_signed(mid * inv_7g);
+            } else {
+                float z_inits[3] = float[3](0.0, mid, x_mean);
+                float best_err = 3.402823466e+38;
+                best_sc = 1u; best_zc = 0u;
+                for (int zi = 0; zi < 3; ++zi) {
+                    uint zc0 = (zi == 0) ? 0u : f32_to_fp8_e4m3_signed(z_inits[zi] * inv_7g);
+                    float zf0 = (zi == 0) ? 0.0 : (g * 7.0 * fp8_e4m3_signed_to_f32(zc0));
+                    float bmax = 0.0;
+                    for (uint i = 0u; i < 16u; ++i) {
+                        if (i < blen) bmax = max(bmax, abs(bx[i] - zf0));
+                    }
+                    if (!(bmax > 0.0)) continue;
+                    int base = int(f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.0));
+                    for (int dd = -1; dd <= 2; ++dd) {
+                        uint ci = uint(clamp(base + dd, 1, 0x7E));
+                        float sc = g * fp8_e4m3_pos_to_f32(ci);
+                        float inv = 1.0 / sc;
+                        uint p_lo = 0u, p_hi = 0u;
+                        int qq[16];
+                        float q_sum = 0.0, qq_sum = 0.0, xq_sum = 0.0, loss = 0.0;
+                        for (uint i = 0u; i < 16u; ++i) {
+                            if (i < blen) {
+                                float x = bx[i];
+                                int q = clamp(int(roundEven((x - zf0) * inv)), -7, 7);
+                                qq[i] = q;
+                                uint nb = (q < 0) ? (8u | uint(-q)) : (uint(q) & 7u);
+                                if (i < 8u) p_lo |= (nb << (i * 4u));
+                                else        p_hi |= (nb << ((i - 8u) * 4u));
+                                float fq = float(q);
+                                q_sum  += fq;
+                                qq_sum  = fma(fq, fq, qq_sum);
+                                xq_sum  = fma(x, fq, xq_sum);
+                                float e = x - fma(sc, fq, zf0);
+                                loss = fma(e, e, loss);
+                            }
+                        }
+                        if (loss < best_err) {
+                            best_err = loss; best_sc = ci; best_zc = zc0;
+                            bp_lo = p_lo; bp_hi = p_hi;
+                        }
+                        float q_mean = q_sum / float(blen);
+                        float var_q = qq_sum - q_sum * q_mean;
+                        if (var_q > 1.0e-6) {
+                            float sc_star = (xq_sum - x_sum * q_mean) / var_q;
+                            if (sc_star > 0.0) {
+                                uint ls_sc = uint(clamp(int(f32_to_fp8_e4m3_pos(sc_star * inv_g)), 1, 0x7E));
+                                float lsc = g * fp8_e4m3_pos_to_f32(ls_sc);
+                                float z_star = x_mean - lsc * q_mean;
+                                uint ls_zc = f32_to_fp8_e4m3_signed(z_star * inv_7g);
+                                float lzf = g * 7.0 * fp8_e4m3_signed_to_f32(ls_zc);
+                                float err_ls = 0.0;
+                                for (uint i = 0u; i < 16u; ++i) {
+                                    if (i < blen) {
+                                        float e = bx[i] - fma(lsc, float(qq[i]), lzf);
+                                        err_ls = fma(e, e, err_ls);
+                                    }
+                                }
+                                if (err_ls < best_err) {
+                                    best_err = err_ls; best_sc = ls_sc; best_zc = ls_zc;
+                                    bp_lo = p_lo; bp_hi = p_hi;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            s_fp8[tid]   = best_sc;
+            s_fp8_1[tid] = best_zc;
+            uint p_off = dst_base + 1u + 2u * sc_w;
+            write_dst(is_v, p_off + tid * 2u, bp_lo);
+            if (tid * 2u + 1u < dat_w) write_dst(is_v, p_off + tid * 2u + 1u, bp_hi);
+        }
+        barrier();
+        if (tid < sc_w) {
+            uint pk0 = 0u, pk1 = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint b = tid * 4u + k;
+                if (b < n_blks) {
+                    pk0 |= (s_fp8[b]   & 0xFFu) << (k * 8u);
+                    pk1 |= (s_fp8_1[b] & 0xFFu) << (k * 8u);
+                }
+            }
+            write_dst(is_v, dst_base + 1u + tid,        pk0);
+            write_dst(is_v, dst_base + 1u + sc_w + tid, pk1);
+        }
+        return true;
+    }
     if (eff_dt == 11u) {
         uint n_blks = (pc.head_dim + 15u) >> 4u;
         uint sc_w   = (n_blks + 3u) >> 2u;

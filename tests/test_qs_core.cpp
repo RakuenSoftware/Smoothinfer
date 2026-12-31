@@ -65,22 +65,34 @@ void test_tier_parsing_and_policy() {
     const QsPolicy p_qs3  = make_qs_policy(QsTier::QS3);
     const QsPolicy p_qs4  = make_qs_policy(QsTier::QS4);
     const QsPolicy p_auto = make_qs_policy(QsTier::Auto);
-    const QsPolicy p_ovr  = make_qs_policy(QsTier::Auto, KVDType::F16_INT4_2P, true);
+    const QsPolicy p_ovr  = make_qs_policy(QsTier::Auto, KVDType::F16_INT4, true);
 
     CHECK(p_off.policy_id == 0u && p_off.kv_dtype == KVDType::F32 && p_off.act_levels == QsActLevels::Default,
           "off defaults");
-    CHECK(p_qs1.kv_dtype == KVDType::Q8_NVFP4 && p_qs1.act_levels == QsActLevels::L1 && p_qs1.policy_id != 0u,
-          "qs1 defaults");
-    CHECK(p_qs2.kv_dtype == KVDType::Q8_NVFP4 && p_qs2.act_levels == QsActLevels::L2,
-          "qs2 defaults");
-    CHECK(p_qs3.kv_dtype == KVDType::Q8_INT4_J2P && p_qs3.act_levels == QsActLevels::L3,
-          "qs3 defaults");
-    CHECK(p_qs4.kv_dtype == KVDType::F16_INT4_J2P && p_qs4.act_levels == QsActLevels::L3,
-          "qs4 defaults");
-    CHECK(p_auto.kv_dtype == KVDType::Q8_INT4_2P && p_auto.act_levels == QsActLevels::Auto,
-          "auto defaults");
-    CHECK(p_ovr.kv_dtype == KVDType::F16_INT4_2P && p_ovr.act_levels == QsActLevels::Auto && p_ovr.kv_explicit,
+    CHECK(p_qs1.kv_dtype == KVDType::Q8_INT4 && p_qs1.act_levels == QsActLevels::L1 && p_qs1.policy_id != 0u,
+          "qs1 defaults (q8-int4 + L1)");
+    CHECK(p_qs2.kv_dtype == KVDType::Q8_INT4 && p_qs2.act_levels == QsActLevels::L2,
+          "qs2 defaults (q8-int4 + L2)");
+    CHECK(p_qs3.kv_dtype == KVDType::Q8_INT4 && p_qs3.act_levels == QsActLevels::L3,
+          "qs3 defaults (q8-int4 + L3)");
+    CHECK(p_qs4.kv_dtype == KVDType::F16_INT4 && p_qs4.act_levels == QsActLevels::L3,
+          "qs4 defaults (f16-int4 + L3)");
+    CHECK(p_auto.kv_dtype == KVDType::Q8_INT4 && p_auto.act_levels == QsActLevels::Auto,
+          "auto defaults (q8-int4 + Auto)");
+    CHECK(p_ovr.kv_dtype == KVDType::F16_INT4 && p_ovr.act_levels == QsActLevels::Auto && p_ovr.kv_explicit,
           "explicit kv override precedence");
+    // Compact memory invariants: QS1-3/Auto strictly smaller than I8 (264 B) and Q8_0 (272 B); QS4 < F16 (512 B)
+    CHECK(kv_k_head_stride_bytes(KVDType::Q8_INT4, 128u) == 136u &&
+          kv_v_head_stride_bytes(KVDType::Q8_INT4, 128u) == 84u &&
+          (136u + 84u) < (kv_k_head_stride_bytes(KVDType::I8, 128u) + kv_v_head_stride_bytes(KVDType::I8, 128u)),
+          "Q8_INT4 compact 220 B/hd < I8 264 B/hd");
+    CHECK(kv_k_head_stride_bytes(KVDType::F16_INT4, 128u) == 256u &&
+          kv_v_head_stride_bytes(KVDType::F16_INT4, 128u) == 84u &&
+          (256u + 84u) < (kv_k_head_stride_bytes(KVDType::F16, 128u) + kv_v_head_stride_bytes(KVDType::F16, 128u)),
+          "F16_INT4 compact 340 B/hd < F16 512 B/hd");
+    CHECK(qs_kv_codec_for_dtype(KVDType::Q8_INT4) == QsKvCodec::SinglePlaneInt4 &&
+          qs_kv_codec_for_dtype(KVDType::F16_INT4) == QsKvCodec::SinglePlaneInt4,
+          "SinglePlaneInt4 codec classification");
     CHECK(p_qs1.policy_id != p_qs2.policy_id && p_qs2.policy_id != p_qs3.policy_id &&
           p_qs3.policy_id != p_qs4.policy_id && p_qs4.policy_id != p_auto.policy_id &&
           p_auto.policy_id != p_ovr.policy_id,
@@ -445,6 +457,7 @@ void test_live_devices_and_nvfp4_gemm_switching() {
             pp.layers[l].ffn_device = cpu_dev;
         }
         const KVDType int4_dts[] = {
+            KVDType::Q8_INT4, KVDType::F16_INT4,
             KVDType::Q8_INT4_2P, KVDType::F16_INT4_2P,
             KVDType::Q8_INT4_J2P, KVDType::F16_INT4_J2P,
         };
@@ -464,6 +477,11 @@ void test_live_devices_and_nvfp4_gemm_switching() {
             for (KVDType dt : int4_dts) {
                 PagedKVCache c1, c2;
                 CHECK(c1.init(mc, pp, 32u, dt).is_ok(), "SIKV init c1 %s", kv_dtype_name(dt));
+                // Verify packed historical KV allocation (zero FP16/FP32 expansion in cache buffers)
+                CHECK(c1.k_buffer(0).size_bytes() == static_cast<std::size_t>(32u) * mc.num_kv_heads * kv_k_head_stride_bytes(dt, mc.head_dim),
+                      "packed K buffer size %s", kv_dtype_name(dt));
+                CHECK(c1.v_buffer(0).size_bytes() == static_cast<std::size_t>(32u) * mc.num_kv_heads * kv_v_head_stride_bytes(dt, mc.head_dim),
+                      "packed V buffer size %s", kv_dtype_name(dt));
                 CHECK(c2.init(mc, pp, 32u, dt).is_ok(), "SIKV init c2 %s", kv_dtype_name(dt));
                 for (uint32_t l = 0; l < mc.num_layers; ++l) {
                     CHECK(c1.append(l, 0u, kSeq, **kb_or, **vb_or).is_ok(), "SIKV append %s", kv_dtype_name(dt));

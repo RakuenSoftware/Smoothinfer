@@ -47,13 +47,14 @@ layout(push_constant) uniform Push {
 const uint WG_Y      = gl_WorkGroupSize.y;                     // 4 (HD64/128/512-hi) or 8 (HD256/512-std)
 const uint THREADS   = 32u * WG_Y;
 const uint SPLIT_D   = (HD == 512u && WG_Y == 8u) ? 4u : ((HD >= 256u) ? 2u : 1u);
-const bool IS_F16_K    = (KV_DT == 12u || KV_DT == 14u);
-const bool IS_Q8_K     = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u);
+const bool IS_F16_K    = (KV_DT == 12u || KV_DT == 14u || KV_DT == 16u);
+const bool IS_Q8_K     = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u || KV_DT == 15u);
+const bool IS_INT4_1P  = (KV_DT == 15u || KV_DT == 16u);
 const bool IS_INT4_2P  = (KV_DT == 11u || KV_DT == 12u);
 const bool IS_INT4_J2P = (KV_DT == 13u || KV_DT == 14u);
-const bool IS_INT4_V   = (IS_INT4_2P || IS_INT4_J2P);
+const bool IS_INT4_V   = (IS_INT4_1P || IS_INT4_2P || IS_INT4_J2P);
 const uint K_DT      = IS_F16_K ? 1u : (IS_Q8_K ? 9u : KV_DT);
-const uint V_DT      = (KV_DT == 9u) ? 5u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u : KV_DT));
+const uint V_DT      = (KV_DT == 9u) ? 5u : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u : KV_DT)));
 const bool K_BLK32   = (KV_DT >= 6u && KV_DT <= 9u) || IS_INT4_V;
 const bool V_BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
 const uint DAT_W4    = HD >> 3u;
@@ -219,6 +220,13 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
             uint sb = (V[base_w + sc_off + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
             sc = g * fp8_e4m3_pos_to_f32(sb) * ((v_pass == 1u) ? 0.0625 : 1.0);
             uint dat = base_w + 1u + 2u * SC_W16 + ((v_pass == 1u) ? DAT_W4 : 0u) + (blk << 1u);
+            kv_int4_smx8_to_i8x8(V[dat + 0u], w0, w1);
+            kv_int4_smx8_to_i8x8(V[dat + 1u], w2, w3);
+        } else if (V_DT == 15u) {
+            float g = uintBitsToFloat(V[base_w]);
+            uint sb = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+            sc = g * fp8_e4m3_pos_to_f32(sb);
+            uint dat = base_w + 1u + 2u * SC_W16 + (blk << 1u);
             kv_int4_smx8_to_i8x8(V[dat + 0u], w0, w1);
             kv_int4_smx8_to_i8x8(V[dat + 1u], w2, w3);
         } else if (V_DT == 5u) {
@@ -764,6 +772,28 @@ void main() {
                                        s_psc[warp * 16u + r_loc], o_acc[nt][e]);
                 }
                 subgroupBarrier();
+                if (IS_INT4_1P) {
+                    float z_sum = 0.0;
+                    uint zb_w = 1u + SC_W16 + (b16 >> 2u);
+                    uint zb_sh = (b16 & 3u) * 8u;
+                    for (uint k = 0u; k < 16u; ++k) {
+                        uint kt = k_half + k;
+                        if (kt < tile_n) {
+                            uint vb_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words_v;
+                            float g = uintBitsToFloat(V[vb_w]);
+                            uint zb = (V[vb_w + zb_w] >> zb_sh) & 0xFFu;
+                            z_sum = fma(p_row_loc[k], g * 7.0 * fp8_e4m3_signed_to_f32(zb), z_sum);
+                        }
+                    }
+                    z_sum += subgroupShuffleXor(z_sum, 16u);
+                    if (hw == 0u) s_psc[warp * 16u + r16] = z_sum;
+                    subgroupBarrier();
+                    for (uint e = 0u; e < 8u; ++e) {
+                        uint r_loc = 2u * e + hw;
+                        o_acc[nt][e] += s_psc[warp * 16u + r_loc];
+                    }
+                    subgroupBarrier();
+                }
             }
         }
             barrier();

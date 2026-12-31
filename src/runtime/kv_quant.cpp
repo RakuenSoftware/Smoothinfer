@@ -89,6 +89,11 @@ inline float fp8_e4m3_pos_to_f32(uint8_t u) noexcept {
     return f;
 }
 
+inline float fp8_e4m3_signed_to_f32(uint8_t u) noexcept {
+    const float v = fp8_e4m3_pos_to_f32(static_cast<uint8_t>(u & 0x7Fu));
+    return (u & 0x80u) ? -v : v;
+}
+
 // IEEE FP4 E2M1 round-to-nearest-even encode (matches Blackwell cvt.rn.satfinite.e2m1x2.f32 bit-for-bit).
 inline uint32_t f32_to_fp4_e2m1(float x) noexcept {
     const uint32_t sign = (x < 0.0f) ? 8u : 0u;
@@ -152,6 +157,119 @@ void kv_fwht_unrotate(float* y, uint32_t n) noexcept {
 void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                      uint32_t n_heads, uint32_t head_dim) noexcept {
     const std::size_t stride = kv_head_stride_bytes(dt, head_dim);
+    if (dt == KVDType::Q8_INT4 || dt == KVDType::F16_INT4) {
+        // Canonical Single-Plane Affine Signed-Magnitude INT4 V (84 B @ d=128):
+        //   V[d] = g * (ue4m3(s[b]) * q[d] + 7.0f * se4m3(z[b])), q[d] in {-7..+7}
+        // Uses non-clipping dd in [0..3] + closed-form 2-parameter Affine-LS (s*, z*) over {0, mid, mean}.
+        const uint32_t n_blks = (head_dim + 15u) >> 4u;
+        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+        auto q_e0m3 = [](float x) noexcept -> int32_t {
+            float r = std::nearbyintf(x);
+            if (r > 7.0f) r = 7.0f;
+            if (r < -7.0f) r = -7.0f;
+            return static_cast<int32_t>(r);
+        };
+        auto pack_nib = [](int32_t q) noexcept -> uint8_t {
+            return (q < 0) ? static_cast<uint8_t>(8u | static_cast<uint32_t>(-q))
+                           : static_cast<uint8_t>(q & 7u);
+        };
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+            uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+            std::memset(dp, 0, stride);
+            float head_amax = 0.0f;
+            for (uint32_t d = 0u; d < head_dim; ++d) head_amax = std::max(head_amax, std::fabs(sp[d]));
+            if (!(head_amax > 0.0f)) continue;
+            const float g = head_amax / (448.0f * 7.0f);
+            const float inv_g = 1.0f / g;
+            const float inv_7g = inv_g * (1.0f / 7.0f);
+            std::memcpy(dp, &g, sizeof(float));
+            uint8_t* sc_p = dp + 4u;
+            uint8_t* zc_p = sc_p + sc_bytes;
+            uint8_t* q_p  = zc_p + sc_bytes;
+            for (uint32_t b = 0u; b < n_blks; ++b) {
+                const uint32_t d0 = b << 4u;
+                const uint32_t d1 = std::min(d0 + 16u, head_dim);
+                const uint32_t blen = d1 - d0;
+                float vmin = sp[d0], vmax = sp[d0], x_sum = 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) {
+                    vmin = std::min(vmin, sp[d]);
+                    vmax = std::max(vmax, sp[d]);
+                    x_sum += sp[d];
+                }
+                const float x_mean = x_sum / static_cast<float>(blen);
+                const float mid = 0.5f * (vmin + vmax);
+                if (!(vmax > vmin)) {
+                    sc_p[b] = 0u;
+                    zc_p[b] = f32_to_fp8_e4m3_signed(mid * inv_7g);
+                    continue;
+                }
+                const float z_inits[3] = { 0.0f, mid, x_mean };
+                float best_err = 3.402823466e+38f;
+                uint8_t best_sc = 1u, best_zc = 0u;
+                uint8_t best_n[16] = {};
+                for (int zi = 0; zi < 3; ++zi) {
+                    const uint8_t zc0 = (zi == 0) ? 0u : f32_to_fp8_e4m3_signed(z_inits[zi] * inv_7g);
+                    const float zf0 = (zi == 0) ? 0.0f : (g * 7.0f * fp8_e4m3_signed_to_f32(zc0));
+                    float bmax = 0.0f;
+                    for (uint32_t d = d0; d < d1; ++d) bmax = std::max(bmax, std::fabs(sp[d] - zf0));
+                    if (!(bmax > 0.0f)) continue;
+                    const int base = static_cast<int>(f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.0f));
+                    for (int dd = -1; dd <= 2; ++dd) {
+                        const uint8_t ci = static_cast<uint8_t>(std::clamp(base + dd, 1, 0x7E));
+                        const float sc = g * fp8_e4m3_pos_to_f32(ci);
+                        const float inv = 1.0f / sc;
+                        uint8_t nibs[16];
+                        int8_t qq[16];
+                        float q_sum = 0.0f, qq_sum = 0.0f, xq_sum = 0.0f, loss = 0.0f;
+                        for (uint32_t i = 0u; i < blen; ++i) {
+                            const float x = sp[d0 + i];
+                            const int32_t q = q_e0m3((x - zf0) * inv);
+                            qq[i] = static_cast<int8_t>(q);
+                            nibs[i] = pack_nib(q);
+                            const float fq = static_cast<float>(q);
+                            q_sum += fq; qq_sum += fq * fq; xq_sum += x * fq;
+                            const float e = x - (zf0 + sc * fq);
+                            loss += e * e;
+                        }
+                        if (loss < best_err) {
+                            best_err = loss; best_sc = ci; best_zc = zc0;
+                            std::memcpy(best_n, nibs, blen);
+                        }
+                        const float q_mean = q_sum / static_cast<float>(blen);
+                        const float var_q = qq_sum - q_sum * q_mean;
+                        if (var_q > 1.0e-6f) {
+                            const float sc_star = (xq_sum - x_sum * q_mean) / var_q;
+                            if (sc_star > 0.0f) {
+                                const uint8_t ls_sc = static_cast<uint8_t>(
+                                    std::clamp<int>(static_cast<int>(f32_to_fp8_e4m3_pos(sc_star * inv_g)), 1, 0x7E));
+                                const float lsc = g * fp8_e4m3_pos_to_f32(ls_sc);
+                                const float z_star = x_mean - lsc * q_mean;
+                                const uint8_t ls_zc = f32_to_fp8_e4m3_signed(z_star * inv_7g);
+                                const float lzf = g * 7.0f * fp8_e4m3_signed_to_f32(ls_zc);
+                                float err_ls = 0.0f;
+                                for (uint32_t i = 0u; i < blen; ++i) {
+                                    const float e = sp[d0 + i] - (lzf + lsc * static_cast<float>(qq[i]));
+                                    err_ls += e * e;
+                                }
+                                if (err_ls < best_err) {
+                                    best_err = err_ls; best_sc = ls_sc; best_zc = ls_zc;
+                                    std::memcpy(best_n, nibs, blen);
+                                }
+                            }
+                        }
+                    }
+                }
+                sc_p[b] = best_sc;
+                zc_p[b] = best_zc;
+                for (uint32_t d = d0; d < d1; ++d) {
+                    const uint32_t sh = (d & 1u) * 4u;
+                    q_p[d >> 1u] |= static_cast<uint8_t>((best_n[d - d0] & 0x0Fu) << sh);
+                }
+            }
+        }
+        return;
+    }
     if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) {
         // Option A: Shared-2P Rescaled E0M3 INT4 V (bijective radix 15, 225 levels [-112..+112], max_q = 112/15):
         //   V[d] = g * ue4m3(s[b]) * (q0[d] + (1/15) * q1[d]), q0,q1 in [-7, +7]
@@ -577,6 +695,27 @@ static void kv_decode_nvfp4_avx2(const uint8_t* __restrict__ sc_p,
 
 void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
                     uint32_t head_dim, bool unrotate_i4r) noexcept {
+    if (dt == KVDType::Q8_INT4 || dt == KVDType::F16_INT4) {
+        float g = 0.0f;
+        std::memcpy(&g, src, sizeof(float));
+        const uint32_t n_blks = (head_dim + 15u) >> 4u;
+        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+        const uint8_t* sc_p = src + 4u;
+        const uint8_t* zc_p = sc_p + sc_bytes;
+        const uint8_t* q_p  = zc_p + sc_bytes;
+        for (uint32_t b = 0u; b < n_blks; ++b) {
+            const float eff = g * fp8_e4m3_pos_to_f32(sc_p[b]);
+            const float zf  = g * 7.0f * fp8_e4m3_signed_to_f32(zc_p[b]);
+            const uint32_t d0 = b << 4u;
+            const uint32_t d1 = std::min(d0 + 16u, head_dim);
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint32_t nib = (q_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
+                const int32_t q = (nib & 8u) ? -static_cast<int32_t>(nib & 7u) : static_cast<int32_t>(nib & 7u);
+                dst[d] = zf + static_cast<float>(q) * eff;
+            }
+        }
+        return;
+    }
     if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) {
         float g = 0.0f;
         std::memcpy(&g, src, sizeof(float));

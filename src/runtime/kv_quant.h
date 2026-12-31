@@ -33,18 +33,28 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
         return true;
     }
     if (s == "q8-int4" || s == "q8_int4" || s == "Q8_INT4" || s == "Q8-INT4" ||
-        s == "q8-int4-2p" || s == "q8_int4_2p" || s == "Q8_INT4_2P" || s == "Q8-INT4-2P" ||
+        s == "q8-int4-1p" || s == "q8_int4_1p" || s == "Q8_INT4_1P" || s == "Q8-INT4-1P" ||
         s == "q8-nvint4" || s == "q8_nvint4" || s == "Q8_NVINT4" || s == "Q8-NVINT4" ||
-        s == "q8-nvint4-2p" || s == "q8_nvint4_2p" || s == "q8-e0m3" || s == "q8_e0m3") {
-        out = KVDType::Q8_INT4_2P;
+        s == "q8-e0m3" || s == "q8_e0m3") {
+        out = KVDType::Q8_INT4;
         return true;
     }
     if (s == "f16-int4" || s == "f16_int4" || s == "F16_INT4" || s == "F16-INT4" ||
-        s == "fp16-int4" || s == "fp16_int4" || s == "f16-int4-2p" || s == "f16_int4_2p" ||
-        s == "F16_INT4_2P" || s == "F16-INT4-2P" ||
+        s == "fp16-int4" || s == "fp16_int4" || s == "FP16_INT4" || s == "FP16-INT4" ||
+        s == "f16-int4-1p" || s == "f16_int4_1p" || s == "F16_INT4_1P" || s == "F16-INT4-1P" ||
         s == "f16-nvint4" || s == "f16_nvint4" || s == "F16_NVINT4" || s == "F16-NVINT4" ||
-        s == "fp16-nvint4" || s == "fp16_nvint4" || s == "f16-nvint4-2p" || s == "f16_nvint4_2p" ||
-        s == "f16-e0m3" || s == "f16_e0m3") {
+        s == "fp16-nvint4" || s == "fp16_nvint4" || s == "f16-e0m3" || s == "f16_e0m3") {
+        out = KVDType::F16_INT4;
+        return true;
+    }
+    if (s == "q8-int4-2p" || s == "q8_int4_2p" || s == "Q8_INT4_2P" || s == "Q8-INT4-2P" ||
+        s == "q8-nvint4-2p" || s == "q8_nvint4_2p") {
+        out = KVDType::Q8_INT4_2P;
+        return true;
+    }
+    if (s == "f16-int4-2p" || s == "f16_int4_2p" || s == "F16_INT4_2P" || s == "F16-INT4-2P" ||
+        s == "fp16-int4-2p" || s == "fp16_int4_2p" ||
+        s == "f16-nvint4-2p" || s == "f16_nvint4_2p") {
         out = KVDType::F16_INT4_2P;
         return true;
     }

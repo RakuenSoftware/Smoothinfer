@@ -41,27 +41,28 @@ const uint EPL         = HD >> 5u;             // 2, 4, 8, 16
 const uint QWORDS      = (EPL + 3u) >> 2u;     // 1, 1, 2, 4
 const uint SC_W16      = (((HD + 15u) >> 4u) + 3u) >> 2u;
 const uint SC_W32      = (((HD + 31u) >> 5u) + 3u) >> 2u;
-const bool IS_F16_K    = (KV_DT == 10u || KV_DT == 12u || KV_DT == 14u);
-const bool IS_Q8_K     = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u);
+const bool IS_F16_K    = (KV_DT == 10u || KV_DT == 12u || KV_DT == 14u || KV_DT == 16u);
+const bool IS_Q8_K     = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u || KV_DT == 15u);
+const bool IS_INT4_1P  = (KV_DT == 15u || KV_DT == 16u);
 const bool IS_INT4_2P  = (KV_DT == 11u || KV_DT == 12u);
 const bool IS_INT4_J2P = (KV_DT == 13u || KV_DT == 14u);
-const bool IS_INT4_V   = (IS_INT4_2P || IS_INT4_J2P);
+const bool IS_INT4_V   = (IS_INT4_1P || IS_INT4_2P || IS_INT4_J2P);
 const uint K_DT        = IS_F16_K ? 1u : (IS_Q8_K ? 9u : KV_DT);
 const uint NBLK32      = (HD + 31u) >> 5u;
 const uint K_SC_W9     = ((NBLK32 * 2u) + 3u) >> 2u;
-const uint V_DT        = (KV_DT == 9u || KV_DT == 10u) ? 5u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u : KV_DT));
+const uint V_DT        = (KV_DT == 9u || KV_DT == 10u) ? 5u : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u : KV_DT)));
 const uint BLKS        = (KV_DT == 5u || KV_DT == 9u || KV_DT == 10u || IS_INT4_V) ? (HD >> 4u) : ((KV_DT == 8u) ? (HD >> 5u) : 1u);
 const uint EFF_COLS    = (KV_DT == 6u || KV_DT == 7u) ? 32u : BLKS;
 const uint WORDS_S     = 32u * QWORDS;
 const uint WORDS_SK    = IS_F16_K ? (HD >> 1u) : WORDS_S;
 const uint DAT_W4      = HD >> 3u;
-const uint WORDS_SV    = IS_INT4_V ? (HD >> 2u) : WORDS_S;
+const uint WORDS_SV    = IS_INT4_1P ? (HD >> 3u) : (IS_INT4_V ? (HD >> 2u) : WORDS_S);
 
 shared uint  s_K[8u * WORDS_SK];
 shared uint  s_V[8u * WORDS_SV];
 shared float s_keff[8u * EFF_COLS];
 shared float s_veff[8u * EFF_COLS];
-shared float s_veff1[8u * (IS_INT4_J2P ? EFF_COLS : 1u)];
+shared float s_veff1[8u * ((IS_INT4_J2P || IS_INT4_1P) ? EFF_COLS : 1u)];
 
 void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     uint dst_off = warp * WORDS_SK;
@@ -204,7 +205,12 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
         if (lane < BLKS) {
             uint s0_w = V[kv_base_w + 1u + (lane >> 2u)];
             uint s0_b = (s0_w >> ((lane & 3u) * 8u)) & 0xFFu;
-            if (IS_INT4_2P) {
+            if (IS_INT4_1P) {
+                uint z_w = V[kv_base_w + 1u + SC_W16 + (lane >> 2u)];
+                uint z_b = (z_w >> ((lane & 3u) * 8u)) & 0xFFu;
+                s_veff[eff_off + lane]  = g * fp8_e4m3_pos_to_f32(s0_b);
+                s_veff1[eff_off + lane] = g * 7.0 * fp8_e4m3_signed_to_f32(z_b);
+            } else if (IS_INT4_2P) {
                 s_veff[eff_off + lane] = g * fp8_e4m3_pos_to_f32(s0_b) * (1.0 / 15.0);
             } else {
                 uint s1_w = V[kv_base_w + 1u + SC_W16 + (lane >> 2u)];
@@ -213,11 +219,11 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
                 s_veff1[eff_off + lane] = g * fp8_e4m3_pos_to_f32(s1_b) * 0.0625;
             }
         }
-        uint p0_off = kv_base_w + 1u + (IS_INT4_J2P ? (2u * SC_W16) : SC_W16);
+        uint p0_off = kv_base_w + 1u + ((IS_INT4_J2P || IS_INT4_1P) ? (2u * SC_W16) : SC_W16);
         uint p1_off = p0_off + DAT_W4;
         for (uint w = lane; w < DAT_W4; w += 32u) {
-            s_V[dst_off + w]          = V[p0_off + w];
-            s_V[dst_off + DAT_W4 + w] = V[p1_off + w];
+            s_V[dst_off + w] = V[p0_off + w];
+            if (!IS_INT4_1P) s_V[dst_off + DAT_W4 + w] = V[p1_off + w];
         }
     } else if (V_DT == 5u) {
         uint hdr = (lane <= SC_W16) ? V[kv_base_w + lane] : 0u;
@@ -522,7 +528,26 @@ void main() {
                 float ve = s_veff[kt * EFF_COLS + eff_col];
                 float c0 = p0_arr[kt] * ve;
                 float c1 = (GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ve) : 0.0;
-                if (IS_INT4_V) {
+                if (IS_INT4_1P) {
+                    float ze = s_veff1[kt * EFF_COLS + eff_col];
+                    float z0 = p0_arr[kt] * ze;
+                    float z1 = (GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ze) : 0.0;
+                    uint v_base = kt * WORDS_SV;
+                    for (uint e = 0u; e < EPL; e += 2u) {
+                        uint d = d0 + e;
+                        uint dw = d >> 3u;
+                        uint sh = (d & 7u) * 4u;
+                        uint b0 = (s_V[v_base + dw] >> sh) & 0xFFu;
+                        float f0a = float(kv_int4_sm_to_i32(b0));
+                        float f0b = float(kv_int4_sm_to_i32(b0 >> 4u));
+                        o0[e + 0u] = fma(c0, f0a, o0[e + 0u] + z0);
+                        o0[e + 1u] = fma(c0, f0b, o0[e + 1u] + z0);
+                        if (GQA_GT8 != 0u && has_h1) {
+                            o1[e + 0u] = fma(c1, f0a, o1[e + 0u] + z1);
+                            o1[e + 1u] = fma(c1, f0b, o1[e + 1u] + z1);
+                        }
+                    }
+                } else if (IS_INT4_V) {
                     float ve1 = IS_INT4_J2P ? s_veff1[kt * EFF_COLS + eff_col] : 0.0;
                     float c0_1 = p0_arr[kt] * ve1;
                     float c1_1 = (GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ve1) : 0.0;
