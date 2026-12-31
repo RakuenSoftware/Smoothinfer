@@ -152,7 +152,7 @@ void kv_fwht_unrotate(float* y, uint32_t n) noexcept {
 void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                      uint32_t n_heads, uint32_t head_dim) noexcept {
     const std::size_t stride = kv_head_stride_bytes(dt, head_dim);
-    if (dt == KVDType::Q8_NVINT4_2P || dt == KVDType::F16_NVINT4_2P) {
+    if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) {
         // Option A: Shared-2P Rescaled E0M3 INT4 V (bijective radix 15, 225 levels [-112..+112], max_q = 112/15):
         //   V[d] = g * ue4m3(s[b]) * (q0[d] + (1/15) * q1[d]), q0,q1 in [-7, +7]
         constexpr float kRadix = 15.0f;
@@ -242,7 +242,7 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
         }
         return;
     }
-    if (dt == KVDType::Q8_NVINT4_J2P || dt == KVDType::F16_NVINT4_J2P) {
+    if (dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P) {
         // Option B: Joint-2P Independent-Scale Rescaled E0M3 INT4 V:
         //   V[d] = g * (ue4m3(s0[b]) * q0[d] + (1/16) * ue4m3(s1[b]) * q1[d]), q0,q1 in [-7, +7]
         const uint32_t n_blks = (head_dim + 15u) >> 4u;
@@ -577,7 +577,7 @@ static void kv_decode_nvfp4_avx2(const uint8_t* __restrict__ sc_p,
 
 void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
                     uint32_t head_dim, bool unrotate_i4r) noexcept {
-    if (dt == KVDType::Q8_NVINT4_2P || dt == KVDType::F16_NVINT4_2P) {
+    if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) {
         float g = 0.0f;
         std::memcpy(&g, src, sizeof(float));
         const uint32_t n_blks = (head_dim + 15u) >> 4u;
@@ -601,7 +601,7 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
         }
         return;
     }
-    if (dt == KVDType::Q8_NVINT4_J2P || dt == KVDType::F16_NVINT4_J2P) {
+    if (dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P) {
         float g = 0.0f;
         std::memcpy(&g, src, sizeof(float));
         const uint32_t n_blks = (head_dim + 15u) >> 4u;

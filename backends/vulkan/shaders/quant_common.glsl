@@ -383,6 +383,42 @@ void kv_e2m1x8_to_i8x8(uint pk, out uint lo4, out uint hi4) {
         | (kv_e2m1_nib_to_i8u(pk >> 28u) << 24u);
 }
 
+// Canonical signed-magnitude INT4 nibble ({-7..+7}, -0->0) helpers (zero FP16/FP32!)
+int kv_int4_sm_to_i32(uint n) {
+    int m = int(n & 7u);
+    return ((n & 8u) != 0u) ? -m : m;
+}
+
+uint kv_int4_sm_nib_to_i8u(uint n) {
+    uint mag = n & 7u;
+    uint sv  = ((n & 8u) != 0u) ? (0u - mag) : mag;
+    return sv & 0xFFu;
+}
+
+void kv_int4_smx8_to_i8x8(uint pk, out uint lo4, out uint hi4) {
+    lo4 =  kv_int4_sm_nib_to_i8u(pk)
+        | (kv_int4_sm_nib_to_i8u(pk >> 4u) << 8u)
+        | (kv_int4_sm_nib_to_i8u(pk >> 8u) << 16u)
+        | (kv_int4_sm_nib_to_i8u(pk >> 12u) << 24u);
+    hi4 =  kv_int4_sm_nib_to_i8u(pk >> 16u)
+        | (kv_int4_sm_nib_to_i8u(pk >> 20u) << 8u)
+        | (kv_int4_sm_nib_to_i8u(pk >> 24u) << 16u)
+        | (kv_int4_sm_nib_to_i8u(pk >> 28u) << 24u);
+}
+
+uint kv_int4_2p_comb4_to_i8x4(uint p0, uint p1) {
+    uint c0 = uint(kv_int4_sm_to_i32(p0) * 15 + kv_int4_sm_to_i32(p1)) & 0xFFu;
+    uint c1 = uint(kv_int4_sm_to_i32(p0 >> 4u) * 15 + kv_int4_sm_to_i32(p1 >> 4u)) & 0xFFu;
+    uint c2 = uint(kv_int4_sm_to_i32(p0 >> 8u) * 15 + kv_int4_sm_to_i32(p1 >> 8u)) & 0xFFu;
+    uint c3 = uint(kv_int4_sm_to_i32(p0 >> 12u) * 15 + kv_int4_sm_to_i32(p1 >> 12u)) & 0xFFu;
+    return c0 | (c1 << 8u) | (c2 << 16u) | (c3 << 24u);
+}
+
+void kv_int4_2px8_comb_to_i8x8(uint pk0, uint pk1, out uint lo4, out uint hi4) {
+    lo4 = kv_int4_2p_comb4_to_i8x4(pk0, pk1);
+    hi4 = kv_int4_2p_comb4_to_i8x4(pk0 >> 16u, pk1 >> 16u);
+}
+
 uint kv_fp8x4_max_exp(uint pk) {
     uint e0 = (pk >> 3u) & 15u;
     uint e1 = (pk >> 11u) & 15u;

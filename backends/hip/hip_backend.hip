@@ -2060,7 +2060,7 @@ public:
             if (capturing_graph_ || span >= 1u) {
                 const uint32_t gqa = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
                 const bool can_gqa = (gqa >= 1u && gqa <= 16u && (p.seq_q == 1u || p.causal) &&
-                                      (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 10u)) &&
+                                      (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 14u)) &&
                                       (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u));
                 const uint32_t max_sp = (can_gqa && p.seq_q == 1u && !capturing_graph_ && span >= 4096u)
                                       ? ((p.n_kv_heads > 4u) ? 16u : 32u)
@@ -2133,9 +2133,13 @@ public:
                         else if (kv_dt == 5u) launch_gqa.template operator()<HD_V, 5u>();
                         else if (kv_dt == 6u) launch_gqa.template operator()<HD_V, 6u>();
                         else if (kv_dt == 7u) launch_gqa.template operator()<HD_V, 7u>();
-                        else if (kv_dt == 8u) launch_gqa.template operator()<HD_V, 8u>();
-                        else if (kv_dt == 9u) launch_gqa.template operator()<HD_V, 9u>();
-                        else                  launch_gqa.template operator()<HD_V, 10u>();
+                        else if (kv_dt == 8u)  launch_gqa.template operator()<HD_V, 8u>();
+                        else if (kv_dt == 9u)  launch_gqa.template operator()<HD_V, 9u>();
+                        else if (kv_dt == 10u) launch_gqa.template operator()<HD_V, 10u>();
+                        else if (kv_dt == 11u) launch_gqa.template operator()<HD_V, 11u>();
+                        else if (kv_dt == 12u) launch_gqa.template operator()<HD_V, 12u>();
+                        else if (kv_dt == 13u) launch_gqa.template operator()<HD_V, 13u>();
+                        else                   launch_gqa.template operator()<HD_V, 14u>();
                     };
                     if (p.head_dim == 64u) disp_dt.template operator()<64u>();
                     else if (p.head_dim == 128u) disp_dt.template operator()<128u>();
@@ -2209,7 +2213,7 @@ public:
         //   - CDNA3/4 (gfx942/gfx950): native FP8/FP4 MFMA
         const bool is_cdna_fp8 = (mma_kind_ == si::gpu::GpuMmaKind::CdnaMfma &&
                                   (info_.arch == "gfx942" || info_.arch == "gfx950"));
-        if (p.seq_q >= 1u && ((kv_dt >= 5u && kv_dt <= 8u) || (kv_dt == 9u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma)) &&
+        if (p.seq_q >= 1u && ((kv_dt >= 5u && kv_dt <= 8u) || ((kv_dt == 9u || (kv_dt >= 11u && kv_dt <= 14u)) && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma)) &&
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
             (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma ||
              mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma || is_cdna_fp8)) {
@@ -2271,23 +2275,31 @@ public:
                 else if (kv_dt == 7u) launch_fp_pre.template operator()<HD_V, 7u>();
                 else if (kv_dt == 8u) launch_fp_pre.template operator()<HD_V, 8u>();
                 else if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
-                    if (scale > 0.25f) {
-                        si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, 9u, true><<<grd, blk_sz, 0, stream_->handle()>>>(
-                            static_cast<const float*>(q.native_handle()),
-                            static_cast<const uint32_t*>(k.native_handle()),
-                            static_cast<const uint32_t*>(v.native_handle()),
-                            static_cast<float*>(out.native_handle()),
-                            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
-                    } else {
-                        si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, 9u, false><<<grd, blk_sz, 0, stream_->handle()>>>(
-                            static_cast<const float*>(q.native_handle()),
-                            static_cast<const uint32_t*>(k.native_handle()),
-                            static_cast<const uint32_t*>(v.native_handle()),
-                            static_cast<float*>(out.native_handle()),
-                            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
-                    }
+                    auto launch_rdna3 = [&]<uint32_t DT_R>() {
+                        const bool hi_q = (scale > 0.25f) || (DT_R == 12u || DT_R == 14u);
+                        if (hi_q) {
+                            si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, DT_R, true><<<grd, blk_sz, 0, stream_->handle()>>>(
+                                static_cast<const float*>(q.native_handle()),
+                                static_cast<const uint32_t*>(k.native_handle()),
+                                static_cast<const uint32_t*>(v.native_handle()),
+                                static_cast<float*>(out.native_handle()),
+                                p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                                p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
+                        } else {
+                            si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, DT_R, false><<<grd, blk_sz, 0, stream_->handle()>>>(
+                                static_cast<const float*>(q.native_handle()),
+                                static_cast<const uint32_t*>(k.native_handle()),
+                                static_cast<const uint32_t*>(v.native_handle()),
+                                static_cast<float*>(out.native_handle()),
+                                p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                                p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, g_pack);
+                        }
+                    };
+                    if      (kv_dt == 9u)  launch_rdna3.template operator()<9u>();
+                    else if (kv_dt == 11u) launch_rdna3.template operator()<11u>();
+                    else if (kv_dt == 12u) launch_rdna3.template operator()<12u>();
+                    else if (kv_dt == 13u) launch_rdna3.template operator()<13u>();
+                    else                   launch_rdna3.template operator()<14u>();
                 }
             };
             if      (p.head_dim == 64u)  disp_fp_dt.template operator()<64u>();
