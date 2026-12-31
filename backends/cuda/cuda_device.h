@@ -767,7 +767,8 @@ private:
                             const void* a_mat, const void* a_sc_ptr,
                             const void* b_mat, const void* b_sc_ptr,
                             void* c_ptr, float alpha_v, float beta_v,
-                            bool need_pad, std::size_t ws_bytes, uint32_t act_levels = 0u);
+                            bool need_pad, std::size_t ws_bytes, uint32_t act_levels = 0u,
+                            bool act_prescaled = true);
 #endif
     static inline void prewarm_cuda_kernel(const void* fn) noexcept {
         cudaFuncAttributes attr{};

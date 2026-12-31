@@ -44,7 +44,7 @@ inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
     const uint32_t d_warps = 128u / br;
     const uint32_t k_chunk_h = (hd == 512u && dt == 10u) ? 256u : hd;
     const uint32_t qp = (dt == 5u) ? (hq ? 6u : 1u)
-                      : ((dt == 9u) ? (hq ? 3u : 1u) : (hq ? 2u : 1u));
+                      : (hq ? 2u : 1u);
     const std::size_t q_b = (dt == 10u)
         ? (static_cast<std::size_t>(qp) * br * (hd + 8u) * sizeof(half))
         : ((dt == 9u)
