@@ -71,6 +71,25 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
         out = KVDType::F16_INT4_J2P;
         return true;
     }
+    if (s == "q8-int5" || s == "q8_int5" || s == "Q8_INT5" || s == "Q8-INT5") {
+        out = KVDType::Q8_INT5;
+        return true;
+    }
+    if (s == "q8-int6" || s == "q8_int6" || s == "Q8_INT6" || s == "Q8-INT6") {
+        out = KVDType::Q8_INT6;
+        return true;
+    }
+    if (s == "q8-int8" || s == "q8_int8" || s == "Q8_INT8" || s == "Q8-INT8" ||
+        s == "q8-q8" || s == "q8_q8") {
+        out = KVDType::Q8_INT8;
+        return true;
+    }
+    if (s == "f16-int8" || s == "f16_int8" || s == "F16_INT8" || s == "F16-INT8" ||
+        s == "fp16-int8" || s == "fp16_int8" || s == "FP16_INT8" || s == "FP16-INT8" ||
+        s == "f16-q8" || s == "f16_q8" || s == "fp16-q8" || s == "fp16_q8") {
+        out = KVDType::F16_INT8;
+        return true;
+    }
     return false;
 }
 

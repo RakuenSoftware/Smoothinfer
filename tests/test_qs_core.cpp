@@ -51,12 +51,17 @@ void test_tier_parsing_and_policy() {
     CHECK(parse_qs_tier("qs2", t) && t == QsTier::QS2, "parse qs2");
     CHECK(parse_qs_tier("qs3", t) && t == QsTier::QS3, "parse qs3");
     CHECK(parse_qs_tier("qs4", t) && t == QsTier::QS4, "parse qs4");
+    CHECK(parse_qs_tier("qs5", t) && t == QsTier::QS5, "parse qs5");
+    CHECK(parse_qs_tier("qs6", t) && t == QsTier::QS6, "parse qs6");
+    CHECK(parse_qs_tier("qs8", t) && t == QsTier::QS8, "parse qs8");
+    CHECK(parse_qs_tier("qs16", t) && t == QsTier::QS16, "parse qs16");
     CHECK(parse_qs_tier("auto", t) && t == QsTier::Auto, "parse auto");
     CHECK(parse_qs_tier("QS-AUTO", t) && t == QsTier::Auto, "parse QS-AUTO");
     CHECK(parse_qs_tier("qs_auto", t) && t == QsTier::Auto, "parse qs_auto");
     CHECK(parse_qs_tier("off", t) && t == QsTier::Off, "parse off");
     CHECK(parse_qs_tier("none", t) && t == QsTier::Off, "parse none");
-    CHECK(!parse_qs_tier("qs5", t), "reject qs5");
+    CHECK(!parse_qs_tier("qs7", t), "reject qs7");
+    CHECK(!parse_qs_tier("qs9", t), "reject qs9");
     CHECK(!parse_qs_tier("", t), "reject empty");
 
     const QsPolicy p_off  = make_qs_policy(QsTier::Off);
@@ -64,8 +69,12 @@ void test_tier_parsing_and_policy() {
     const QsPolicy p_qs2  = make_qs_policy(QsTier::QS2);
     const QsPolicy p_qs3  = make_qs_policy(QsTier::QS3);
     const QsPolicy p_qs4  = make_qs_policy(QsTier::QS4);
+    const QsPolicy p_qs5  = make_qs_policy(QsTier::QS5);
+    const QsPolicy p_qs6  = make_qs_policy(QsTier::QS6);
+    const QsPolicy p_qs8  = make_qs_policy(QsTier::QS8);
+    const QsPolicy p_qs16 = make_qs_policy(QsTier::QS16);
     const QsPolicy p_auto = make_qs_policy(QsTier::Auto);
-    const QsPolicy p_ovr  = make_qs_policy(QsTier::Auto, KVDType::F16_INT4, true);
+    const QsPolicy p_ovr  = make_qs_policy(QsTier::Auto, KVDType::F16_INT8, true);
 
     CHECK(p_off.policy_id == 0u && p_off.kv_dtype == KVDType::F32 && p_off.act_levels == QsActLevels::Default,
           "off defaults");
@@ -73,30 +82,67 @@ void test_tier_parsing_and_policy() {
           "qs1 defaults (q8-int4 + L1)");
     CHECK(p_qs2.kv_dtype == KVDType::Q8_INT4 && p_qs2.act_levels == QsActLevels::L2,
           "qs2 defaults (q8-int4 + L2)");
-    CHECK(p_qs3.kv_dtype == KVDType::Q8_INT4 && p_qs3.act_levels == QsActLevels::L3,
-          "qs3 defaults (q8-int4 + L3)");
-    CHECK(p_qs4.kv_dtype == KVDType::F16_INT4 && p_qs4.act_levels == QsActLevels::L3,
-          "qs4 defaults (f16-int4 + L3)");
-    CHECK(p_auto.kv_dtype == KVDType::Q8_INT4 && p_auto.act_levels == QsActLevels::Auto,
-          "auto defaults (q8-int4 + Auto)");
-    CHECK(p_ovr.kv_dtype == KVDType::F16_INT4 && p_ovr.act_levels == QsActLevels::Auto && p_ovr.kv_explicit,
+    CHECK(p_qs3.kv_dtype == KVDType::Q8_INT6 && p_qs3.act_levels == QsActLevels::L3,
+          "qs3 defaults (q8-int6 + L3)");
+    CHECK(p_qs4.kv_dtype == KVDType::Q8_INT4 && p_qs4.act_levels == QsActLevels::L2,
+          "qs4 defaults (q8-int4 + L2)");
+    CHECK(p_qs5.kv_dtype == KVDType::Q8_INT5 && p_qs5.act_levels == QsActLevels::Auto,
+          "qs5 defaults (q8-int5 + Auto)");
+    CHECK(p_qs6.kv_dtype == KVDType::Q8_INT6 && p_qs6.act_levels == QsActLevels::Auto,
+          "qs6 defaults (q8-int6 + Auto)");
+    CHECK(p_qs8.kv_dtype == KVDType::Q8_INT8 && p_qs8.act_levels == QsActLevels::L3,
+          "qs8 defaults (q8-int8 + L3)");
+    CHECK(p_qs16.kv_dtype == KVDType::F16_INT8 && p_qs16.act_levels == QsActLevels::L3,
+          "qs16 defaults (f16-int8 + L3)");
+    CHECK(p_auto.kv_dtype == KVDType::Q8_INT6 && p_auto.act_levels == QsActLevels::Auto,
+          "auto defaults (q8-int6 + Auto)");
+    CHECK(p_ovr.kv_dtype == KVDType::F16_INT8 && p_ovr.act_levels == QsActLevels::Auto && p_ovr.kv_explicit,
           "explicit kv override precedence");
-    // Compact memory invariants: QS1-3/Auto strictly smaller than I8 (264 B) and Q8_0 (272 B); QS4 < F16 (512 B)
+
+    // Memory invariants for qs4/qs5/qs6/qs8/qs16 ladder
+    const std::size_t i8_128  = kv_k_head_stride_bytes(KVDType::I8, 128u) + kv_v_head_stride_bytes(KVDType::I8, 128u);
+    const std::size_t f16_128 = kv_k_head_stride_bytes(KVDType::F16, 128u) + kv_v_head_stride_bytes(KVDType::F16, 128u);
     CHECK(kv_k_head_stride_bytes(KVDType::Q8_INT4, 128u) == 136u &&
-          kv_v_head_stride_bytes(KVDType::Q8_INT4, 128u) == 84u &&
-          (136u + 84u) < (kv_k_head_stride_bytes(KVDType::I8, 128u) + kv_v_head_stride_bytes(KVDType::I8, 128u)),
+          kv_v_head_stride_bytes(KVDType::Q8_INT4, 128u) == 84u && (136u + 84u) < i8_128,
           "Q8_INT4 compact 220 B/hd < I8 264 B/hd");
-    CHECK(kv_k_head_stride_bytes(KVDType::F16_INT4, 128u) == 256u &&
-          kv_v_head_stride_bytes(KVDType::F16_INT4, 128u) == 84u &&
-          (256u + 84u) < (kv_k_head_stride_bytes(KVDType::F16, 128u) + kv_v_head_stride_bytes(KVDType::F16, 128u)),
-          "F16_INT4 compact 340 B/hd < F16 512 B/hd");
+    CHECK(kv_k_head_stride_bytes(KVDType::Q8_INT5, 128u) == 136u &&
+          kv_v_head_stride_bytes(KVDType::Q8_INT5, 128u) == 100u && (136u + 100u) < i8_128,
+          "Q8_INT5 compact 236 B/hd < I8 264 B/hd");
+    CHECK(kv_k_head_stride_bytes(KVDType::Q8_INT6, 128u) == 136u &&
+          kv_v_head_stride_bytes(KVDType::Q8_INT6, 128u) == 116u && (136u + 116u) < i8_128,
+          "Q8_INT6 compact 252 B/hd < I8 264 B/hd");
+    CHECK(kv_k_head_stride_bytes(KVDType::Q8_INT8, 128u) == 136u &&
+          kv_v_head_stride_bytes(KVDType::Q8_INT8, 128u) == 136u,
+          "Q8_INT8 planar Q8_0 272 B/hd");
+    CHECK(kv_k_head_stride_bytes(KVDType::F16_INT8, 128u) == 256u &&
+          kv_v_head_stride_bytes(KVDType::F16_INT8, 128u) == 136u && (256u + 136u) < f16_128,
+          "F16_INT8 392 B/hd < F16 512 B/hd");
     CHECK(qs_kv_codec_for_dtype(KVDType::Q8_INT4) == QsKvCodec::SinglePlaneInt4 &&
-          qs_kv_codec_for_dtype(KVDType::F16_INT4) == QsKvCodec::SinglePlaneInt4,
-          "SinglePlaneInt4 codec classification");
-    CHECK(p_qs1.policy_id != p_qs2.policy_id && p_qs2.policy_id != p_qs3.policy_id &&
-          p_qs3.policy_id != p_qs4.policy_id && p_qs4.policy_id != p_auto.policy_id &&
-          p_auto.policy_id != p_ovr.policy_id,
+          qs_kv_codec_for_dtype(KVDType::Q8_INT5) == QsKvCodec::TightAffInt5 &&
+          qs_kv_codec_for_dtype(KVDType::Q8_INT6) == QsKvCodec::TightAffInt6 &&
+          qs_kv_codec_for_dtype(KVDType::Q8_INT8) == QsKvCodec::BlockQ8Int8 &&
+          qs_kv_codec_for_dtype(KVDType::F16_INT8) == QsKvCodec::BlockQ8Int8,
+          "QS KV codec classification");
+    CHECK(p_qs4.policy_id != p_qs5.policy_id && p_qs5.policy_id != p_qs6.policy_id &&
+          p_qs6.policy_id != p_qs8.policy_id && p_qs8.policy_id != p_qs16.policy_id &&
+          p_qs16.policy_id != p_auto.policy_id && p_auto.policy_id != p_ovr.policy_id,
           "distinct policy ids");
+
+    // Adaptive qs_select_auto_kv_dtype across qs4 / qs6 / qs8
+    const uint64_t MiB = 1024ULL * 1024ULL;
+    const char* rsn = nullptr;
+    CHECK(qs_select_auto_kv_dtype(300 * MiB, 278 * MiB, 242 * MiB, 4096 * MiB, 4096u, &rsn) == KVDType::Q8_INT8,
+          "auto selects qs8 with ample headroom and short ctx");
+    CHECK(qs_select_auto_kv_dtype(1100 * MiB, 1020 * MiB, 890 * MiB, 4096 * MiB, 16384u, &rsn) == KVDType::Q8_INT6,
+          "auto selects qs6 for medium/16K ctx");
+    CHECK(qs_select_auto_kv_dtype(700 * MiB, 650 * MiB, 560 * MiB, 1300 * MiB, 4096u, &rsn) == KVDType::Q8_INT6,
+          "auto selects qs6 when qs8 > 35%% budget but qs6 <= 70%%");
+    CHECK(qs_select_auto_kv_dtype(1100 * MiB, 1020 * MiB, 890 * MiB, 1200 * MiB, 8192u, &rsn) == KVDType::Q8_INT4,
+          "auto downshifts to qs4 under >70%% VRAM pressure");
+    CHECK(qs_select_auto_kv_dtype(200 * MiB, 185 * MiB, 160 * MiB, 0u, 2048u, &rsn) == KVDType::Q8_INT4,
+          "auto downshifts to qs4 when weights exceed VRAM (budget=0)");
+    CHECK(qs_select_auto_kv_dtype(2200 * MiB, 2040 * MiB, 1780 * MiB, 10240 * MiB, 32768u, &rsn) == KVDType::Q8_INT4,
+          "auto downshifts to qs4 at >=32K ctx when KV > 512 MiB");
 }
 
 void test_level_resolution_and_env_override() {
@@ -290,7 +336,7 @@ void test_live_devices_and_nvfp4_gemm_switching() {
         }
     }
 
-    const QsTier tiers[] = {QsTier::QS1, QsTier::QS2, QsTier::Auto, QsTier::QS3, QsTier::QS4};
+    const QsTier tiers[] = {QsTier::QS4, QsTier::QS5, QsTier::QS6, QsTier::QS8, QsTier::QS16, QsTier::Auto};
 
     for (Device* dev : devs) {
         if (!dev) continue;
@@ -457,7 +503,8 @@ void test_live_devices_and_nvfp4_gemm_switching() {
             pp.layers[l].ffn_device = cpu_dev;
         }
         const KVDType int4_dts[] = {
-            KVDType::Q8_INT4, KVDType::F16_INT4,
+            KVDType::Q8_INT4, KVDType::Q8_INT5, KVDType::Q8_INT6, KVDType::Q8_INT8,
+            KVDType::F16_INT8, KVDType::F16_INT4,
             KVDType::Q8_INT4_2P, KVDType::F16_INT4_2P,
             KVDType::Q8_INT4_J2P, KVDType::F16_INT4_J2P,
         };

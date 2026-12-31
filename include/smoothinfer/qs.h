@@ -23,11 +23,15 @@ namespace si {
 
 enum class QsTier : uint8_t {
     Off  = 0, // No QS preset active; preserve default runtime behavior
-    QS1  = 1, // Throughput tier: Q8_INT4 KV (220 B/hd) + 1-plane (L=1) quantized activations
-    QS2  = 2, // Balanced tier:   Q8_INT4 KV (220 B/hd) + 2-plane (L=2) quantized activations
-    QS3  = 3, // High-fidelity:   Q8_INT4 KV (220 B/hd) + 3-plane (L=3) quantized activations
-    QS4  = 4, // Maximum fidelity: F16_INT4 KV (340 B/hd) + 3-plane (L=3) quantized activations
-    Auto = 5, // Fidelity-first adaptive: Q8_INT4 KV (220 B/hd) + role/batch-adaptive L2/L3
+    QS1  = 1, // Legacy throughput alias: Q8_INT4 KV (220 B/hd) + 1-plane (L=1) quantized activations
+    QS2  = 2, // Legacy balanced alias:   Q8_INT4 KV (220 B/hd) + 2-plane (L=2) quantized activations
+    QS3  = 3, // Legacy fidelity alias:   Q8_INT6 KV (252 B/hd) + 3-plane (L=3) quantized activations
+    QS4  = 4, // Compact 8b/4b tier:      Q8_INT4 KV (220 B/hd, -16.7% vs I8) + L2 activations
+    Auto = 5, // Adaptive tier:           dynamically selects qs4/qs6/qs8 KV + adaptive L2/L3 activations
+    QS5  = 6, // Compact 8b/5b tier:      Q8_INT5 KV (236 B/hd, -10.6% vs I8) + adaptive L2/L3 activations
+    QS6  = 7, // Balanced 8b/6b tier:     Q8_INT6 KV (252 B/hd, -4.5% vs I8, beats I8 KLD) + adaptive L2/L3
+    QS8  = 8, // Full-fidelity 8b/8b:     Q8_INT8 KV (272 B/hd, planar Q8_0 K/V) + L3 activations
+    QS16 = 9, // Reference 16b/8b tier:   F16_INT8 KV (392 B/hd, FP16 K + planar Q8_0 V) + L3 activations
 };
 
 enum class QsGemmRole : uint8_t {
@@ -53,7 +57,10 @@ enum class QsKvCodec : uint8_t {
     SinglePlaneFp4  = 1, // Legacy single-plane E2M1 FP4 with SOAR-LS v3 (NVFP4, Q8_NVFP4, F16_NVFP4)
     Shared2pInt4    = 2, // Explicit bijective R=15 Shared-2P signed-magnitude INT4 (Q8_INT4_2P, F16_INT4_2P)
     Joint2pInt4     = 3, // Explicit Joint-2P signed-magnitude INT4 with independent scales (Q8_INT4_J2P, F16_INT4_J2P)
-    SinglePlaneInt4 = 4, // Canonical single-plane affine signed-magnitude INT4 (Q8_INT4, F16_INT4)
+    SinglePlaneInt4 = 4, // Canonical qs4 single-plane affine signed-magnitude INT4 (Q8_INT4, F16_INT4)
+    TightAffInt5    = 5, // Canonical qs5 TightAff lo4+hi1 INT5 (Q8_INT5)
+    TightAffInt6    = 6, // Canonical qs6 TightAff lo4+hi2 INT6 (Q8_INT6)
+    BlockQ8Int8     = 7, // Canonical qs8/qs16 planar block-32 Q8_0 INT8 (Q8_INT8, F16_INT8)
 };
 
 enum class QsArithmetic : uint8_t {
@@ -120,6 +127,10 @@ inline constexpr const char* qs_tier_name(QsTier t) noexcept {
         case QsTier::QS3:  return "qs3";
         case QsTier::QS4:  return "qs4";
         case QsTier::Auto: return "auto";
+        case QsTier::QS5:  return "qs5";
+        case QsTier::QS6:  return "qs6";
+        case QsTier::QS8:  return "qs8";
+        case QsTier::QS16: return "qs16";
     }
     return "unknown";
 }
@@ -155,6 +166,9 @@ inline constexpr const char* qs_kv_codec_name(QsKvCodec c) noexcept {
         case QsKvCodec::Shared2pInt4:    return "int4-shared-2p";
         case QsKvCodec::Joint2pInt4:     return "int4-joint-2p";
         case QsKvCodec::SinglePlaneInt4: return "int4-affine-1p";
+        case QsKvCodec::TightAffInt5:    return "int5-tightaff";
+        case QsKvCodec::TightAffInt6:    return "int6-tightaff";
+        case QsKvCodec::BlockQ8Int8:     return "int8-blk32";
     }
     return "unknown";
 }
@@ -191,6 +205,10 @@ inline bool parse_qs_tier(std::string_view s, QsTier& out) noexcept {
     if (eq_ci(s, "qs2") || eq_ci(s, "2"))    { out = QsTier::QS2; return true; }
     if (eq_ci(s, "qs3") || eq_ci(s, "3"))    { out = QsTier::QS3; return true; }
     if (eq_ci(s, "qs4") || eq_ci(s, "4"))    { out = QsTier::QS4; return true; }
+    if (eq_ci(s, "qs5") || eq_ci(s, "5"))    { out = QsTier::QS5; return true; }
+    if (eq_ci(s, "qs6") || eq_ci(s, "6"))    { out = QsTier::QS6; return true; }
+    if (eq_ci(s, "qs8") || eq_ci(s, "8"))    { out = QsTier::QS8; return true; }
+    if (eq_ci(s, "qs16") || eq_ci(s, "16"))  { out = QsTier::QS16; return true; }
     if (eq_ci(s, "auto") || eq_ci(s, "qs-auto") || eq_ci(s, "qs_auto")) {
         out = QsTier::Auto;
         return true;
@@ -203,9 +221,13 @@ inline constexpr KVDType qs_tier_default_kv_dtype(QsTier tier) noexcept {
         case QsTier::Off:  return KVDType::F32;
         case QsTier::QS1:  return KVDType::Q8_INT4;
         case QsTier::QS2:  return KVDType::Q8_INT4;
-        case QsTier::QS3:  return KVDType::Q8_INT4;
-        case QsTier::QS4:  return KVDType::F16_INT4;
-        case QsTier::Auto: return KVDType::Q8_INT4;
+        case QsTier::QS3:  return KVDType::Q8_INT6;
+        case QsTier::QS4:  return KVDType::Q8_INT4;
+        case QsTier::QS5:  return KVDType::Q8_INT5;
+        case QsTier::QS6:  return KVDType::Q8_INT6;
+        case QsTier::QS8:  return KVDType::Q8_INT8;
+        case QsTier::QS16: return KVDType::F16_INT8;
+        case QsTier::Auto: return KVDType::Q8_INT6;
     }
     return KVDType::F32;
 }
@@ -216,7 +238,11 @@ inline constexpr QsActLevels qs_tier_default_act_levels(QsTier tier) noexcept {
         case QsTier::QS1:  return QsActLevels::L1;
         case QsTier::QS2:  return QsActLevels::L2;
         case QsTier::QS3:  return QsActLevels::L3;
-        case QsTier::QS4:  return QsActLevels::L3;
+        case QsTier::QS4:  return QsActLevels::L2;
+        case QsTier::QS5:  return QsActLevels::Auto;
+        case QsTier::QS6:  return QsActLevels::Auto;
+        case QsTier::QS8:  return QsActLevels::L3;
+        case QsTier::QS16: return QsActLevels::L3;
         case QsTier::Auto: return QsActLevels::Auto;
     }
     return QsActLevels::Default;
@@ -225,6 +251,15 @@ inline constexpr QsActLevels qs_tier_default_act_levels(QsTier tier) noexcept {
 inline constexpr QsKvCodec qs_kv_codec_for_dtype(KVDType dt) noexcept {
     if (dt == KVDType::Q8_INT4 || dt == KVDType::F16_INT4) {
         return QsKvCodec::SinglePlaneInt4;
+    }
+    if (dt == KVDType::Q8_INT5) {
+        return QsKvCodec::TightAffInt5;
+    }
+    if (dt == KVDType::Q8_INT6) {
+        return QsKvCodec::TightAffInt6;
+    }
+    if (dt == KVDType::Q8_INT8 || dt == KVDType::F16_INT8) {
+        return QsKvCodec::BlockQ8Int8;
     }
     if (dt == KVDType::NVFP4 || dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) {
         return QsKvCodec::SinglePlaneFp4;
@@ -236,6 +271,38 @@ inline constexpr QsKvCodec qs_kv_codec_for_dtype(KVDType dt) noexcept {
         return QsKvCodec::Joint2pInt4;
     }
     return QsKvCodec::None;
+}
+
+// Adaptive KV selector for QsTier::Auto across qs4 (Q8_INT4), qs6 (Q8_INT6), and qs8 (Q8_INT8).
+// Picks qs8 when ample VRAM/RAM headroom exists and context <= 8K; downshifts to qs4 under
+// memory pressure (>70% KV budget or weights spilling to host) or very long context (>= 32K
+// with >512 MiB KV); otherwise selects balanced qs6 (beats I8 KLD at smaller footprint).
+inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
+                                                 uint64_t kv_bytes_qs6,
+                                                 uint64_t /*kv_bytes_qs4*/,
+                                                 uint64_t avail_kv_budget,
+                                                 uint32_t kv_max_seq_len,
+                                                 const char** out_reason = nullptr) noexcept {
+    constexpr uint64_t kLongCtxKvThresh = 512ULL * 1024ULL * 1024ULL;
+    if (avail_kv_budget == 0u) {
+        if (out_reason) *out_reason = "mem_pressure_no_headroom";
+        return KVDType::Q8_INT4;
+    }
+    if (kv_bytes_qs6 > avail_kv_budget || (kv_bytes_qs6 * 100u > avail_kv_budget * 70u)) {
+        if (out_reason) *out_reason = "mem_pressure_gt70pct";
+        return KVDType::Q8_INT4;
+    }
+    if (kv_max_seq_len >= 32768u && kv_bytes_qs6 > kLongCtxKvThresh) {
+        if (out_reason) *out_reason = "long_ctx_bandwidth";
+        return KVDType::Q8_INT4;
+    }
+    if (kv_max_seq_len <= 8192u && kv_bytes_qs8 <= avail_kv_budget &&
+        (kv_bytes_qs8 * 100u <= avail_kv_budget * 35u)) {
+        if (out_reason) *out_reason = "ample_headroom_short_ctx";
+        return KVDType::Q8_INT8;
+    }
+    if (out_reason) *out_reason = "balanced_default";
+    return KVDType::Q8_INT6;
 }
 
 inline constexpr uint32_t qs_compute_policy_id(const QsPolicy& p) noexcept {
@@ -373,6 +440,10 @@ inline QsResolvedPlan qs_resolve_plan(const QsPolicy& policy, const QsBackendCap
         plan.kv_codec == QsKvCodec::Shared2pInt4 || plan.kv_codec == QsKvCodec::Joint2pInt4) {
         if (caps.has_sm120_e0m3) plan.kv_arith = QsArithmetic::GpuSm120E0M3;
         else plan.kv_arith = caps.preferred_kv_arith;
+    } else if (plan.kv_codec == QsKvCodec::TightAffInt5 ||
+               plan.kv_codec == QsKvCodec::TightAffInt6 ||
+               plan.kv_codec == QsKvCodec::BlockQ8Int8) {
+        plan.kv_arith = caps.preferred_kv_arith;
     } else if (plan.kv_codec == QsKvCodec::SinglePlaneFp4) {
         if (caps.has_fp4_mma) plan.kv_arith = QsArithmetic::GpuFp4Mma;
         else plan.kv_arith = caps.preferred_kv_arith;

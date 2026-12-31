@@ -313,6 +313,10 @@ void dispatch_kv_dt_i8_fp(uint32_t kv_dt, Fn&& fn) {
     else if (kv_dt == 14u) fn.template operator()<14u>();
     else if (kv_dt == 15u) fn.template operator()<15u>();
     else if (kv_dt == 16u) fn.template operator()<16u>();
+    else if (kv_dt == 17u) fn.template operator()<17u>();
+    else if (kv_dt == 18u) fn.template operator()<18u>();
+    else if (kv_dt == 19u) fn.template operator()<19u>();
+    else if (kv_dt == 20u) fn.template operator()<20u>();
     else                   fn.template operator()<2u>();
 }
 
@@ -351,7 +355,7 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     const bool is_e0m3_dt = (kv_dt >= 11u && kv_dt <= 16u);
     const bool allow_e0m3_sk = is_e0m3_dt && has_fp4_mma_ && !disable_nvfp4_fa2_sk &&
         (sm120_fp4_attn_mode() != 0) && has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
-    const bool allow_int4_i8_sk = is_e0m3_dt && !disable_nvfp4_fa2_sk;
+    const bool allow_int4_i8_sk = (kv_dt >= 11u && kv_dt <= 20u) && !disable_nvfp4_fa2_sk;
     const bool allow_qs4_sk = (kv_dt == 10u && has_fp4_mma_ && !disable_nvfp4_fa2_sk) || allow_e0m3_sk;
     if (disable_splitk_fa2_i8 || !has_tensor_cores_ || !has_int8_mma_ ||
         (!allow_e0m3_sk && fa2_i8_smem > max_optin_smem_) || p.seq_q < 8u || p.seq_q > 16u ||
@@ -603,18 +607,24 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
     const bool use_gqa_fast = (p.seq_q == 1u || p.causal) &&
         (gqa >= 1u && gqa <= 16u && (p.n_heads % p.n_kv_heads == 0u)) &&
         (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
-        (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 16u));
+        (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 20u));
 
     if (use_gqa_fast) {
         // Saturate all SMs without excessive empty splits in CUDA Graphs (sliding window <= 2048 -> 32 splits max!)
         const uint32_t eff_heads = p.n_kv_heads * p.seq_q;
         const uint32_t cap_splits = (p.seq_q == 1u && p.sliding_window > 0u && p.sliding_window <= 2048u)
             ? 32u : kMaxSplits;
-        const uint32_t desired_ctas = (p.seq_q == 1u && !capturing_graph_ && span >= 4096u)
-            ? std::max<uint32_t>(96u, num_sms_ * 6u)
-            : 96u;
+        const uint32_t desired_ctas = (p.seq_q == 1u && span >= 4096u)
+            ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 4u : 6u))
+            : ((p.seq_q == 1u && span >= 1024u)
+                ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 2u : 3u))
+                : 96u);
+        const uint32_t max_useful_splits = (p.seq_q == 1u && span >= 512u)
+            ? std::max<uint32_t>(16u, span / 64u)
+            : cap_splits;
         const uint32_t target_splits = std::min<uint32_t>(
-            cap_splits, std::max<uint32_t>(p.seq_q == 1u ? 16u : 8u, (desired_ctas + eff_heads - 1u) / eff_heads));
+            std::min<uint32_t>(cap_splits, max_useful_splits),
+            std::max<uint32_t>(p.seq_q == 1u ? 16u : 8u, (desired_ctas + eff_heads - 1u) / eff_heads));
         const uint32_t eff_span = span + (p.seq_q > 1u ? (p.seq_q - 1u) : 0u);
         const uint32_t num_splits = capturing_graph_
             ? target_splits
@@ -653,6 +663,10 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
             else if (kv_dt == 14u) launch_gqa.template operator()<HD_V, 14u>();
             else if (kv_dt == 15u) launch_gqa.template operator()<HD_V, 15u>();
             else if (kv_dt == 16u) launch_gqa.template operator()<HD_V, 16u>();
+            else if (kv_dt == 17u) launch_gqa.template operator()<HD_V, 17u>();
+            else if (kv_dt == 18u) launch_gqa.template operator()<HD_V, 18u>();
+            else if (kv_dt == 19u) launch_gqa.template operator()<HD_V, 19u>();
+            else if (kv_dt == 20u) launch_gqa.template operator()<HD_V, 20u>();
             else if (kv_dt == 1u)  launch_gqa.template operator()<HD_V, 1u>();
             else                  launch_gqa.template operator()<HD_V, 0u>();
         };
@@ -766,7 +780,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
                                           float scale, uint32_t kv_dt, Status& out_st) {
     // All FA2/WMMA prefill attention kernels use sm_80+ mma.sync.aligned -> gate on has_int8_mma_ & opt-in smem!
     if (!has_int8_mma_ || p.seq_q < 8u ||
-        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 16u)) ||
+        !(kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 20u)) ||
         !(p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u)) {
         return false;
     }
@@ -859,7 +873,7 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
 
     // 1. Native INT8 Tensor Core FA2 for I8 and non-SM120/portable path for NVFP4/FP8/MXFP8/MXFP4/Q8_NVFP4 & INT4 2P/J2P KV caches:
     static const bool disable_nvfp4_fa2_i8 = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
-    const bool is_int4_2p_pre = (kv_dt >= 11u && kv_dt <= 16u);
+    const bool is_int4_2p_pre = (kv_dt >= 11u && kv_dt <= 20u);
     if (i8_smem_req <= max_optin_smem_ &&
         (kv_dt == 2u || (((kv_dt >= 5u && kv_dt <= 9u) || is_int4_2p_pre) && !disable_nvfp4_fa2_i8 && !(kv_dt == 5u && scale > 0.25f))) &&
         p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) {

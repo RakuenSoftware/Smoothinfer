@@ -1043,8 +1043,12 @@ int main() {
             std::size_t v128;
             double max_rel_l2;
         };
-        const M9Cfg cfgs[6] = {
+        const M9Cfg cfgs[10] = {
             {si::KVDType::Q8_INT4,      "q8-int4",      136u,  84u, 0.085},
+            {si::KVDType::Q8_INT5,      "q8-int5",      136u, 100u, 0.045},
+            {si::KVDType::Q8_INT6,      "q8-int6",      136u, 116u, 0.025},
+            {si::KVDType::Q8_INT8,      "q8-int8",      136u, 136u, 0.015},
+            {si::KVDType::F16_INT8,     "f16-int8",     256u, 136u, 0.012},
             {si::KVDType::F16_INT4,     "f16-int4",     256u,  84u, 0.085},
             {si::KVDType::Q8_INT4_2P,   "q8-int4-2p",   136u, 140u, 0.020},
             {si::KVDType::F16_INT4_2P,  "f16-int4-2p",  256u, 140u, 0.020},

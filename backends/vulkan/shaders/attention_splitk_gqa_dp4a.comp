@@ -41,17 +41,25 @@ const uint EPL         = HD >> 5u;             // 2, 4, 8, 16
 const uint QWORDS      = (EPL + 3u) >> 2u;     // 1, 1, 2, 4
 const uint SC_W16      = (((HD + 15u) >> 4u) + 3u) >> 2u;
 const uint SC_W32      = (((HD + 31u) >> 5u) + 3u) >> 2u;
-const bool IS_F16_K    = (KV_DT == 10u || KV_DT == 12u || KV_DT == 14u || KV_DT == 16u);
-const bool IS_Q8_K     = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u || KV_DT == 15u);
-const bool IS_INT4_1P  = (KV_DT == 15u || KV_DT == 16u);
-const bool IS_INT4_2P  = (KV_DT == 11u || KV_DT == 12u);
-const bool IS_INT4_J2P = (KV_DT == 13u || KV_DT == 14u);
-const bool IS_INT4_V   = (IS_INT4_1P || IS_INT4_2P || IS_INT4_J2P);
+const bool IS_F16_K      = (KV_DT == 10u || KV_DT == 12u || KV_DT == 14u || KV_DT == 16u || KV_DT == 20u);
+const bool IS_Q8_K       = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u || KV_DT == 15u ||
+                            KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
+const bool IS_INT4_1P    = (KV_DT == 15u || KV_DT == 16u);
+const bool IS_INT4_2P    = (KV_DT == 11u || KV_DT == 12u);
+const bool IS_INT4_J2P   = (KV_DT == 13u || KV_DT == 14u);
+const bool IS_INT4_V     = (IS_INT4_1P || IS_INT4_2P || IS_INT4_J2P);
+const bool IS_INT5       = (KV_DT == 17u);
+const bool IS_INT6       = (KV_DT == 18u);
+const bool IS_INT56      = (IS_INT5 || IS_INT6);
+const bool IS_Q8_BLK32_V = (KV_DT == 19u || KV_DT == 20u);
 const uint K_DT        = IS_F16_K ? 1u : (IS_Q8_K ? 9u : KV_DT);
 const uint NBLK32      = (HD + 31u) >> 5u;
 const uint K_SC_W9     = ((NBLK32 * 2u) + 3u) >> 2u;
-const uint V_DT        = (KV_DT == 9u || KV_DT == 10u) ? 5u : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u : KV_DT)));
-const uint BLKS        = (KV_DT == 5u || KV_DT == 9u || KV_DT == 10u || IS_INT4_V) ? (HD >> 4u) : ((KV_DT == 8u) ? (HD >> 5u) : 1u);
+const uint V_DT        = (KV_DT == 9u || KV_DT == 10u) ? 5u
+                       : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u
+                       : (IS_INT5 ? 17u : (IS_INT6 ? 18u : (IS_Q8_BLK32_V ? 9u : KV_DT))))));
+const uint BLKS        = (KV_DT == 5u || KV_DT == 9u || KV_DT == 10u || IS_INT4_V || IS_INT56) ? (HD >> 4u)
+                       : ((KV_DT == 8u || IS_Q8_BLK32_V) ? (HD >> 5u) : 1u);
 const uint EFF_COLS    = (KV_DT == 6u || KV_DT == 7u) ? 32u : BLKS;
 const uint WORDS_S     = 32u * QWORDS;
 const uint WORDS_SK    = IS_F16_K ? (HD >> 1u) : WORDS_S;
@@ -62,7 +70,7 @@ shared uint  s_K[8u * WORDS_SK];
 shared uint  s_V[8u * WORDS_SV];
 shared float s_keff[8u * EFF_COLS];
 shared float s_veff[8u * EFF_COLS];
-shared float s_veff1[8u * ((IS_INT4_J2P || IS_INT4_1P) ? EFF_COLS : 1u)];
+shared float s_veff1[8u * ((IS_INT4_J2P || IS_INT4_1P || IS_INT56) ? EFF_COLS : 1u)];
 
 void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     uint dst_off = warp * WORDS_SK;
@@ -199,7 +207,50 @@ void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
 void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     uint dst_off = warp * WORDS_SV;
     uint eff_off = warp * EFF_COLS;
-    if (IS_INT4_V) {
+    if (IS_Q8_BLK32_V) {
+        if (lane < K_SC_W9) {
+            vec2 h2 = unpackHalf2x16(V[kv_base_w + lane]);
+            uint b0 = lane << 1u;
+            if (b0 < NBLK32) s_veff[eff_off + b0] = h2.x;
+            if (b0 + 1u < NBLK32) s_veff[eff_off + b0 + 1u] = h2.y;
+        }
+        uint dat = kv_base_w + K_SC_W9;
+        if (EPL >= 4u) {
+            for (uint q = 0u; q < QWORDS; ++q) s_V[dst_off + lane * QWORDS + q] = V[dat + lane * QWORDS + q];
+        } else {
+            s_V[dst_off + lane] = (V[dat + (lane >> 1u)] >> ((lane & 1u) * 16u)) & 0x0000FFFFu;
+        }
+    } else if (IS_INT56) {
+        uint hdr0 = (lane == 0u) ? V[kv_base_w] : 0u;
+        vec2 g2   = unpackHalf2x16(subgroupShuffle(hdr0, 0u));
+        float inv_lvl = IS_INT5 ? (1.0 / 32.0) : (1.0 / 64.0);
+        if (lane < BLKS) {
+            uint su = (V[kv_base_w + 1u + (lane >> 2u)] >> ((lane & 3u) * 8u)) & 0xFFu;
+            int  zi = bitfieldExtract(int(V[kv_base_w + 1u + SC_W16 + (lane >> 2u)]), int((lane & 3u) * 8u), 8);
+            float sc_b = g2.x * (inv_lvl * (1.0 / 255.0)) * float(su);
+            s_veff[eff_off + lane]  = sc_b;
+            s_veff1[eff_off + lane] = g2.y * (1.0 / 127.0) * float(zi) + 0.5 * sc_b;
+        }
+        uint lo_off = kv_base_w + 1u + 2u * SC_W16;
+        uint hi_off = lo_off + DAT_W4;
+        uint cols = (EPL == 2u) ? 2u : 4u;
+        int half_q = IS_INT5 ? 16 : 32;
+        for (uint q = 0u; q < QWORDS; ++q) {
+            uint d_base = d0 + q * 4u;
+            uint lp = V[lo_off + (d_base >> 3u)] >> ((d_base & 7u) * 4u);
+            uint hp = IS_INT5
+                ? (V[hi_off + (d_base >> 5u)] >> (d_base & 31u))
+                : (V[hi_off + (d_base >> 4u)] >> ((d_base & 15u) * 2u));
+            uint pk = 0u;
+            for (uint c = 0u; c < cols; ++c) {
+                uint lo4 = (lp >> (c * 4u)) & 0x0Fu;
+                uint hi  = IS_INT5 ? ((hp >> c) & 0x01u) : ((hp >> (c * 2u)) & 0x03u);
+                int qi   = int(lo4 | (hi << 4u)) - half_q;
+                pk |= (uint(qi) & 0xFFu) << (c * 8u);
+            }
+            s_V[dst_off + lane * QWORDS + q] = pk;
+        }
+    } else if (IS_INT4_V) {
         uint hdr0 = (lane == 0u) ? V[kv_base_w] : 0u;
         float g = uintBitsToFloat(subgroupShuffle(hdr0, 0u));
         if (lane < BLKS) {
@@ -437,7 +488,7 @@ void main() {
     const float kLn2   = 0.6931471805599453;
     float scale_l2 = use_softcap ? pc.scale : (pc.scale * kLog2E);
     uint eff_col_k = (K_DT == 2u) ? 0u : ((K_DT == 5u) ? (d0 >> 4u) : ((K_DT == 8u || K_DT == 9u) ? (d0 >> 5u) : lane));
-    uint eff_col   = (V_DT == 5u || IS_INT4_V) ? (d0 >> 4u) : ((V_DT == 8u) ? (d0 >> 5u) : lane);
+    uint eff_col   = (V_DT == 5u || IS_INT4_V || IS_INT56) ? (d0 >> 4u) : ((V_DT == 8u || V_DT == 9u) ? (d0 >> 5u) : lane);
 
     // 8-token tiled cooperative LDS direct-integer DP4A loop (ZERO FP16/FP32 dequant!)
     for (uint t0 = k_start; t0 < k_end; t0 += 8u) {
@@ -581,25 +632,28 @@ void main() {
                         }
                     }
                 } else {
+                    float ze = IS_INT56 ? s_veff1[kt * EFF_COLS + eff_col] : 0.0;
+                    float z0 = IS_INT56 ? (p0_arr[kt] * ze) : 0.0;
+                    float z1 = (IS_INT56 && GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ze) : 0.0;
                     uint v_off = kt * WORDS_SV + lane * QWORDS;
                     for (uint q = 0u; q < QWORDS; ++q) {
                         int vw = int(s_V[v_off + q]);
                         float v0 = float(bitfieldExtract(vw,  0, 8));
                         float v1 = float(bitfieldExtract(vw,  8, 8));
-                        o0[q * 4u + 0u] = fma(c0, v0, o0[q * 4u + 0u]);
-                        o0[q * 4u + 1u] = fma(c0, v1, o0[q * 4u + 1u]);
+                        o0[q * 4u + 0u] = fma(c0, v0, o0[q * 4u + 0u] + z0);
+                        o0[q * 4u + 1u] = fma(c0, v1, o0[q * 4u + 1u] + z0);
                         if (GQA_GT8 != 0u && has_h1) {
-                            o1[q * 4u + 0u] = fma(c1, v0, o1[q * 4u + 0u]);
-                            o1[q * 4u + 1u] = fma(c1, v1, o1[q * 4u + 1u]);
+                            o1[q * 4u + 0u] = fma(c1, v0, o1[q * 4u + 0u] + z1);
+                            o1[q * 4u + 1u] = fma(c1, v1, o1[q * 4u + 1u] + z1);
                         }
                         if (EPL != 2u) {
                             float v2 = float(bitfieldExtract(vw, 16, 8));
                             float v3 = float(bitfieldExtract(vw, 24, 8));
-                            o0[q * 4u + 2u] = fma(c0, v2, o0[q * 4u + 2u]);
-                            o0[q * 4u + 3u] = fma(c0, v3, o0[q * 4u + 3u]);
+                            o0[q * 4u + 2u] = fma(c0, v2, o0[q * 4u + 2u] + z0);
+                            o0[q * 4u + 3u] = fma(c0, v3, o0[q * 4u + 3u] + z0);
                             if (GQA_GT8 != 0u && has_h1) {
-                                o1[q * 4u + 2u] = fma(c1, v2, o1[q * 4u + 2u]);
-                                o1[q * 4u + 3u] = fma(c1, v3, o1[q * 4u + 3u]);
+                                o1[q * 4u + 2u] = fma(c1, v2, o1[q * 4u + 2u] + z1);
+                                o1[q * 4u + 3u] = fma(c1, v3, o1[q * 4u + 3u] + z1);
                             }
                         }
                     }

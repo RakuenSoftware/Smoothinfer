@@ -47,16 +47,23 @@ layout(push_constant) uniform Push {
 const uint WG_Y      = gl_WorkGroupSize.y;                     // 4 (HD64/128/512-hi) or 8 (HD256/512-std)
 const uint THREADS   = 32u * WG_Y;
 const uint SPLIT_D   = (HD == 512u && WG_Y == 8u) ? 4u : ((HD >= 256u) ? 2u : 1u);
-const bool IS_F16_K    = (KV_DT == 12u || KV_DT == 14u || KV_DT == 16u);
-const bool IS_Q8_K     = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u || KV_DT == 15u);
-const bool IS_INT4_1P  = (KV_DT == 15u || KV_DT == 16u);
-const bool IS_INT4_2P  = (KV_DT == 11u || KV_DT == 12u);
-const bool IS_INT4_J2P = (KV_DT == 13u || KV_DT == 14u);
-const bool IS_INT4_V   = (IS_INT4_1P || IS_INT4_2P || IS_INT4_J2P);
+const bool IS_F16_K      = (KV_DT == 12u || KV_DT == 14u || KV_DT == 16u || KV_DT == 20u);
+const bool IS_Q8_K       = (KV_DT == 9u  || KV_DT == 11u || KV_DT == 13u || KV_DT == 15u ||
+                            KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
+const bool IS_INT4_1P    = (KV_DT == 15u || KV_DT == 16u);
+const bool IS_INT4_2P    = (KV_DT == 11u || KV_DT == 12u);
+const bool IS_INT4_J2P   = (KV_DT == 13u || KV_DT == 14u);
+const bool IS_INT4_V     = (IS_INT4_1P || IS_INT4_2P || IS_INT4_J2P);
+const bool IS_INT5       = (KV_DT == 17u);
+const bool IS_INT6       = (KV_DT == 18u);
+const bool IS_INT56      = (IS_INT5 || IS_INT6);
+const bool IS_Q8_BLK32_V = (KV_DT == 19u || KV_DT == 20u);
 const uint K_DT      = IS_F16_K ? 1u : (IS_Q8_K ? 9u : KV_DT);
-const uint V_DT      = (KV_DT == 9u) ? 5u : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u : KV_DT)));
-const bool K_BLK32   = (KV_DT >= 6u && KV_DT <= 9u) || IS_INT4_V;
-const bool V_BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
+const uint V_DT      = (KV_DT == 9u) ? 5u
+                     : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u
+                     : (IS_INT5 ? 17u : (IS_INT6 ? 18u : (IS_Q8_BLK32_V ? 9u : KV_DT))))));
+const bool K_BLK32   = (KV_DT >= 6u && KV_DT <= 9u) || IS_INT4_V || IS_INT56 || IS_Q8_BLK32_V;
+const bool V_BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u || IS_Q8_BLK32_V);
 const uint DAT_W4    = HD >> 3u;
 const uint HD_U32    = HD >> 2u;                               // 16, 32, 64, 128
 const uint QTILES    = HD >> 4u;                               // 4, 8, 16, 32
@@ -229,6 +236,41 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
             uint dat = base_w + 1u + 2u * SC_W16 + (blk << 1u);
             kv_int4_smx8_to_i8x8(V[dat + 0u], w0, w1);
             kv_int4_smx8_to_i8x8(V[dat + 1u], w2, w3);
+        } else if (V_DT == 17u || V_DT == 18u) {
+            bool is5 = (V_DT == 17u);
+            int half_q = is5 ? 16 : 32;
+            float inv_lvl = is5 ? (1.0 / 32.0) : (1.0 / 64.0);
+            vec2 g2 = unpackHalf2x16(V[base_w]);
+            uint su = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+            sc = g2.x * (inv_lvl * (1.0 / 255.0)) * float(su);
+            uint lo_off = base_w + 1u + 2u * SC_W16;
+            uint lp0 = V[lo_off + (blk << 1u) + 0u];
+            uint lp1 = V[lo_off + (blk << 1u) + 1u];
+            uint hi_w = is5
+                ? ((V[lo_off + DAT_W4 + (blk >> 1u)] >> ((blk & 1u) * 16u)) & 0xFFFFu)
+                : V[lo_off + DAT_W4 + blk];
+            uint ws[4];
+            for (uint wi = 0u; wi < 4u; ++wi) {
+                uint lp = ((wi < 2u) ? lp0 : lp1) >> ((wi & 1u) * 16u);
+                uint hp = is5 ? (hi_w >> (wi * 4u)) : (hi_w >> (wi * 8u));
+                uint pk = 0u;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint lo4 = (lp >> (j * 4u)) & 0x0Fu;
+                    uint hi  = is5 ? ((hp >> j) & 0x01u) : ((hp >> (j * 2u)) & 0x03u);
+                    int qi   = int(lo4 | (hi << 4u)) - half_q;
+                    pk |= (uint(qi) & 0xFFu) << (j * 8u);
+                }
+                ws[wi] = pk;
+            }
+            w0 = ws[0]; w1 = ws[1]; w2 = ws[2]; w3 = ws[3];
+        } else if (V_DT == 9u) {
+            uint nblk32 = (HD + 31u) >> 5u;
+            uint sc_w9  = ((nblk32 * 2u) + 3u) >> 2u;
+            vec2 h2 = unpackHalf2x16(V[base_w + (blk >> 1u)]);
+            sc = ((blk & 1u) == 0u) ? h2.x : h2.y;
+            uint dat = base_w + sc_w9 + (blk << 3u);
+            w0 = V[dat + 0u]; w1 = V[dat + 1u]; w2 = V[dat + 2u]; w3 = V[dat + 3u];
+            w4 = V[dat + 4u]; w5 = V[dat + 5u]; w6 = V[dat + 6u]; w7 = V[dat + 7u];
         } else if (V_DT == 5u) {
             float hsc = uintBitsToFloat(V[base_w]) * 0.5;
             uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
@@ -772,7 +814,7 @@ void main() {
                                        s_psc[warp * 16u + r_loc], o_acc[nt][e]);
                 }
                 subgroupBarrier();
-                if (IS_INT4_1P) {
+                if (IS_INT4_1P || IS_INT56) {
                     float z_sum = 0.0;
                     uint zb_w = 1u + SC_W16 + (b16 >> 2u);
                     uint zb_sh = (b16 & 3u) * 8u;
@@ -780,9 +822,17 @@ void main() {
                         uint kt = k_half + k;
                         if (kt < tile_n) {
                             uint vb_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words_v;
-                            float g = uintBitsToFloat(V[vb_w]);
-                            uint zb = (V[vb_w + zb_w] >> zb_sh) & 0xFFu;
-                            z_sum = fma(p_row_loc[k], g * 7.0 * fp8_e4m3_signed_to_f32(zb), z_sum);
+                            if (IS_INT4_1P) {
+                                float g = uintBitsToFloat(V[vb_w]);
+                                uint zb = (V[vb_w + zb_w] >> zb_sh) & 0xFFu;
+                                z_sum = fma(p_row_loc[k], g * 7.0 * fp8_e4m3_signed_to_f32(zb), z_sum);
+                            } else {
+                                vec2 g2 = unpackHalf2x16(V[vb_w]);
+                                int zi = bitfieldExtract(int(V[vb_w + zb_w]), int(zb_sh), 8);
+                                float bsc = s_kvblk[b16 * 32u + kt];
+                                float z_eff = g2.y * (1.0 / 127.0) * float(zi) + 0.5 * bsc;
+                                z_sum = fma(p_row_loc[k], z_eff, z_sum);
+                            }
                         }
                     }
                     z_sum += subgroupShuffleXor(z_sum, 16u);
