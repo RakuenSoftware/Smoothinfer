@@ -15,8 +15,8 @@ namespace {
 #define SI_SM120_FP4_GEMM_ARCH 0
 #endif
 
-constexpr float kActPreScale    = 4.0f;
-constexpr float kInvActPreScale = 0.25f;
+constexpr float kActPreScale    = 2.0f;
+constexpr float kInvActPreScale = 0.5f;
 
 __device__ __forceinline__ uint8_t sm120_f32_to_ue4m3(float v) {
     if (!(v > 0.0f)) return 0u;

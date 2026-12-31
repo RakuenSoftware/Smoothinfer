@@ -34,7 +34,7 @@ inline int sm120_fp4_attn_mode() {
 inline uint32_t sm120_fp4_br(uint32_t hd, uint32_t dt, bool hq) {
     (void)hq;
     if (hd == 64u)  return 128u;               // kDWarps=1
-    if (hd == 128u) return 64u;                // kDWarps=2 (2 CTAs/SM!)
+    if (hd == 128u) return (dt == 9u) ? 64u : 128u; // dt=9: kBr=64 (2 CTAs/SM); dt=5/10: kBr=128
     if (hd == 512u && dt == 10u) return 16u;   // kDWarps=8 (91.7 KB SMEM <= 99 KB, native OMMA.SF!)
     return 32u;                                // kDWarps=4 for HD=256 and HD=512(dt=5/9)
 }
@@ -313,13 +313,17 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     const uint32_t num_splits = capturing_graph_
         ? target_splits
         : std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, n_tiles_kv));
-    if (num_splits > 1u) {
-        const std::size_t need_po = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
-        const std::size_t need_ml = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
-        const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
-        const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
-        if (!ensure_dev_buf_opt(fa2_splitk_po_, need_po, alloc_po) ||
-            !ensure_dev_buf_opt(fa2_splitk_ml_, need_ml, alloc_ml)) {
+    if (num_splits > 1u || !capturing_graph_) {
+        const std::size_t max_po = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * p.head_dim * sizeof(float);
+        const std::size_t max_ml = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * 2u * sizeof(float);
+        const std::size_t need_po = capturing_graph_
+            ? (static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float))
+            : max_po;
+        const std::size_t need_ml = capturing_graph_
+            ? (static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float))
+            : max_ml;
+        if (!ensure_dev_buf_opt(fa2_splitk_po_, need_po, max_po) ||
+            !ensure_dev_buf_opt(fa2_splitk_ml_, need_ml, max_ml)) {
             return false;
         }
     }
@@ -416,23 +420,33 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         const uint32_t cap_splits = (p.seq_q == 1u && p.sliding_window > 0u && p.sliding_window <= 2048u)
             ? 32u : ((p.seq_q == 1u) ? 128u : 16u);
         const uint32_t desired_ctas = (p.seq_q == 1u && eff_span >= 4096u)
-            ? std::max<uint32_t>(96u, num_sms_ * 4u)
+            ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 3u : 4u))
             : ((p.seq_q == 1u && eff_span >= 1024u)
-                ? std::max<uint32_t>(96u, num_sms_ * 3u)
-                : std::max<uint32_t>(32u, num_sms_ * 2u));
+                ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 2u : 3u))
+                : (capturing_graph_ ? 96u : std::max<uint32_t>(32u, num_sms_ * 2u)));
         const uint32_t target_splits = std::min<uint32_t>(
             cap_splits, std::max<uint32_t>(1u, (desired_ctas + base_blks - 1u) / base_blks));
         const uint32_t num_splits = capturing_graph_
             ? target_splits
             : std::min<uint32_t>(target_splits, n_tiles_kv);
 
-        if (num_splits > 1u) {
-            const std::size_t need_po  = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
-            const std::size_t need_ml  = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
-            const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
-            const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
-            if (Status sb = ensure_dev_buf(splitk_po_, need_po, alloc_po); !sb) { out_st = sb; return true; }
-            if (Status sb = ensure_dev_buf(splitk_ml_, need_ml, alloc_ml); !sb) { out_st = sb; return true; }
+        // Pre-warm split-K scratch to full kMaxSplits on warmup so hybrid sliding_window + full_attention
+        // layers never trigger a reallocation during CUDA decode graph capture!
+        const uint32_t kMaxDecSplits = (p.seq_q == 1u) ? 128u : ((p.seq_q <= 12u) ? 16u : 12u);
+        const uint32_t split_q_pre   = (p.seq_q == 1u) ? 1u : p.seq_q;
+        const std::size_t max_po_b   = static_cast<std::size_t>(split_q_pre) * p.n_heads * kMaxDecSplits * p.head_dim * sizeof(float);
+        const std::size_t max_ml_b   = static_cast<std::size_t>(split_q_pre) * p.n_heads * kMaxDecSplits * 2u * sizeof(float);
+        const std::size_t alloc_po_b = std::max<std::size_t>(max_po_b, static_cast<std::size_t>(12u * 16u) * p.n_heads * p.head_dim * sizeof(float));
+        const std::size_t alloc_ml_b = std::max<std::size_t>(max_ml_b, static_cast<std::size_t>(12u * 16u) * p.n_heads * 2u * sizeof(float));
+        if (num_splits > 1u || !capturing_graph_) {
+            const std::size_t req_po = capturing_graph_
+                ? (static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float))
+                : max_po_b;
+            const std::size_t req_ml = capturing_graph_
+                ? (static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float))
+                : max_ml_b;
+            if (Status sb = ensure_dev_buf(splitk_po_, req_po, alloc_po_b); !sb) { out_st = sb; return true; }
+            if (Status sb = ensure_dev_buf(splitk_ml_, req_ml, alloc_ml_b); !sb) { out_st = sb; return true; }
         }
 
         dim3 grd(q_blks, h_blks, num_splits);
@@ -452,7 +466,8 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         if (!out_st || num_splits <= 1u) return true;
         const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
         out_st = launch_attention_reduce(*splitk_po_, *splitk_ml_, out,
-                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt, red_blk, false);
+                                         p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt, red_blk,
+                                         has_pdl_ && p.seq_q == 1u);
         return true;
     }
 

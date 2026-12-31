@@ -193,10 +193,14 @@ bool CudaDevice::try_hc_read_fused_nvfp4_prefill(Stream& s, Buffer& h,
                                                  Status& out_st) {
     // Ultra-fast FP16 intermediate HC path for Blackwell prefill (M >= 64):
     // Cuts HC DRAM traffic & VRAM footprint in HALF (16 MB vs 32 MB at M=1024)!
+    static const bool hc_w4a4_ok = []() {
+        const char* v = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
     const bool hc_native_fp4 = (p.down_inj_dtype == DType::NVFP4 || p.down_inj_dtype == DType::NVFP4_SPLIT) &&
                                (p.up_dtype == DType::NVFP4 || p.up_dtype == DType::NVFP4_SPLIT);
     if (nvfp4_lt_disabled() || !cublaslt_ || !has_fp4_tc_ || capturing_graph_ ||
-        !(hc_native_fp4 || nvfp4_allow_lossy_ggml_moe()) ||
+        !((hc_native_fp4 && hc_w4a4_ok) || nvfp4_allow_lossy_ggml_moe()) ||
         p.tokens < 64u || (hn & 63u) != 0u || (p.low_rank & 63u) != 0u || (p.hidden_dim & 15u) != 0u) {
         return false;
     }
