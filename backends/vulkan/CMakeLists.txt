@@ -48,6 +48,7 @@ set(SI_VK_SHADERS
   attention_splitk_gqa_dp4a
   attention_reduce
   kv_store
+  rht_heads
   qk_norm_rope
   qk_norm_rope_kv_store
   embedding

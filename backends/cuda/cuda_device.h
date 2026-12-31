@@ -266,6 +266,8 @@ public:
                        Buffer& k_dst, Buffer& v_dst, const KvStoreParams& p) override;
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
                         Buffer& out, const AttentionParams& p) override;
+    Status op_attention_impl(const Buffer& q, const Buffer& k, const Buffer& v,
+                             Buffer& out, const AttentionParams& p);
     Status op_hc_enter(Stream&, const Buffer& x, Buffer& h, const HcParams& p) override;
     Status op_hc_norm(Stream&, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) override;
     Status op_hc_split_gate(Stream&, const Buffer& lo_inj, Buffer& lo, Buffer* inj, const HcParams& p) override;
@@ -671,6 +673,7 @@ private:
     BufferPtr moe_rtr_done_;
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
+    BufferPtr rht_q_buf_;
     BufferPtr fa2_splitk_po_;
     BufferPtr fa2_splitk_ml_;
     BufferPtr gdn_conv_out_;

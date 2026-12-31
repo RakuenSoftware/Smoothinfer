@@ -477,6 +477,43 @@ inline void fwht_unrotate_xpu(float* x, uint32_t n) noexcept {
     }
 }
 
+inline uint32_t kv_k_rht_block_xpu(uint32_t kv_dt) noexcept {
+    return (kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
+}
+inline uint32_t kv_v_rht_block_xpu(uint32_t kv_dt) noexcept {
+    if (kv_dt == 15u || kv_dt == 16u || kv_dt == 17u || kv_dt == 18u) return 16u;
+    if (kv_dt == 19u || kv_dt == 20u) return 32u;
+    return 0u;
+}
+inline void rht_block_xpu(float* x, uint32_t hd, uint32_t blk, bool fwd) noexcept {
+    if (blk < 2u || hd < blk || (hd % blk) != 0u) return;
+    const float inv = (blk == 16u) ? 0.25f : 0.17677669529663688f;
+    for (uint32_t off = 0u; off < hd; off += blk) {
+        if (fwd) {
+            for (uint32_t i = 0u; i < blk; ++i) {
+                const uint32_t d = off + i;
+                if (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u) x[d] = -x[d];
+            }
+        }
+        for (uint32_t h = 1u; h < blk; h <<= 1u) {
+            for (uint32_t i = 0u; i < blk; i += (h << 1u)) {
+                for (uint32_t j = 0u; j < h; ++j) {
+                    const float u = x[off + i + j];
+                    const float v = x[off + i + j + h];
+                    x[off + i + j]     = u + v;
+                    x[off + i + j + h] = u - v;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < blk; ++i) {
+            const uint32_t d = off + i;
+            float v = x[d] * inv;
+            if (!fwd && (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u)) v = -v;
+            x[d] = v;
+        }
+    }
+}
+
 class XpuDevice;
 
 class XpuBuffer final : public Buffer {
@@ -936,6 +973,10 @@ public:
             for (uint32_t d = 0; d < cap; ++d) buf[d] = src[d];
             if (eff_dt == 3u || eff_dt == 4u) {
                 fwht_rotate_xpu(buf, cap);
+            }
+            const uint32_t rht_blk = is_v ? kv_v_rht_block_xpu(kv_dt) : kv_k_rht_block_xpu(kv_dt);
+            if (rht_blk > 0u && cap >= rht_blk && (cap % rht_blk) == 0u) {
+                rht_block_xpu(buf, cap, rht_blk, true);
             }
 
             float amax = 0.0f;
@@ -2421,6 +2462,90 @@ public:
         if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
             return Status::ok();
         }
+        const uint32_t k_rht = kv_k_rht_block(p.kv_dtype);
+        const uint32_t v_rht = kv_v_rht_block(p.kv_dtype);
+        const bool do_k_rht = (k_rht > 0u && p.head_dim >= k_rht && (p.head_dim % k_rht) == 0u);
+        const bool do_v_rht = (v_rht > 0u && p.head_dim >= v_rht && (p.head_dim % v_rht) == 0u);
+        if (!do_k_rht && !do_v_rht) {
+            return op_attention_impl(q, k, v, out, p);
+        }
+        const Buffer* q_eff = &q;
+        if (do_k_rht) {
+            const uint32_t total_qh = p.seq_q * p.n_heads;
+            const uint32_t hd = p.head_dim;
+            const std::size_t need_b = static_cast<std::size_t>(total_qh) * hd * sizeof(float);
+            if (!rht_q_buf_ || rht_q_buf_->size_bytes() < need_b) {
+                auto rb = allocate(need_b, MemDomain::DeviceLocal);
+                if (!rb) return rb.status();
+                rht_q_buf_ = std::move(*rb);
+            }
+            const auto* q_src = static_cast<const float*>(q.native_handle());
+            auto* q_dst = static_cast<float*>(rht_q_buf_->native_handle());
+            const uint32_t n_blks = hd / k_rht;
+            q_.parallel_for(sycl::range<2>(total_qh, n_blks), [=](sycl::id<2> id) {
+                const uint32_t h = static_cast<uint32_t>(id[0]);
+                const uint32_t b = static_cast<uint32_t>(id[1]);
+                const uint32_t off = b * k_rht;
+                const std::size_t base = static_cast<std::size_t>(h) * hd + off;
+                float buf[32];
+                for (uint32_t i = 0u; i < k_rht; ++i) {
+                    const uint32_t d = off + i;
+                    float val = q_src[base + i];
+                    if (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u) val = -val;
+                    buf[i] = val;
+                }
+                for (uint32_t st = 1u; st < k_rht; st <<= 1u) {
+                    for (uint32_t i = 0u; i < k_rht; i += (st << 1u)) {
+                        for (uint32_t j = 0u; j < st; ++j) {
+                            const float u = buf[i + j];
+                            const float w = buf[i + j + st];
+                            buf[i + j]      = u + w;
+                            buf[i + j + st] = u - w;
+                        }
+                    }
+                }
+                const float inv = (k_rht == 16u) ? 0.25f : 0.17677669529663688f;
+                for (uint32_t i = 0u; i < k_rht; ++i) q_dst[base + i] = buf[i] * inv;
+            });
+            q_eff = rht_q_buf_.get();
+        }
+        if (Status st = op_attention_impl(*q_eff, k, v, out, p); !st) return st;
+        if (do_v_rht) {
+            const uint32_t total_oh = p.seq_q * p.n_heads;
+            const uint32_t hd = p.head_dim;
+            auto* o_ptr = static_cast<float*>(out.native_handle());
+            const uint32_t n_blks = hd / v_rht;
+            q_.parallel_for(sycl::range<2>(total_oh, n_blks), [=](sycl::id<2> id) {
+                const uint32_t h = static_cast<uint32_t>(id[0]);
+                const uint32_t b = static_cast<uint32_t>(id[1]);
+                const uint32_t off = b * v_rht;
+                const std::size_t base = static_cast<std::size_t>(h) * hd + off;
+                float buf[32];
+                for (uint32_t i = 0u; i < v_rht; ++i) buf[i] = o_ptr[base + i];
+                for (uint32_t st = 1u; st < v_rht; st <<= 1u) {
+                    for (uint32_t i = 0u; i < v_rht; i += (st << 1u)) {
+                        for (uint32_t j = 0u; j < st; ++j) {
+                            const float u = buf[i + j];
+                            const float w = buf[i + j + st];
+                            buf[i + j]      = u + w;
+                            buf[i + j + st] = u - w;
+                        }
+                    }
+                }
+                const float inv = (v_rht == 16u) ? 0.25f : 0.17677669529663688f;
+                for (uint32_t i = 0u; i < v_rht; ++i) {
+                    const uint32_t d = off + i;
+                    float val = buf[i] * inv;
+                    if (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u) val = -val;
+                    o_ptr[base + i] = val;
+                }
+            });
+        }
+        return Status::ok();
+    }
+
+    Status op_attention_impl(const Buffer& q, const Buffer& k, const Buffer& v,
+                             Buffer& out, const AttentionParams& p) {
         const auto* qp = static_cast<const float*>(q.native_handle());
         const auto* kp = static_cast<const uint32_t*>(k.native_handle());
         const auto* vp = static_cast<const uint32_t*>(v.native_handle());
@@ -3532,6 +3657,7 @@ private:
     DeviceInfo info_{};
     XpuStream stream_;
     BufferPtr k_qkn_tmp_;
+    BufferPtr rht_q_buf_;
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
     BufferPtr w8a8_a_i8_;

@@ -33,6 +33,8 @@ void write_dst(bool is_v, uint idx, uint val) {
 }
 
 #define SI_VK_WG_REDUCE_HELPERS
+#define SI_VK_FWHT_HELPERS
+#define SI_VK_FWHT_SHARED
 #define SI_VK_KV_STORE_I8_NVFP4
 #include "quant_common.glsl"
 
@@ -166,6 +168,11 @@ void main() {
             write_dst(is_v, dst_base + i, pack_f16_rne(vec2(s_vec[2u * i], s_vec[2u * i + 1u])));
         }
         return;
+    }
+
+    uint rht_blk = is_v ? kv_v_rht_block(pc.kv_dtype) : kv_k_rht_block(pc.kv_dtype);
+    if (rht_blk > 0u && pc.head_dim >= rht_blk && (pc.head_dim % rht_blk) == 0u) {
+        rht_block_shared(tid, pc.head_dim, rht_blk);
     }
 
     float am = 0.0;

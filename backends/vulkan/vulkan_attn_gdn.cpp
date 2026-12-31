@@ -90,6 +90,36 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     if (p.head_dim > 512) {
         return Status::invalid_argument("vulkan op_attention supports head_dim <= 512");
     }
+    const uint32_t k_rht = kv_k_rht_block(p.kv_dtype);
+    const uint32_t v_rht = kv_v_rht_block(p.kv_dtype);
+    const bool do_k_rht = (k_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
+    const bool do_v_rht = (v_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
+    if (!do_k_rht && !do_v_rht) {
+        return op_attention_impl(q, k, v, out, p);
+    }
+    struct RhtPush { uint32_t total_heads, head_dim, blk, fwd; };
+    const Buffer* q_eff = &q;
+    if (do_k_rht) {
+        const uint32_t total_qh = p.seq_q * p.n_heads;
+        const std::size_t need_b = static_cast<std::size_t>(total_qh) * p.head_dim * sizeof(float);
+        if (Status st = ensure_buf(rht_q_buf_, need_b); !st) return st;
+        const RhtPush rpc{total_qh, p.head_dim, k_rht, 1u};
+        if (Status st = dispatch_compute(pipe_rht_heads_, {&q, rht_q_buf_.get()},
+                                         &rpc, sizeof(rpc), total_qh * (p.head_dim >> 5u), 1, 1, 1u << 1); !st) return st;
+        q_eff = rht_q_buf_.get();
+    }
+    if (Status st = op_attention_impl(*q_eff, k, v, out, p); !st) return st;
+    if (do_v_rht) {
+        const uint32_t total_oh = p.seq_q * p.n_heads;
+        const RhtPush rpc{total_oh, p.head_dim, v_rht, 0u};
+        if (Status st = dispatch_compute(pipe_rht_heads_, {&out, &out},
+                                         &rpc, sizeof(rpc), total_oh * (p.head_dim >> 5u), 1, 1, 1u << 1); !st) return st;
+    }
+    return Status::ok();
+}
+
+Status VulkanDevice::op_attention_impl(const Buffer& q, const Buffer& k, const Buffer& v,
+                    Buffer& out, const AttentionParams& p) {
     const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
     const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
 

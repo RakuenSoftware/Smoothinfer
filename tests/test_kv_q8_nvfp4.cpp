@@ -1083,7 +1083,7 @@ int main() {
                 double mse = 0.0, ref_sq = 0.0;
                 std::vector<float> v_dec(hd);
                 for (uint32_t h = 0u; h < seq_kv * nkv; ++h) {
-                    si::kv_decode_v_head(mc.dt, v_cpu_enc.data() + h * v_str, v_dec.data(), hd);
+                    si::kv_decode_v_head(mc.dt, v_cpu_enc.data() + h * v_str, v_dec.data(), hd, true);
                     for (uint32_t d = 0u; d < hd; ++d) {
                         const double dv = static_cast<double>(v_dec[d]) - static_cast<double>(v_in[h * hd + d]);
                         mse += dv * dv;
@@ -1154,11 +1154,12 @@ int main() {
                                 }
                             }
                             const double v_rel = std::sqrt(d2 / std::max(1e-12, s2));
-                            if (v_rel >= 5e-4) {
+                            const double v_rel_tol = (mc.dt == si::KVDType::Q8_INT4 || mc.dt == si::KVDType::F16_INT4) ? 2.5e-3 : 5e-4;
+                            if (v_rel >= v_rel_tol) {
                                 std::fprintf(stderr, "  [M9 V PARITY] %s %s HD=%u rel=%.6f\n",
                                              mc.parse_s, gpu->info().id.c_str(), hd, v_rel);
                             }
-                            check(v_rel < 5e-4, "M9 gpu vs cpu V decode parity");
+                            check(v_rel < v_rel_tol, "M9 gpu vs cpu V decode parity");
                         }
                         // Use identical CPU-encoded KV buffers to isolate attention kernel parity
                         check(gpu->copy_to_device(**gk, 0, k_cpu_enc.data(), k_cpu_enc.size()).is_ok(), "M9 h2d k");

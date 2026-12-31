@@ -2525,9 +2525,9 @@ SI_DEFINE_ATTN_FP_BATCH_AVX2(attention_fp_batch_range_avxvnni, "avx2,fma,f16c,av
 #undef SI_DEFINE_ATTN_FP_BATCH_AVX2
 #endif
 
-void attention_f32(ThreadPool& pool, SimdLevel simd,
-                   const float* q, const void* k, const void* v, float* out,
-                   const AttentionParams& p) {
+static void attention_f32_impl(ThreadPool& pool, SimdLevel simd,
+                               const float* q, const void* k, const void* v, float* out,
+                               const AttentionParams& p) {
     if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
         return;
     }
@@ -3170,6 +3170,39 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             }
         }
     });
+}
+
+void attention_f32(ThreadPool& pool, SimdLevel simd,
+                   const float* q, const void* k, const void* v, float* out,
+                   const AttentionParams& p) {
+    if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
+        return;
+    }
+    const uint32_t k_rht = kv_k_rht_block(p.kv_dtype);
+    const uint32_t v_rht = kv_v_rht_block(p.kv_dtype);
+    const bool do_k_rht = (k_rht > 0u && p.head_dim >= k_rht && (p.head_dim % k_rht) == 0u);
+    const bool do_v_rht = (v_rht > 0u && p.head_dim >= v_rht && (p.head_dim % v_rht) == 0u);
+
+    std::vector<float> q_rot;
+    const float* q_eff = q;
+    if (do_k_rht) {
+        const std::size_t n_qh = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+        q_rot.resize(n_qh * p.head_dim);
+        std::memcpy(q_rot.data(), q, q_rot.size() * sizeof(float));
+        for (std::size_t idx = 0u; idx < n_qh; ++idx) {
+            kv_rht_block_rotate(q_rot.data() + idx * p.head_dim, p.head_dim, k_rht);
+        }
+        q_eff = q_rot.data();
+    }
+
+    attention_f32_impl(pool, simd, q_eff, k, v, out, p);
+
+    if (do_v_rht) {
+        const std::size_t n_oh = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+        for (std::size_t idx = 0u; idx < n_oh; ++idx) {
+            kv_rht_block_unrotate(out + idx * p.head_dim, p.head_dim, v_rht);
+        }
+    }
 }
 
 } // namespace si::cpu
