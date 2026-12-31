@@ -80,6 +80,10 @@ void main() {
         for (uint d = tid; d < pc.head_dim; d += 32u) s_vec[d] *= inv_sq;
     }
     barrier();
+    uint rht_blk = is_v ? kv_v_rht_block(pc.kv_dtype) : kv_k_rht_block(pc.kv_dtype);
+    if (rht_blk > 0u && pc.head_dim >= rht_blk && (pc.head_dim % rht_blk) == 0u) {
+        rht_block_shared(tid, pc.head_dim, rht_blk);
+    }
 
     // Compute per-head absmax.
     float am = 0.0;

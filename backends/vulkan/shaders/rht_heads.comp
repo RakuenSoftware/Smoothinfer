@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer SrcBuf { float Src[]; };
+layout(set = 0, binding = 1) buffer DstBuf { float Dst[]; };
+
+layout(push_constant) uniform Push {
+    uint total_heads;
+    uint head_dim;
+    uint blk;
+    uint fwd;
+} pc;
+
+const uint kSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+
+bool sign_bit(uint d) {
+    return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u;
+}
+
+shared float s_blk[32];
+
+void main() {
+    uint n_blk32 = pc.head_dim >> 5u;
+    uint bid32 = gl_WorkGroupID.x;
+    if (bid32 >= pc.total_heads * n_blk32) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint h = bid32 / n_blk32;
+    uint d = (bid32 - h * n_blk32) * 32u + tid;
+    uint idx = h * pc.head_dim + d;
+
+    float v = Src[idx];
+    bool flip = sign_bit(d);
+    if (pc.fwd != 0u && flip) v = -v;
+    s_blk[tid] = v;
+    barrier();
+
+    for (uint s = 1u; s < pc.blk; s <<= 1u) {
+        float o = s_blk[tid ^ s];
+        barrier();
+        s_blk[tid] = ((tid & s) != 0u) ? (o - v) : (v + o);
+        barrier();
+        v = s_blk[tid];
+    }
+
+    v *= (pc.blk == 16u) ? 0.25 : 0.17677669529663688;
+    if (pc.fwd == 0u && flip) v = -v;
+    Dst[idx] = v;
+}

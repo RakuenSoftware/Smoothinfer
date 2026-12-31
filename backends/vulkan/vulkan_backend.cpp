@@ -66,6 +66,7 @@
 #include "gemm_dense_gemv_spv.hpp"
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
+#include "rht_heads_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
 #include "qk_norm_rope_kv_store_spv.hpp"
 #include "rmsnorm_spv.hpp"
@@ -176,6 +177,7 @@ void VulkanDevice::reset_scratch_buffers() noexcept {
     a_q8_d_buf_.reset();
     attn_po_buf_.reset();
     attn_ml_buf_.reset();
+    rht_q_buf_.reset();
     moe_top_ids_.reset();
     moe_top_w_.reset();
     moe_act_.reset();
@@ -1719,6 +1721,7 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
     }
     if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
     if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
+    if (!(st = create_pipeline(spirv::rht_heads_spv, spirv::rht_heads_spv_words, 2, 16, pipe_rht_heads_))) return st;
     if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
     if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;
     return Status::ok();

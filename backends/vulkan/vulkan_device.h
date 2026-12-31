@@ -268,6 +268,8 @@ public:
 
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
                         Buffer& out, const AttentionParams& p) override;
+    Status op_attention_impl(const Buffer& q, const Buffer& k, const Buffer& v,
+                             Buffer& out, const AttentionParams& p);
 
     Status op_hc_enter(Stream&, const Buffer& x, Buffer& h, const HcParams& p) override;
 
@@ -441,6 +443,7 @@ private:
     BufferPtr a_f16_buf_;
     BufferPtr attn_po_buf_;
     BufferPtr attn_ml_buf_;
+    BufferPtr rht_q_buf_;
     void invalidate_a_caches_locked(VkBuffer buf = VK_NULL_HANDLE) noexcept {
         if (buf == VK_NULL_HANDLE || buf == cached_a_f16_src_) {
             cached_a_f16_src_ = VK_NULL_HANDLE;
@@ -537,6 +540,7 @@ private:
     PipelineBundle pipe_attention_splitk_gqa_512_g4_{};
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
+    PipelineBundle pipe_rht_heads_{};
     PipelineBundle pipe_qk_norm_rope_{};
     PipelineBundle pipe_qk_norm_rope_kv_store_{};
     PipelineBundle pipe_embedding_{};

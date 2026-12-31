@@ -103,6 +103,11 @@ void kv_fwht_rotate(float* x, uint32_t n) noexcept;
 // Inverse orthogonal rotation R^T y = D (H y) / sqrt(n) for power-of-2 n (exact inverse of kv_fwht_rotate).
 void kv_fwht_unrotate(float* y, uint32_t n) noexcept;
 
+// Per-block orthogonal Randomized Hadamard Transform R_B x = H_B (D x) / sqrt(B)
+// applied independently to each B-element block (B = 16 or 32, using kKvI4rSigns).
+void kv_rht_block_rotate(float* x, uint32_t head_dim, uint32_t blk) noexcept;
+void kv_rht_block_unrotate(float* y, uint32_t head_dim, uint32_t blk) noexcept;
+
 // Encodes n_heads contiguous F32 heads [n_heads, head_dim] into packed KVDType format
 // (stride = kv_head_stride_bytes(dt, head_dim)).
 void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,

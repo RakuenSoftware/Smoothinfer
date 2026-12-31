@@ -154,6 +154,30 @@ void kv_fwht_unrotate(float* y, uint32_t n) noexcept {
     }
 }
 
+void kv_rht_block_rotate(float* x, uint32_t head_dim, uint32_t blk) noexcept {
+    if (blk < 2u || !is_pow2(blk) || head_dim < blk || (head_dim % blk) != 0u) return;
+    const float inv = 1.0f / std::sqrt(static_cast<float>(blk));
+    for (uint32_t off = 0u; off < head_dim; off += blk) {
+        for (uint32_t i = 0u; i < blk; ++i) {
+            if (sign_bit(off + i)) x[off + i] = -x[off + i];
+        }
+        fwht_inplace(x + off, blk);
+        for (uint32_t i = 0u; i < blk; ++i) x[off + i] *= inv;
+    }
+}
+
+void kv_rht_block_unrotate(float* y, uint32_t head_dim, uint32_t blk) noexcept {
+    if (blk < 2u || !is_pow2(blk) || head_dim < blk || (head_dim % blk) != 0u) return;
+    const float inv = 1.0f / std::sqrt(static_cast<float>(blk));
+    for (uint32_t off = 0u; off < head_dim; off += blk) {
+        fwht_inplace(y + off, blk);
+        for (uint32_t i = 0u; i < blk; ++i) {
+            const float v = y[off + i] * inv;
+            y[off + i] = sign_bit(off + i) ? -v : v;
+        }
+    }
+}
+
 template <int BITS>
 static void kv_encode_tightaff_int56_heads(const float* src, uint8_t* dst,
                                            uint32_t n_heads, uint32_t head_dim,
@@ -1216,6 +1240,16 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
 }
 void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,
                        uint32_t n_heads, uint32_t head_dim) noexcept {
+    const uint32_t rht = kv_k_rht_block(dt);
+    if (rht > 0u && head_dim >= rht && (head_dim % rht) == 0u) {
+        std::vector<float> tmp(static_cast<std::size_t>(n_heads) * head_dim);
+        std::memcpy(tmp.data(), src, tmp.size() * sizeof(float));
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            kv_rht_block_rotate(tmp.data() + static_cast<std::size_t>(h) * head_dim, head_dim, rht);
+        }
+        kv_encode_heads(kv_k_dtype(dt), tmp.data(), dst, n_heads, head_dim);
+        return;
+    }
     kv_encode_heads(kv_k_dtype(dt), src, dst, n_heads, head_dim);
 }
 
@@ -1225,17 +1259,35 @@ void kv_encode_v_heads(KVDType dt, const float* src, uint8_t* dst,
         kv_encode_nvfp4_heads_x05(src, dst, n_heads, head_dim);
         return;
     }
+    const uint32_t rht = kv_v_rht_block(dt);
+    if (rht > 0u && head_dim >= rht && (head_dim % rht) == 0u) {
+        std::vector<float> tmp(static_cast<std::size_t>(n_heads) * head_dim);
+        std::memcpy(tmp.data(), src, tmp.size() * sizeof(float));
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            kv_rht_block_rotate(tmp.data() + static_cast<std::size_t>(h) * head_dim, head_dim, rht);
+        }
+        kv_encode_heads(kv_v_dtype(dt), tmp.data(), dst, n_heads, head_dim);
+        return;
+    }
     kv_encode_heads(kv_v_dtype(dt), src, dst, n_heads, head_dim);
 }
 
 void kv_decode_k_head(KVDType dt, const uint8_t* src, float* dst,
                       uint32_t head_dim, bool unrotate_i4r) noexcept {
     kv_decode_head(kv_k_dtype(dt), src, dst, head_dim, unrotate_i4r);
+    if (unrotate_i4r) {
+        const uint32_t rht = kv_k_rht_block(dt);
+        if (rht > 0u) kv_rht_block_unrotate(dst, head_dim, rht);
+    }
 }
 
 void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
                       uint32_t head_dim, bool unrotate_i4r) noexcept {
     kv_decode_head(kv_v_dtype(dt), src, dst, head_dim, unrotate_i4r);
+    if (unrotate_i4r) {
+        const uint32_t rht = kv_v_rht_block(dt);
+        if (rht > 0u) kv_rht_block_unrotate(dst, head_dim, rht);
+    }
 }
 
 void kv_compute_kq_equalizer(const float* k_calib, const float* q_calib,

@@ -986,6 +986,51 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
     if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
         return Status::ok();
     }
+    const uint32_t k_rht = kv_k_rht_block(p.kv_dtype);
+    const uint32_t v_rht = kv_v_rht_block(p.kv_dtype);
+    const bool do_k_rht = (k_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
+    const bool do_v_rht = (v_rht > 0u && p.head_dim >= 32u && (p.head_dim & 31u) == 0u);
+    if (!do_k_rht && !do_v_rht) {
+        return op_attention_impl(q, k, v, out, p);
+    }
+    cudaSetDevice(dev_id_);
+    const Buffer* q_eff = &q;
+    if (do_k_rht) {
+        const uint32_t total_qh = p.seq_q * p.n_heads;
+        const std::size_t need_b = static_cast<std::size_t>(total_qh) * p.head_dim * sizeof(float);
+        const std::size_t alloc_b = std::max<std::size_t>(need_b, static_cast<std::size_t>(64u) * p.n_heads * p.head_dim * sizeof(float));
+        if (Status sb = ensure_dev_buf(rht_q_buf_, need_b, alloc_b); !sb) return sb;
+        const uint32_t total_b32 = total_qh * (p.head_dim >> 5u);
+        const uint32_t grd = (total_b32 + 7u) >> 3u;
+        si::gpu::k_rht_heads<<<grd, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(q.native_handle()),
+            static_cast<float*>(rht_q_buf_->native_handle()),
+            total_qh, p.head_dim, k_rht, 1u);
+        if (Status sb = check_launch(); !sb) return sb;
+        q_eff = rht_q_buf_.get();
+    }
+    AttentionParams p_in = p;
+    if (do_v_rht) {
+        p_in.out_gate = nullptr;
+        p_in.emit_f16_preq = false;
+        p_in.emit_q8_preq = false;
+    }
+    if (Status st = op_attention_impl(*q_eff, k, v, out, p_in); !st) return st;
+    if (do_v_rht) {
+        const uint32_t total_oh = p.seq_q * p.n_heads;
+        const uint32_t total_b32 = total_oh * (p.head_dim >> 5u);
+        const uint32_t grd = (total_b32 + 7u) >> 3u;
+        si::gpu::k_rht_heads<<<grd, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(out.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            total_oh, p.head_dim, v_rht, 0u);
+        if (Status sb = check_launch(); !sb) return sb;
+    }
+    return Status::ok();
+}
+
+Status CudaDevice::op_attention_impl(const Buffer& q, const Buffer& k, const Buffer& v,
+                    Buffer& out, const AttentionParams& p) {
     const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
     const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
     cudaSetDevice(dev_id_);

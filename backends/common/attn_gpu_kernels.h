@@ -44,6 +44,43 @@ __device__ __forceinline__ void kv_fwht_shared(float* s_vec, uint32_t tid, uint3
     __syncthreads();
 }
 
+__device__ __forceinline__ uint32_t kv_k_rht_block_dev(uint32_t kv_dt) {
+    return (kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
+}
+
+__device__ __forceinline__ uint32_t kv_v_rht_block_dev(uint32_t kv_dt) {
+    if (kv_dt == 15u || kv_dt == 16u || kv_dt == 17u || kv_dt == 18u) return 16u;
+    if (kv_dt == 19u || kv_dt == 20u) return 32u;
+    return 0u;
+}
+
+__device__ __forceinline__ void kv_rht_block_shared(float* s_vec, uint32_t tid, uint32_t n, uint32_t blk) {
+    for (uint32_t d = tid; d < n; d += 64u) {
+        if (kv_i4r_sign_bit(d)) s_vec[d] = -s_vec[d];
+    }
+    const uint32_t half_blk = blk >> 1u;
+    const uint32_t pairs = n >> 1u;
+    for (uint32_t stride = 1u; stride < blk; stride <<= 1u) {
+        __syncthreads();
+        for (uint32_t p = tid; p < pairs; p += 64u) {
+            const uint32_t b_id = p / half_blk;
+            const uint32_t lp   = p % half_blk;
+            const uint32_t g    = lp / stride;
+            const uint32_t j    = lp % stride;
+            const uint32_t i0   = b_id * blk + g * (stride << 1u) + j;
+            const uint32_t i1   = i0 + stride;
+            const float a = s_vec[i0];
+            const float b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+    }
+    __syncthreads();
+    const float inv_sq = (blk == 16u) ? 0.25f : 0.17677669529663688f;
+    for (uint32_t d = tid; d < n; d += 64u) s_vec[d] *= inv_sq;
+    __syncthreads();
+}
+
 __device__ __forceinline__ float kv_f16_to_f32(uint16_t h) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(h));
@@ -1163,6 +1200,36 @@ __device__ __forceinline__ uint32_t attn_gqa_shfl_xor32_u32(uint32_t v, int lane
 #else
     return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
 #endif
+}
+
+// Register-only per-block RHT (B=16 or 32) on [total_heads, head_dim] F32 tensor.
+// Supports out-of-place (Q -> Q_rot, fwd=1) and in-place (O -> O, fwd=0).
+__global__ void __launch_bounds__(256)
+k_rht_heads(const float* __restrict__ src, float* __restrict__ dst,
+            uint32_t total_heads, uint32_t head_dim, uint32_t blk, uint32_t fwd) {
+    const uint32_t n_blk32 = head_dim >> 5u;
+    const uint32_t total_blk32 = total_heads * n_blk32;
+    const uint32_t bid32 = blockIdx.x * 8u + (threadIdx.x >> 5u);
+    if (bid32 >= total_blk32) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h    = bid32 / n_blk32;
+    const uint32_t d    = (bid32 - h * n_blk32) * 32u + lane;
+    const std::size_t idx = static_cast<std::size_t>(h) * head_dim + d;
+    float v = src[idx];
+    const bool flip = kv_i4r_sign_bit(d);
+    if (fwd && flip) v = -v;
+    #pragma unroll
+    for (uint32_t st = 1u; st < 16u; st <<= 1u) {
+        const float o = attn_gqa_shfl_xor32(v, static_cast<int>(st));
+        v = ((lane & st) != 0u) ? (o - v) : (v + o);
+    }
+    if (blk == 32u) {
+        const float o = attn_gqa_shfl_xor32(v, 16);
+        v = ((lane & 16u) != 0u) ? (o - v) : (v + o);
+    }
+    v *= (blk == 16u) ? 0.25f : 0.17677669529663688f;
+    if (!fwd && flip) v = -v;
+    dst[idx] = v;
 }
 __device__ __forceinline__ void kv_nvfp4_8_to_f32(uint32_t pk, float* dst, const float* s_fp4) {
 #if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
@@ -5068,6 +5135,11 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         return;
     }
 
+    const uint32_t rht_blk = is_v ? kv_v_rht_block_dev(kv_dtype) : kv_k_rht_block_dev(kv_dtype);
+    if (rht_blk > 0u && head_dim >= rht_blk && (head_dim % rht_blk) == 0u) {
+        kv_rht_block_shared(s_head, tid, head_dim, rht_blk);
+    }
+
     if (eff_dt == 11u) {
         kv_int4_2p_cta_dev(s_head, dst, head_dim, tid, s_red);
         return;
@@ -5329,6 +5401,11 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
         for (uint32_t d = tid; d < head_dim; d += 64u) s_vec[d] *= inv_sq;
     }
     __syncthreads();
+
+    const uint32_t rht_blk = is_v ? kv_v_rht_block_dev(kv_dtype) : kv_k_rht_block_dev(kv_dtype);
+    if (rht_blk > 0u && head_dim >= rht_blk && (head_dim % rht_blk) == 0u) {
+        kv_rht_block_shared(s_vec, tid, head_dim, rht_blk);
+    }
 
     if (eff_dt == 11u) {
         kv_int4_2p_cta_dev(s_vec, dst, head_dim, tid, s_red);
