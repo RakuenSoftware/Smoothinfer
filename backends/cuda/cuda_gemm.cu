@@ -39,17 +39,6 @@ inline bool nvfp4_use_fused_sm120(uint32_t M) noexcept {
     return M >= 4u && M <= 32u;
 }
 
-inline uint32_t nvfp4_gemm_act_mode() noexcept {
-    static const uint32_t mode = []() -> uint32_t {
-        const char* v = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
-        if (!v || !v[0]) return 3u; // Default Triple-FP4 (W4A12_FP4): 1402x lower KL, 100% Top-1 vs W4A16
-        if (v[0] == 'a' || v[0] == 'A' || (v[0] == '0' && v[1] == '\0')) return 4u; // QS-Auto: adaptive L2/L3
-        const int n = std::atoi(v);
-        return (n >= 3) ? 3u : ((n == 2) ? 2u : 1u);
-    }();
-    return mode;
-}
-
 inline bool nvfp4_allow_lossy_ggml_dequant() noexcept {
     static const bool allow = env_flag_enabled("SI_CUDA_ALLOW_LOSSY_GGML_NVFP4");
     return allow;
@@ -57,33 +46,6 @@ inline bool nvfp4_allow_lossy_ggml_dequant() noexcept {
 
 inline bool is_native_nvfp4_weight_dtype(DType dt) noexcept {
     return dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
-}
-
-inline uint32_t nvfp4_gemm_act_max_levels() noexcept {
-    const uint32_t m = nvfp4_gemm_act_mode();
-    return (m == 4u) ? 3u : m;
-}
-
-enum class Nvfp4GemmRole : uint32_t {
-    NormInput = 0u, // RMSNorm -> QKV / Gate+Up / multi-out
-    FfnGateUp = 1u, // RMSNorm -> fused FFN Gate+Up
-    Qkv       = 2u, // RMSNorm -> fused QKVG
-    FfnDown   = 3u, // SiLU/GeLU(gate)*up -> Down (heavy-tailed outliers)
-    General   = 4u, // Attention O_proj, sigmoid_mul_gemm, lm_head, general GEMM
-};
-
-inline uint32_t nvfp4_gemm_act_levels(uint32_t M, Nvfp4GemmRole role = Nvfp4GemmRole::General, uint32_t N = 0u) noexcept {
-    const uint32_t m = nvfp4_gemm_act_mode();
-    if (m != 4u) return m;
-    // QS-Auto (Q8_NVFP4 KV + fidelity-first adaptive GEMM precision):
-    // - Bandwidth-bound decode/verify (M<=32) and large-vocab lm_head: full QS3 (W4A12_FP4) at zero speed cost.
-    // - Compute-bound prefill (M>32): heavy-tailed FfnDown (SiLU/GeLU(gate)*up) and residual-writing O_proj/General
-    //   use QS3 (L=3); RMSNorm-conditioned NormInput/FfnGateUp/Qkv use QS2 (L=2, adaptive-sf_1 W4A8_FP4).
-    //   (L=1/QS1 has an ~8% E2M1 floor on dense activations that degrades E2E KL 2.3-4.5x, so QS-Auto stays in L2/L3.)
-    if (M <= 32u || N >= 32768u || role == Nvfp4GemmRole::FfnDown || role == Nvfp4GemmRole::General) {
-        return 3u;
-    }
-    return 2u;
 }
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
@@ -1298,9 +1260,10 @@ bool CudaDevice::try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer&
     if (!pm.active || pm.N != p.N || pm.K != p.K) return false;
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    if (!nvfp4_lt_disabled() && has_fp4_mma_ && nvfp4_use_fused_sm120(p.M) && nvfp4_gemm_act_levels(p.M, Nvfp4GemmRole::General, p.N) >= 2u) {
-        const uint32_t lv = nvfp4_gemm_act_levels(p.M, Nvfp4GemmRole::General, p.N);
-        if (ensure_nvfp4_lt_scratch((p.M + 15u) & ~15u, p.K, 0u)) {
+    const uint32_t lv_req = resolve_qs_levels(p.M, p.qs_role, p.N, p.qs_act_levels);
+    if (!nvfp4_lt_disabled() && has_fp4_mma_ && nvfp4_use_fused_sm120(p.M) && lv_req >= 2u) {
+        const uint32_t lv = lv_req;
+        if (ensure_nvfp4_lt_scratch((p.M + 15u) & ~15u, p.K, 0u, lv)) {
             const bool reuse_a = p.reuse_a_preq && nvfp4_a_match(a, p.M, p.K, false, lv) &&
                                  c.native_handle() != a.native_handle();
             if (!reuse_a) {
@@ -1335,10 +1298,10 @@ bool CudaDevice::try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer&
         const bool need_pad = !can_write_direct && (M_pad != p.M || N_pad != p.N);
         const std::size_t c_pad_b = need_pad ? (static_cast<std::size_t>(M_pad) * N_pad * sizeof(float)) : 0u;
         const uint64_t key = nvfp4_plan_key(M_pad, N_pad, p.K);
-        const bool lt_ready = ensure_nvfp4_lt_scratch(M_pad, p.K, c_pad_b) &&
+        const bool lt_ready = ensure_nvfp4_lt_scratch(M_pad, p.K, c_pad_b, lv_req) &&
                               (!capturing_graph_ || nvfp4_plan_cache_.find(key) != nvfp4_plan_cache_.end());
         if (lt_ready) {
-            const uint32_t lv = nvfp4_gemm_act_levels(p.M, Nvfp4GemmRole::General, p.N);
+            const uint32_t lv = lv_req;
             const bool reuse_a = nvfp4_a_match(a, p.M, p.K, true, lv) &&
                                  c.native_handle() != a.native_handle();
             if (!reuse_a) {
@@ -1466,7 +1429,8 @@ bool CudaDevice::try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer
                                   (c.size_bytes() >= static_cast<std::size_t>(M_pad) * p.N * sizeof(float));
     const bool need_pad = !can_write_direct && (M_pad != p.M || N_pad != p.N);
     constexpr std::size_t kWsBytes = kNvfp4LtWsBytes;
-    if (!ensure_nvfp4_ab_scratch(M_pad, N_pad, p.K, need_pad, kWsBytes) ||
+    const uint32_t lv = resolve_qs_levels(p.M, p.qs_role, p.N, p.qs_act_levels);
+    if (!ensure_nvfp4_ab_scratch(M_pad, N_pad, p.K, need_pad, kWsBytes, lv) ||
         !si::gpu::launch_dequant_to_nvfp4(
             p.b_dtype, stream_->handle(),
             static_cast<const uint8_t*>(b.native_handle()),
@@ -1474,7 +1438,6 @@ bool CudaDevice::try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer
             static_cast<uint8_t*>(nvfp4_b_sf_->native_handle()), p.N, N_pad, p.K, p.nvfp4_uniform_d > 0.0f)) {
         return false;
     }
-    const uint32_t lv = nvfp4_gemm_act_levels(p.M, Nvfp4GemmRole::General, p.N);
     const bool reuse_a = p.reuse_a_preq && nvfp4_a_match(a, p.M, p.K, true, lv) &&
                          c.native_handle() != a.native_handle();
     if (!reuse_a) {
@@ -1759,8 +1722,8 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
                 if (!can_dir && (M_pad != M || pm.N_pad != outs[i].N)) any_pad = true;
             }
             const std::size_t c_pad_b = any_pad ? (static_cast<std::size_t>(M_pad) * max_n_pad * sizeof(float)) : 0u;
-            if (has_fp4_mma_ && nvfp4_use_fused_sm120(M) && nvfp4_gemm_act_levels(M, Nvfp4GemmRole::NormInput) >= 2u) {
-                const uint32_t lv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::NormInput);
+            if (has_fp4_mma_ && nvfp4_use_fused_sm120(M) && resolve_qs_levels(M, QsGemmRole::NormInput) >= 2u) {
+                const uint32_t lv = resolve_qs_levels(M, QsGemmRole::NormInput);
                 if (ensure_nvfp4_lt_scratch(M_pad, K, 0u)) {
                     launch_quant_a_nvfp4_multi_linear(
                         stream_->handle(),
@@ -1788,7 +1751,7 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
                 }
             }
             if (ensure_nvfp4_lt_scratch(M_pad, K, c_pad_b)) {
-                const uint32_t lv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::NormInput);
+                const uint32_t lv = resolve_qs_levels(M, QsGemmRole::NormInput);
                 if (!nvfp4_a_match(a, M, K, true, lv)) {
                     launch_f32_to_nvfp4_act(stream_->handle(),
                         static_cast<const float*>(a.native_handle()),
@@ -1954,8 +1917,8 @@ Status CudaDevice::op_silu_mul_gemm(Stream&, const Buffer& gate, const Buffer& u
         b_mat = nvfp4_b_->native_handle();
         b_sf  = nvfp4_b_sf_->native_handle();
     }
-    if (is_planar && has_fp4_mma_ && nvfp4_use_fused_sm120(M) && nvfp4_gemm_act_levels(M, Nvfp4GemmRole::FfnDown) >= 2u) {
-        const uint32_t lv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::FfnDown);
+    if (is_planar && has_fp4_mma_ && nvfp4_use_fused_sm120(M) && resolve_qs_levels(M, QsGemmRole::FfnDown, N) >= 2u) {
+        const uint32_t lv = resolve_qs_levels(M, QsGemmRole::FfnDown, N);
         nvfp4_a_invalidate();
         if (ensure_nvfp4_lt_scratch(M_pad, K, 0u)) {
             launch_quant_a_nvfp4_multi_linear(
@@ -1980,7 +1943,7 @@ Status CudaDevice::op_silu_mul_gemm(Stream&, const Buffer& gate, const Buffer& u
     const uint32_t k_sf_pad = ((K >> 4u) + 3u) & ~3u;
     dim3 qgrd((k_sf_pad + 255u) / 256u, M);
     nvfp4_a_invalidate();
-    const uint32_t act_lv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::FfnDown);
+    const uint32_t act_lv = resolve_qs_levels(M, QsGemmRole::FfnDown, N);
     if (act_lv == 3u) {
         k_silu_mul_to_nvfp4_multi_swizzled_2d<3u><<<qgrd, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(gate.native_handle()), static_cast<const float*>(up.native_handle()),
@@ -2292,9 +2255,10 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
 #endif
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b) {
-    const std::size_t a_fp4_b = ((static_cast<std::size_t>(M_pad) * K) >> 1u) * nvfp4_gemm_act_max_levels();
-    const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K) * nvfp4_gemm_act_max_levels();
+bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b, uint32_t min_levels) {
+    const uint32_t max_lv = resolve_qs_max_levels(min_levels);
+    const std::size_t a_fp4_b = ((static_cast<std::size_t>(M_pad) * K) >> 1u) * max_lv;
+    const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K) * max_lv;
     const void* prev_a = nvfp4_a_ ? nvfp4_a_->native_handle() : nullptr;
     const void* prev_sf = nvfp4_a_sf_ ? nvfp4_a_sf_->native_handle() : nullptr;
     const bool a_ok  = ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
@@ -2312,7 +2276,7 @@ bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t
 bool CudaDevice::ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
                                          bool need_pad, std::size_t ws_bytes,
                                          uint32_t act_levels) {
-    const uint32_t lv = (act_levels > 0u) ? act_levels : nvfp4_gemm_act_max_levels();
+    const uint32_t lv = (act_levels > 0u) ? act_levels : resolve_qs_max_levels();
     const std::size_t a_fp4_b = ((static_cast<std::size_t>(M_pad) * K) >> 1u) * lv;
     const std::size_t b_fp4_b = (static_cast<std::size_t>(N_pad) * K) >> 1u;
     const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K) * lv;
@@ -2393,7 +2357,7 @@ CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint
                             cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                             if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
                                 const float alpha_t = 1.0f, beta0_t = 0.0f, beta1_t = 1.0f;
-                                const uint32_t tune_lv = (act_levels > 0u) ? act_levels : ((nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? nvfp4_gemm_act_levels(M_pad) : 1u);
+                                const uint32_t tune_lv = (act_levels > 0u) ? act_levels : ((nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? resolve_qs_levels(M_pad) : 1u);
                                 const std::size_t plane_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
                                 float best_ms = 1e30f;
                                 float h0_ms = -1.0f;
@@ -2469,7 +2433,7 @@ bool CudaDevice::execute_nvfp4_plan(uint32_t M, uint32_t M_pad, uint32_t N, uint
     void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c_ptr;
     const bool tune_ok = (need_pad || beta_v == 0.0f);
     const uint32_t act_lv = (act_levels > 0u) ? act_levels
-        : ((nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? nvfp4_gemm_act_levels(M) : 1u);
+        : ((nvfp4_a_ && b_mat == nvfp4_a_->native_handle()) ? resolve_qs_levels(M) : 1u);
     Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
         M_pad, N_pad, K, c_is_f16, a_mat, a_sc_ptr, b_mat, b_sc_ptr, c_dst, ws_bytes, tune_ok, act_lv);
     if (!plan_ptr) return false;
@@ -2784,7 +2748,7 @@ Status CudaDevice::op_fused_ffn_nvfp4(Stream&, const Buffer& x,
     }
     cudaSetDevice(dev_id_);
     // 1. Reuse norm-fused nvfp4_a_ when already prequantized for x[M, H], else quantize ONCE!
-    const uint32_t lv_gu = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::FfnGateUp);
+    const uint32_t lv_gu = resolve_qs_levels(M, QsGemmRole::FfnGateUp);
     if (!nvfp4_a_match(x, M, H, true, lv_gu)) {
         launch_f32_to_nvfp4_act(stream_->handle(),
             static_cast<const float*>(x.native_handle()),
@@ -2804,7 +2768,7 @@ Status CudaDevice::op_fused_ffn_nvfp4(Stream&, const Buffer& x,
     // 3. Fused SiLU/GeLU(gate * rel_g) * (up * rel_u) -> multi-plane NVFP4 quantize directly into nvfp4_a_
     const uint32_t k_sf_pad = ((FF >> 4u) + 3u) & ~3u;
     dim3 qgrd((k_sf_pad + 255u) / 256u, M);
-    const uint32_t lv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::FfnDown);
+    const uint32_t lv = resolve_qs_levels(M, QsGemmRole::FfnDown, H);
     const uint32_t g = gelu ? 1u : 0u;
     if (use_f16) {
         if      (lv == 3u) k_silu_mul_cat_to_nvfp4_multi_swizzled_2d<3u, true><<<qgrd, 256u, 0, stream_->handle()>>>(scratch_gu.native_handle(), static_cast<uint8_t*>(nvfp4_a_->native_handle()), static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), M, M_pad, FF, rel_g, rel_u, g);
@@ -2867,7 +2831,7 @@ Status CudaDevice::op_fused_qkvg_cat_nvfp4(Stream&, const Buffer& x,
         return Status::unimplemented("cuda op_fused_qkvg_cat_nvfp4 lt scratch unavailable");
     }
     cudaSetDevice(dev_id_);
-    const uint32_t lv_qkv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::Qkv);
+    const uint32_t lv_qkv = resolve_qs_levels(M, QsGemmRole::Qkv);
     if (!nvfp4_a_match(x, M, K, true, lv_qkv)) {
         launch_f32_to_nvfp4_act(stream_->handle(),
             static_cast<const float*>(x.native_handle()),
@@ -2930,7 +2894,7 @@ Status CudaDevice::op_sigmoid_mul_gemm(Stream&, const Buffer& gate, const Buffer
     nvfp4_a_invalidate();
     const uint32_t k_sf_pad = ((K >> 4u) + 3u) & ~3u;
     dim3 qgrd((k_sf_pad + 255u) / 256u, M);
-    const uint32_t lv = nvfp4_gemm_act_levels(M, Nvfp4GemmRole::General);
+    const uint32_t lv = resolve_qs_levels(M, QsGemmRole::OProj, N);
     if      (lv == 3u) k_sigmoid_mul_to_nvfp4_multi_swizzled_2d<3u><<<qgrd, 256u, 0, stream_->handle()>>>(static_cast<const float*>(gate.native_handle()), static_cast<const float*>(y.native_handle()), static_cast<uint8_t*>(nvfp4_a_->native_handle()), static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), M, M_pad, K);
     else if (lv == 2u) k_sigmoid_mul_to_nvfp4_multi_swizzled_2d<2u><<<qgrd, 256u, 0, stream_->handle()>>>(static_cast<const float*>(gate.native_handle()), static_cast<const float*>(y.native_handle()), static_cast<uint8_t*>(nvfp4_a_->native_handle()), static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), M, M_pad, K);
     else               k_sigmoid_mul_to_nvfp4_multi_swizzled_2d<1u><<<qgrd, 256u, 0, stream_->handle()>>>(static_cast<const float*>(gate.native_handle()), static_cast<const float*>(y.native_handle()), static_cast<uint8_t*>(nvfp4_a_->native_handle()), static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), M, M_pad, K);
@@ -2960,7 +2924,7 @@ bool CudaDevice::try_postnorm_add_rmsnorm_nvfp4(const Buffer& a, const Buffer& b
     if (!ensure_nvfp4_lt_scratch(M_pad, cols, 0u)) return false;
     cudaSetDevice(dev_id_);
     const uint32_t blk = (cols >= 2048u) ? 512u : 256u;
-    const uint32_t lv = nvfp4_gemm_act_levels(rows, Nvfp4GemmRole::NormInput);
+    const uint32_t lv = resolve_qs_levels(rows, QsGemmRole::NormInput);
     auto* dst_fp4 = static_cast<uint8_t*>(nvfp4_a_->native_handle());
     auto* dst_sf  = static_cast<uint8_t*>(nvfp4_a_sf_->native_handle());
     if (lv == 3u) {
@@ -2998,7 +2962,7 @@ bool CudaDevice::try_add_rmsnorm_nvfp4(const Buffer& a, const Buffer& b, const B
     if (!ensure_nvfp4_lt_scratch(M_pad, p.cols, 0u)) return false;
     cudaSetDevice(dev_id_);
     const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
-    const uint32_t lv = nvfp4_gemm_act_levels(p.rows, Nvfp4GemmRole::NormInput);
+    const uint32_t lv = resolve_qs_levels(p.rows, QsGemmRole::NormInput);
     auto* dst_fp4 = static_cast<uint8_t*>(nvfp4_a_->native_handle());
     auto* dst_sf  = static_cast<uint8_t*>(nvfp4_a_sf_->native_handle());
     if (lv == 3u) {
@@ -3034,7 +2998,7 @@ bool CudaDevice::try_rmsnorm_nvfp4(const Buffer& x, const Buffer& w, Buffer& y, 
     if (!ensure_nvfp4_lt_scratch(M_pad, p.cols, 0u)) return false;
     cudaSetDevice(dev_id_);
     const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
-    const uint32_t lv = nvfp4_gemm_act_levels(p.rows, Nvfp4GemmRole::NormInput);
+    const uint32_t lv = resolve_qs_levels(p.rows, QsGemmRole::NormInput);
     auto* dst_fp4 = static_cast<uint8_t*>(nvfp4_a_->native_handle());
     auto* dst_sf  = static_cast<uint8_t*>(nvfp4_a_sf_->native_handle());
     if (lv == 3u) {

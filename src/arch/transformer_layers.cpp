@@ -1164,10 +1164,10 @@ struct StandardAttnRunner {
                 fused_qgkv = adev.op_gemm_multi(as, norm_buf, mouts, 4u, seq_q, H).is_ok();
             }
             if (!fused_qgkv) {
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.attn_gate, *q_gate_buf, seq_q, Q_dim, H, /*reuse_a_preq=*/true))) return st;
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H, false, QsGemmRole::Qkv))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.attn_gate, *q_gate_buf, seq_q, Q_dim, H, /*reuse_a_preq=*/true, QsGemmRole::Qkv))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true, QsGemmRole::Qkv))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true, QsGemmRole::Qkv))) return st;
             }
         } else if (lw.attn_has_output_gate) {
             auto qg_or = self.ensure_scratch(adev, asc.gdn_qkvz, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
@@ -1279,13 +1279,13 @@ struct StandardAttnRunner {
                 }
             }
             if (!fused_qkv_done) {
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H, false, QsGemmRole::Qkv))) return st;
                 if (lw.has_own_kv) {
-                    if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                    if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true, QsGemmRole::Qkv))) return st;
                     if (lw.attn_k_eq_v) {
                         v_buf = k_buf;
                     } else {
-                        if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+                        if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true, QsGemmRole::Qkv))) return st;
                     }
                 }
             }
@@ -1672,7 +1672,7 @@ struct StandardAttnRunner {
                 if (!(st = run_sigmoid_mul_or_host(adev, as, *q_gate_buf, *attn_out, seq_q, Q_dim))) return st;
             }
             if (!gpu_wo_done) {
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim))) return st;
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim, false, QsGemmRole::OProj))) return st;
             }
         }
         if (lw.bo.buf) {

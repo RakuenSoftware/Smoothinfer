@@ -140,6 +140,14 @@ public:
     ~CudaDevice() override;
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
+    QsBackendCaps qs_caps() const noexcept override;
+    void set_qs_policy(const QsPolicy& policy) noexcept override {
+        if (qs_policy_.policy_id != policy.policy_id ||
+            qs_policy_.act_levels != policy.act_levels) {
+            nvfp4_a_invalidate();
+        }
+        qs_policy_ = policy;
+    }
     uint64_t query_free_mem_bytes() const noexcept override;
     uint64_t reusable_scratch_bytes() const noexcept override {
         uint64_t tot = 0u;
@@ -732,7 +740,14 @@ private:
         return dis;
     }
 
-    bool ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b);
+    uint32_t resolve_qs_levels(uint32_t M, QsGemmRole role = QsGemmRole::General,
+                               uint32_t N = 0u, uint8_t explicit_levels = 0u) const noexcept {
+        return qs_resolve_act_levels(qs_policy_, M, role, N, explicit_levels);
+    }
+    uint32_t resolve_qs_max_levels(uint32_t min_levels = 0u) const noexcept {
+        return std::max<uint32_t>(qs_resolve_max_act_levels(qs_policy_), min_levels);
+    }
+    bool ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b, uint32_t min_levels = 0u);
     bool try_postnorm_add_rmsnorm_nvfp4(const Buffer& a, const Buffer& b,
                                         const Buffer& w_post, const Buffer& w_next,
                                         Buffer& h_out, Buffer& y_norm,

@@ -81,9 +81,25 @@ void TransformerModel::release_dense_stream_scratch() noexcept {
     dense_attn_v_.reset();
 }
 
+void TransformerModel::apply_qs_policy_to_devices() noexcept {
+    auto sync_dev = [&](Device* d) noexcept {
+        if (!d) return;
+        const QsPolicy cur = d->qs_policy();
+        if (cur.policy_id != qs_policy_.policy_id ||
+            cur.act_levels != qs_policy_.act_levels ||
+            cur.tier != qs_policy_.tier) {
+            d->set_qs_policy(qs_policy_);
+        }
+    };
+    sync_dev(plan_.embed_device);
+    sync_dev(plan_.lm_head_device);
+    for (Device* d : plan_.active_devices) sync_dev(d);
+}
+
 Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
                                     const Buffer& a, const WeightBuf& w, Buffer& c,
-                                    uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq) {
+                                    uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq,
+                                    QsGemmRole qs_role) {
     Status st;
     // Pinned-RAM PCIe -> discrete GPU Tensor Core prefill streaming for CPU-offloaded dense layers (e.g. Gemma 4 31B!):
     // Decode (M < 32) stays on CPU DDR5 AVX-VNNI (50.9 GB/s > 24 GB/s PCIe); prefill (M >= 32) streams to GPU Tensor Cores!
@@ -129,7 +145,8 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
                 const float ud = query_dense_nvfp4_uniform_d(w);
                 st = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
                                   {.M = M, .N = N, .K = K, .trans_b = true,
-                                   .alpha = w.tensor_scale, .b_dtype = w.dtype, .nvfp4_uniform_d = ud});
+                                   .alpha = w.tensor_scale, .b_dtype = w.dtype, .nvfp4_uniform_d = ud,
+                                   .qs_role = qs_role});
                 if (st) {
                     if (!(st = gdev.copy_from_device(c.host_ptr(), *gsc.q, 0u, c_bytes))) return st;
                     // Run optional LoRA delta on host/gpu_dev if attached
@@ -190,7 +207,7 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
                 st = transfer_buffer(*npu_dev, *nsc.npu_c, 0, gpu_dev, c, 0, c_bytes);
             } else {
                 st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                                     make_gemm_params(w, M, N, K, reuse_a_preq));
+                                     make_gemm_params(w, M, N, K, reuse_a_preq, 0.0f, 0u, 0u, 0u, 1.0f, qs_role));
                 if (st) record_gemm_telemetry(gpu_dev, w, M);
             }
         }
@@ -215,16 +232,16 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
             if (st) st = gdev.copy_to_device(**ga_or, 0u, a.host_ptr(), a_bytes);
             if (st) st = gdev.op_gemm(gs, **ga_or, *ffn_stream_stage_[0], **gc_or,
                                       {.M = M, .N = N, .K = K, .trans_b = true,
-                                       .alpha = w.tensor_scale, .b_dtype = w.dtype});
+                                       .alpha = w.tensor_scale, .b_dtype = w.dtype, .qs_role = qs_role});
             if (st) st = gdev.copy_from_device(c.host_ptr(), **gc_or, 0u, c_bytes);
         } else {
             st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                                 make_gemm_params(w, M, N, K, reuse_a_preq));
+                                 make_gemm_params(w, M, N, K, reuse_a_preq, 0.0f, 0u, 0u, 0u, 1.0f, qs_role));
             if (st) record_gemm_telemetry(gpu_dev, w, M);
         }
     } else {
         st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                             make_gemm_params(w, M, N, K, reuse_a_preq));
+                             make_gemm_params(w, M, N, K, reuse_a_preq, 0.0f, 0u, 0u, 0u, 1.0f, qs_role));
         if (st) record_gemm_telemetry(gpu_dev, w, M);
     }
     if (!st) return st;
@@ -1907,6 +1924,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
     if (seq_q == 0 || !cur_dev || !h_buf) {
         return Status::invalid_argument("forward_trunk_from_embeddings() requires non-empty hidden state");
     }
+    apply_qs_policy_to_devices();
     if (cfg_.is_inkling2()) {
         return forward_inkling2_trunk(cur_dev, std::move(h_buf), seq_q, pos_offset);
     }

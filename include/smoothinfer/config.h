@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "smoothinfer/qs.h"
+
 namespace si {
 
 struct ProbeOptions {
@@ -24,6 +26,7 @@ struct EngineConfig {
     bool allow_cpu_vulkan = false;
     bool verbose = false;
     ProbeOptions probe{};
+    QsPolicy qs_policy{};
 };
 
 } // namespace si

@@ -409,6 +409,8 @@ int main(int argc, char** argv) {
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 2048;
     si::KVDType kv_dtype = si::KVDType::F32;
+    bool kv_dtype_explicit = false;
+    si::QsTier qs_tier = si::QsTier::Off;
     std::string lora_path;
     bool lora_merge = false;
     std::vector<std::string> cvec_specs;
@@ -550,32 +552,11 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4, q8-int4, f16-int4, q8-int4-j2p, or f16-int4-j2p)\n";
                 return 2;
             }
+            kv_dtype_explicit = true;
         } else if ((arg == "--qs" || arg == "--quality-preset") && i + 1 < argc) {
             const std::string qs = argv[++i];
-            auto set_env_var = [](const char* k, const char* v) {
-#if defined(_WIN32)
-                _putenv_s(k, v);
-#else
-                setenv(k, v, 1);
-#endif
-            };
-            if (qs == "qs1" || qs == "QS1" || qs == "1") {
-                kv_dtype = si::KVDType::Q8_NVFP4;
-                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "1");
-            } else if (qs == "qs2" || qs == "QS2" || qs == "2") {
-                kv_dtype = si::KVDType::Q8_NVFP4;
-                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "2");
-            } else if (qs == "qs3" || qs == "QS3" || qs == "3") {
-                kv_dtype = si::KVDType::Q8_INT4_J2P;
-                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "3");
-            } else if (qs == "qs4" || qs == "QS4" || qs == "4") {
-                kv_dtype = si::KVDType::F16_INT4_J2P;
-                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "3");
-            } else if (qs == "auto" || qs == "AUTO" || qs == "qs-auto" || qs == "QS-AUTO" || qs == "qs_auto") {
-                kv_dtype = si::KVDType::Q8_INT4_2P;
-                set_env_var("SI_CUDA_NVFP4_GEMM_LEVELS", "auto");
-            } else {
-                std::cerr << "Invalid --qs '" << qs << "' (expected qs1, qs2, qs3, qs4, or auto)\n";
+            if (!si::parse_qs_tier(qs, qs_tier)) {
+                std::cerr << "Invalid --qs '" << qs << "' (expected off, qs1, qs2, qs3, qs4, or auto)\n";
                 return 2;
             }
         } else if (arg == "--lora" && i + 1 < argc) {
@@ -642,6 +623,9 @@ int main(int argc, char** argv) {
         print_usage();
         return 0;
     }
+
+    config.qs_policy = si::make_qs_policy(qs_tier, kv_dtype, kv_dtype_explicit);
+    kv_dtype = config.qs_policy.kv_dtype;
 
     si::DeviceRegistry registry;
     si::Status st = registry.discover(config);
@@ -723,7 +707,7 @@ int main(int argc, char** argv) {
         if (!dplan_or) return dplan_or.status();
         std::cout << "Loaded draft model '" << draft_model_path << "' (k=" << draft_k << ")\n"
                   << dplan_or->summary();
-        return si::TransformerModel::load(**dar_or, *dplan_or, max_seq_len, kv_dtype);
+        return si::TransformerModel::load(**dar_or, *dplan_or, max_seq_len, kv_dtype, config.qs_policy);
     };
 
     if (serve_mode) {
@@ -747,7 +731,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Placement planning failed: " << plan_or.status().to_string() << "\n";
                 return 1;
             }
-            auto m_or = si::TransformerModel::load(**ar_or, *plan_or, max_seq_len, kv_dtype);
+            auto m_or = si::TransformerModel::load(**ar_or, *plan_or, max_seq_len, kv_dtype, config.qs_policy);
             if (!m_or) {
                 std::cerr << "Model load failed: " << m_or.status().to_string() << "\n";
                 return 1;
@@ -839,7 +823,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Embedding placement failed: " << eplan_or.status().to_string() << "\n";
                 return 1;
             }
-            auto em_or = si::TransformerModel::load(**ear_or, *eplan_or, max_seq_len, kv_dtype);
+            auto em_or = si::TransformerModel::load(**ear_or, *eplan_or, max_seq_len, kv_dtype, config.qs_policy);
             if (!em_or) {
                 std::cerr << "Embedding load failed: " << em_or.status().to_string() << "\n";
                 return 1;
@@ -868,7 +852,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Reranker placement failed: " << rplan_or.status().to_string() << "\n";
                 return 1;
             }
-            auto rm_or = si::TransformerModel::load(**rar_or, *rplan_or, max_seq_len, kv_dtype);
+            auto rm_or = si::TransformerModel::load(**rar_or, *rplan_or, max_seq_len, kv_dtype, config.qs_policy);
             if (!rm_or) {
                 std::cerr << "Reranker load failed: " << rm_or.status().to_string() << "\n";
                 return 1;
@@ -973,8 +957,8 @@ int main(int argc, char** argv) {
         auto dec_plan = si::PlacementPlanner::plan(mc, dec_cands, dec_popts);
         if (!pre_plan) { std::cerr << "Prefill placement failed: " << pre_plan.status().to_string() << "\n"; return 1; }
         if (!dec_plan) { std::cerr << "Decode placement failed: " << dec_plan.status().to_string() << "\n"; return 1; }
-        auto pre_model = si::TransformerModel::load(ar, *pre_plan, max_seq_len, kv_dtype);
-        auto dec_model = si::TransformerModel::load(ar, *dec_plan, max_seq_len, kv_dtype);
+        auto pre_model = si::TransformerModel::load(ar, *pre_plan, max_seq_len, kv_dtype, config.qs_policy);
+        auto dec_model = si::TransformerModel::load(ar, *dec_plan, max_seq_len, kv_dtype, config.qs_policy);
         if (!pre_model) { std::cerr << "Prefill model load failed: " << pre_model.status().to_string() << "\n"; return 1; }
         if (!dec_model) { std::cerr << "Decode model load failed: " << dec_model.status().to_string() << "\n"; return 1; }
         const auto p_ids = (*pre_model)->tokenizer().encode(prompt, ar.tokenizer.add_bos);
@@ -1004,7 +988,7 @@ int main(int argc, char** argv) {
     (void)max_batch_size;
     (void)prefill_chunk;
 
-    auto model_or = si::TransformerModel::load(ar, *plan_or, max_seq_len, kv_dtype);
+    auto model_or = si::TransformerModel::load(ar, *plan_or, max_seq_len, kv_dtype, config.qs_policy);
     if (!model_or) {
         std::cerr << "Model weight load failed: " << model_or.status().to_string() << "\n";
         return 1;

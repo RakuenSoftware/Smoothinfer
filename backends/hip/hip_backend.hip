@@ -305,6 +305,48 @@ public:
 
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
+    QsBackendCaps qs_caps() const noexcept override {
+        QsBackendCaps caps{};
+        caps.has_dp4a = (info_.arch != "gfx900");
+        caps.has_fp16_mma = (mma_kind_ != si::gpu::GpuMmaKind::None);
+        caps.has_int8_mma = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma ||
+                             mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma ||
+                             mma_kind_ == si::gpu::GpuMmaKind::CdnaMfma);
+        caps.has_fp8_mma = (mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma ||
+                            info_.arch == "gfx942" || info_.arch == "gfx950");
+        caps.has_fp4_mma = (info_.arch == "gfx950");
+        caps.supports_packed_int4_kv = true;
+        caps.supports_multiplane_gemm = false;
+        caps.max_act_planes = 2u;
+        if (caps.has_int8_mma) {
+            caps.preferred_kv_arith = QsArithmetic::GpuInt8Mma;
+        } else if (caps.has_dp4a) {
+            caps.preferred_kv_arith = QsArithmetic::GpuDp4a;
+        } else {
+            caps.preferred_kv_arith = QsArithmetic::ScalarF32;
+        }
+        if (caps.has_fp4_mma) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuFp4Mma;
+        } else if (caps.has_fp8_mma) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuFp8Mma;
+        } else if (caps.has_int8_mma) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuInt8Mma;
+        } else if (caps.has_fp16_mma) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuFp16Wmma;
+        } else if (caps.has_dp4a) {
+            caps.preferred_gemm_arith = QsArithmetic::GpuDp4a;
+        } else {
+            caps.preferred_gemm_arith = QsArithmetic::ScalarF32;
+        }
+        return caps;
+    }
+    void set_qs_policy(const QsPolicy& policy) noexcept override {
+        if (qs_policy_.policy_id != policy.policy_id ||
+            qs_policy_.act_levels != policy.act_levels) {
+            preq_invalidate_all();
+        }
+        qs_policy_ = policy;
+    }
     uint64_t query_free_mem_bytes() const noexcept override {
         (void)hipSetDevice(dev_id_);
         std::size_t free_b = 0, total_b = 0;

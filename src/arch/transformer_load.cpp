@@ -508,6 +508,7 @@ struct ModelLoader {
     const ModelConfig& cfg;
     uint32_t max_seq_len = 0u;
     KVDType kv_dtype = KVDType::F16;
+    QsPolicy qs_policy{};
 
     std::unique_ptr<TransformerModel> model{};
     const WeightTensor* emb_wt = nullptr;
@@ -816,6 +817,31 @@ struct ModelLoader {
         model->plan_ = plan;
         model->tokenizer_ = Tokenizer(archive.tokenizer);
         model->chat_template_ = archive.tokenizer.chat_template;
+
+        QsPolicy eff_qs = qs_policy;
+        eff_qs.kv_dtype = kv_dtype;
+        eff_qs.policy_id = qs_compute_policy_id(eff_qs);
+        model->qs_policy_ = eff_qs;
+        model->apply_qs_policy_to_devices();
+        if (eff_qs.tier != QsTier::Off || qs_kv_codec_for_dtype(kv_dtype) != QsKvCodec::None || eff_qs.strict_packed) {
+            std::unordered_set<Device*> seen_qs_devs;
+            auto log_qs_dev = [&](Device* d) -> Status {
+                if (!d || !seen_qs_devs.insert(d).second) return Status::ok();
+                const QsResolvedPlan rp = qs_resolve_plan(eff_qs, d->qs_caps());
+                SI_LOG_INFO("%s", qs_format_plan_summary(rp, d->info().id, d->info().backend_name).c_str());
+                if (!rp.compatible) {
+                    return Status::invalid_argument(
+                        "QS strict_packed policy incompatible with device " + d->info().id +
+                        " for kv=" + kv_dtype_name(eff_qs.kv_dtype));
+                }
+                return Status::ok();
+            };
+            if (Status qst = log_qs_dev(plan.embed_device); !qst) return qst;
+            if (Status qst = log_qs_dev(plan.lm_head_device); !qst) return qst;
+            for (Device* d : plan.active_devices) {
+                if (Status qst = log_qs_dev(d); !qst) return qst;
+            }
+        }
 
         const uint32_t kv_max = (max_seq_len > 0) ? max_seq_len : std::min<uint32_t>(model->cfg_.max_seq_len, 4096);
         if (Status st = model->kv_cache_.init(model->cfg_, plan, kv_max, kv_dtype); !st) return st;
@@ -2513,7 +2539,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     const ModelArchive& archive,
     const PlacementPlan& plan,
     uint32_t max_seq_len,
-    KVDType kv_dtype) {
+    KVDType kv_dtype,
+    QsPolicy qs_policy) {
     const ModelConfig& cfg = archive.config;
     if (cfg.num_layers == 0 || cfg.hidden_size == 0 || cfg.num_heads == 0 || cfg.vocab_size == 0) {
         return Status::invalid_argument("Incomplete ModelConfig in ModelArchive");
@@ -2521,7 +2548,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     if (plan.layers.size() != cfg.num_layers || !plan.embed_device || !plan.lm_head_device) {
         return Status::invalid_argument("PlacementPlan does not match ModelConfig");
     }
-    ModelLoader loader{archive, plan, cfg, max_seq_len, kv_dtype};
+    ModelLoader loader{archive, plan, cfg, max_seq_len, kv_dtype, qs_policy};
     return loader.run();
 }
 
