@@ -145,6 +145,7 @@ public:
         if (qs_policy_.policy_id != policy.policy_id ||
             qs_policy_.act_levels != policy.act_levels) {
             nvfp4_a_invalidate();
+            qs_a_i8_src_ = nullptr;
         }
         qs_policy_ = policy;
     }
@@ -578,6 +579,7 @@ private:
         q8_preq_elems_ = 0u;
         nvfp4_a_invalidate();
         cublas_a_invalidate();
+        qs_a_i8_src_ = nullptr;
     }
     void q8_preq_invalidate_ptr(const void* ptr, std::size_t bytes = 1u) noexcept {
         if (!ptr) { q8_preq_invalidate_all(); return; }
@@ -681,6 +683,12 @@ private:
     W8A8ActMode w8a8_a_mode_ = W8A8ActMode::None;
     uint32_t w8a8_a_policy_ = 0u;
     uint32_t w8a8_a_sbits_ = 0u;
+    BufferPtr qs_a_i8_q_;
+    BufferPtr qs_a_i8_d_;
+    const void* qs_a_i8_src_ = nullptr;
+    uint32_t qs_a_i8_m_ = 0u;
+    uint32_t qs_a_i8_k_ = 0u;
+    uint32_t qs_a_i8_planes_ = 0u;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_gate_tmp_;
@@ -810,6 +818,8 @@ private:
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     bool try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer& c,
                                 const GemmParams& p, Status& out_st);
+    bool try_gemm_nvfp4_qs_i8(const Buffer& a, const Buffer& b, Buffer& c,
+                              const GemmParams& p, Status& out_st);
     bool try_hc_read_fused_nvfp4_prefill(Stream& s, Buffer& h,
                                          const Buffer* prev_y, const Buffer* prev_inj,
                                          const Buffer& w_norm, const Buffer& w_down_inj,

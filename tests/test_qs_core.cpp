@@ -1,4 +1,6 @@
 #include "hal/registry.h"
+#include "runtime/kv_cache.h"
+#include <fstream>
 #include "smoothinfer/quant.h"
 #include "smoothinfer/qs.h"
 
@@ -127,6 +129,17 @@ void test_level_resolution_and_env_override() {
     CHECK(qs_resolve_act_levels(p_qs3, 64, QsGemmRole::Qkv, 4096) == 2u, "legacy env auto Qkv L2");
     CHECK(qs_resolve_act_levels(p_qs3, 64, QsGemmRole::FfnDown, 4096) == 3u, "legacy env auto FfnDown L3");
     unset_env_var("SI_CUDA_NVFP4_GEMM_LEVELS");
+
+    // INT8 multi-plane mapping: lv<=2 -> 1 plane (W4A8_I8), lv>=3 -> 2 planes (W4A15_I8)
+    CHECK(qs_resolve_i8_planes(p_qs1, 64, QsGemmRole::FfnDown, 4096) == 1u, "i8_planes qs1 == 1");
+    CHECK(qs_resolve_i8_planes(p_qs2, 64, QsGemmRole::FfnDown, 4096) == 1u, "i8_planes qs2 == 1");
+    CHECK(qs_resolve_i8_planes(p_auto, 64, QsGemmRole::Qkv, 4096) == 1u, "i8_planes auto M=64 Qkv == 1");
+    CHECK(qs_resolve_i8_planes(p_auto, 64, QsGemmRole::FfnGateUp, 4096) == 1u, "i8_planes auto M=64 GateUp == 1");
+    CHECK(qs_resolve_i8_planes(p_auto, 64, QsGemmRole::FfnDown, 4096) == 2u, "i8_planes auto M=64 FfnDown == 2");
+    CHECK(qs_resolve_i8_planes(p_auto, 64, QsGemmRole::OProj, 4096) == 2u, "i8_planes auto M=64 OProj == 2");
+    CHECK(qs_resolve_i8_planes(p_auto, 16, QsGemmRole::Qkv, 4096) == 2u, "i8_planes auto M=16 Qkv == 2");
+    CHECK(qs_resolve_i8_planes(p_qs3, 64, QsGemmRole::Qkv, 4096) == 2u, "i8_planes qs3 == 2");
+    CHECK(qs_resolve_i8_planes(p_off, 64, QsGemmRole::Qkv, 4096) == 2u, "i8_planes off == 2");
 }
 
 void test_canonical_int4_codecs() {
@@ -353,6 +366,135 @@ void test_live_devices_and_nvfp4_gemm_switching() {
         // High-precision QS3 / Auto(FfnDown) must never be worse than QS1 (within tiny numerical noise)
         CHECK(err_qs3 <= err_qs1 + 1e-4, "%s QS3 (%.6f) worse than QS1 (%.6f) — possible stale preq cache!",
               info.id.c_str(), err_qs3, err_qs1);
+
+        // Also test DType::NVFP4_SPLIT multi-plane policy switching when supported
+        if ((info.supported_quants & QuantBit::NVFP4_SPLIT) != 0u) {
+            const std::size_t split_rb = dtype_nbytes(DType::NVFP4_SPLIT, K);
+            std::vector<uint8_t> w_split(static_cast<std::size_t>(N) * split_rb, 0u);
+            std::vector<float> w_split_deq(static_cast<std::size_t>(N) * K, 0.0f);
+            for (uint32_t n = 0; n < N; ++n) {
+                const auto* blks = reinterpret_cast<const BlockNVFP4*>(
+                    w_nvfp4.data() + static_cast<std::size_t>(n) * w_row_bytes);
+                uint8_t* dst_row = w_split.data() + static_cast<std::size_t>(n) * split_rb;
+                uint8_t* dst_sc  = dst_row + (K >> 1u);
+                for (uint32_t b = 0; b < K / 64u; ++b) {
+                    std::memcpy(dst_row + b * 32u, blks[b].qs, 32u);
+                    std::memcpy(dst_sc  + b * 4u,  blks[b].sc, 4u);
+                }
+                dequantize_row(DType::NVFP4_SPLIT, dst_row, w_split_deq.data() + static_cast<std::size_t>(n) * K, K);
+            }
+            auto ws_buf = dev->allocate(w_split.size(), MemDomain::DeviceLocal);
+            CHECK(ws_buf.is_ok(), "%s alloc NVFP4_SPLIT", info.id.c_str());
+            if (ws_buf) {
+                CHECK(dev->copy_to_device(**ws_buf, 0, w_split.data(), w_split.size()).is_ok(), "%s copy NVFP4_SPLIT", info.id.c_str());
+                auto run_split = [&](QsTier tier, QsGemmRole role, bool reuse_a) -> double {
+                    dev->set_qs_policy(make_qs_policy(tier));
+                    GemmParams gp{};
+                    gp.M = M; gp.N = N; gp.K = K; gp.trans_b = true;
+                    gp.b_dtype = DType::NVFP4_SPLIT;
+                    gp.reuse_a_preq = reuse_a;
+                    gp.qs_role = role;
+                    Status gst = dev->op_gemm(dev->default_stream(), **a_buf, **ws_buf, **c_buf, gp);
+                    CHECK(gst.is_ok(), "%s op_gemm NVFP4_SPLIT tier=%s failed: %s",
+                          info.id.c_str(), qs_tier_name(tier), gst.to_string().c_str());
+                    if (!gst.is_ok()) return 1e9;
+                    CHECK(dev->synchronize().is_ok(), "%s sync split", info.id.c_str());
+                    CHECK(dev->copy_from_device(c_out.data(), **c_buf, 0, c_out.size() * sizeof(float)).is_ok(),
+                          "%s copy C split", info.id.c_str());
+                    double d2 = 0.0;
+                    for (std::size_t i = 0; i < c_ref.size(); ++i) {
+                        const double d = static_cast<double>(c_out[i]) - static_cast<double>(c_ref[i]);
+                        d2 += d * d;
+                    }
+                    return std::sqrt(d2 / ref_norm2);
+                };
+                const double s_qkv = run_split(QsTier::Auto, QsGemmRole::Qkv, false);
+                const double s_dn  = run_split(QsTier::Auto, QsGemmRole::FfnDown, true);
+                dev->set_qs_policy(make_qs_policy(QsTier::Off));
+                std::printf("  [gemm %s/%s] NVFP4_SPLIT rel_l2: Auto(Qkv)=%.6f Auto(Dn)=%.6f\n",
+                            info.id.c_str(), info.backend_name.c_str(), s_qkv, s_dn);
+                CHECK(s_qkv < 0.03, "%s NVFP4_SPLIT Auto(Qkv) rel_l2 too high: %.6f", info.id.c_str(), s_qkv);
+                CHECK(s_dn < 0.01, "%s NVFP4_SPLIT Auto(FfnDown) rel_l2 too high: %.6f", info.id.c_str(), s_dn);
+                CHECK(s_dn <= s_qkv + 1e-4, "%s NVFP4_SPLIT Auto(Dn) %.6f > Auto(Qkv) %.6f",
+                      info.id.c_str(), s_dn, s_qkv);
+            }
+        }
+    }
+
+    // Verify SIKV v2 persistence + fail-closed mismatch rejection for all 4 canonical INT4 KV dtypes
+    Device* cpu_dev = nullptr;
+    for (Device* d : devs) {
+        if (d && d->info().kind == DeviceKind::Cpu) { cpu_dev = d; break; }
+    }
+    if (cpu_dev) {
+        ModelConfig mc{};
+        mc.num_layers = 2;
+        mc.num_heads = 4;
+        mc.num_kv_heads = 2;
+        mc.head_dim = 128;
+        mc.hidden_size = 512;
+        mc.max_seq_len = 64;
+        PlacementPlan pp{};
+        pp.embed_device = cpu_dev;
+        pp.lm_head_device = cpu_dev;
+        pp.active_devices = {cpu_dev};
+        pp.layers.resize(mc.num_layers);
+        for (uint32_t l = 0; l < mc.num_layers; ++l) {
+            pp.layers[l].layer_index = l;
+            pp.layers[l].attn_device = cpu_dev;
+            pp.layers[l].ffn_device = cpu_dev;
+        }
+        const KVDType int4_dts[] = {
+            KVDType::Q8_INT4_2P, KVDType::F16_INT4_2P,
+            KVDType::Q8_INT4_J2P, KVDType::F16_INT4_J2P,
+        };
+        constexpr uint32_t kSeq = 8u;
+        const std::size_t kv_elems = static_cast<std::size_t>(kSeq) * mc.num_kv_heads * mc.head_dim;
+        std::vector<float> k_in(kv_elems), v_in(kv_elems);
+        for (std::size_t i = 0; i < kv_elems; ++i) {
+            k_in[i] = nd(rng);
+            v_in[i] = nd(rng) * 0.7f;
+        }
+        auto kb_or = cpu_dev->allocate(kv_elems * sizeof(float), MemDomain::DeviceLocal);
+        auto vb_or = cpu_dev->allocate(kv_elems * sizeof(float), MemDomain::DeviceLocal);
+        CHECK(kb_or.is_ok() && vb_or.is_ok(), "SIKV test alloc");
+        if (kb_or && vb_or) {
+            (void)cpu_dev->copy_to_device(**kb_or, 0, k_in.data(), kv_elems * sizeof(float));
+            (void)cpu_dev->copy_to_device(**vb_or, 0, v_in.data(), kv_elems * sizeof(float));
+            for (KVDType dt : int4_dts) {
+                PagedKVCache c1, c2;
+                CHECK(c1.init(mc, pp, 32u, dt).is_ok(), "SIKV init c1 %s", kv_dtype_name(dt));
+                CHECK(c2.init(mc, pp, 32u, dt).is_ok(), "SIKV init c2 %s", kv_dtype_name(dt));
+                for (uint32_t l = 0; l < mc.num_layers; ++l) {
+                    CHECK(c1.append(l, 0u, kSeq, **kb_or, **vb_or).is_ok(), "SIKV append %s", kv_dtype_name(dt));
+                }
+                c1.advance(kSeq);
+                const std::string path = std::string("/tmp/test_qs_sikv_") + kv_dtype_name(dt) + ".sikv";
+                CHECK(c1.save_to_file(path).is_ok(), "SIKV save %s", kv_dtype_name(dt));
+                CHECK(c2.load_from_file(path).is_ok(), "SIKV load %s", kv_dtype_name(dt));
+                CHECK(c2.seq_len() == kSeq, "SIKV len %s", kv_dtype_name(dt));
+                for (uint32_t l = 0; l < mc.num_layers; ++l) {
+                    const std::size_t kb = static_cast<std::size_t>(kSeq) * mc.num_kv_heads * kv_k_head_stride_bytes(dt, mc.head_dim);
+                    const std::size_t vb = static_cast<std::size_t>(kSeq) * mc.num_kv_heads * kv_v_head_stride_bytes(dt, mc.head_dim);
+                    CHECK(std::memcmp(c1.k_buffer(l).host_ptr(), c2.k_buffer(l).host_ptr(), kb) == 0,
+                          "SIKV K bit-exact %s", kv_dtype_name(dt));
+                    CHECK(std::memcmp(c1.v_buffer(l).host_ptr(), c2.v_buffer(l).host_ptr(), vb) == 0,
+                          "SIKV V bit-exact %s", kv_dtype_name(dt));
+                }
+                // Corrupt kv_layout_version in header -> must fail closed!
+                {
+                    std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+                    KVBinaryLayoutDescriptor hdr{};
+                    fs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+                    hdr.kv_layout_version = 99u;
+                    fs.seekp(0);
+                    fs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+                }
+                CHECK(!c2.load_from_file(path).is_ok(), "SIKV bad layout_version rejected %s", kv_dtype_name(dt));
+                std::remove(path.c_str());
+            }
+            std::printf("  [sikv] v2 persist/reload bit-exact + fail-closed rejection PASS (q8-int4, f16-int4, q8-int4-j2p, f16-int4-j2p)\n");
+        }
     }
 }
 

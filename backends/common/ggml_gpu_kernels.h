@@ -11665,4 +11665,587 @@ inline bool launch_w8a8_gemm(StreamT stream,
     return true;
 }
 
+// ============================================================================
+// 8. Generalized Core QS Multi-Plane Native Integer NVFP4 GEMM (W4A8_I8 / W4A15_I8)
+//    Shared across AMD RDNA3/4 (INT8 WMMA), NVIDIA sm_75..sm_90 (INT8 MMA m8n8k16),
+//    and portable dp4a/sdot4 (AMD Vega/RDNA2/CDNA, CUDA Pascal, non-MMA fallback).
+//    Zero global-VRAM FP16 weight dequantization; exact 16-element micro-scale!
+// ============================================================================
+
+template <uint32_t PLANES>
+__global__ void __launch_bounds__(128)
+k_quantize_qs_i8_blk16(const float* __restrict__ A,
+                       int4* __restrict__ q_out,
+                       float* __restrict__ d_out,
+                       uint32_t total_blk16) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t half = lane >> 4u;
+    const uint32_t l16  = lane & 15u;
+    const uint32_t blk  = blockIdx.x * 8u + warp * 2u + half;
+    if (blk >= total_blk16) return;
+
+    const float v = A[static_cast<std::size_t>(blk) * 16u + l16];
+    float am0 = fabsf(v);
+    am0 = fmaxf(am0, subwarp32_xor(am0, 8));
+    am0 = fmaxf(am0, subwarp32_xor(am0, 4));
+    am0 = fmaxf(am0, subwarp32_xor(am0, 2));
+    am0 = fmaxf(am0, subwarp32_xor(am0, 1));
+
+    const float d0   = am0 * (1.0f / 127.0f);
+    const float inv0 = (am0 > 0.0f) ? (127.0f / am0) : 0.0f;
+    int q0 = static_cast<int>(rintf(v * inv0));
+    if (q0 > 127) q0 = 127;
+    if (q0 < -127) q0 = -127;
+
+    {
+        const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(q0));
+        const uint32_t p0 = b0 | (subwarp32_xor(b0, 1) << 8u);
+        const uint32_t w0 = p0 | (subwarp32_xor(p0, 2) << 16u);
+        const int base_lane = static_cast<int>(half * 16u);
+        const int32_t x0 = static_cast<int32_t>(si_shfl32_u32(w0, base_lane + 0));
+        const int32_t x1 = static_cast<int32_t>(si_shfl32_u32(w0, base_lane + 4));
+        const int32_t x2 = static_cast<int32_t>(si_shfl32_u32(w0, base_lane + 8));
+        const int32_t x3 = static_cast<int32_t>(si_shfl32_u32(w0, base_lane + 12));
+        if (l16 == 0u) {
+            q_out[blk] = make_int4(x0, x1, x2, x3);
+            d_out[blk] = d0;
+        }
+    }
+
+    if constexpr (PLANES >= 2u) {
+        const float res = v - static_cast<float>(q0) * d0;
+        float am1 = fabsf(res);
+        am1 = fmaxf(am1, subwarp32_xor(am1, 8));
+        am1 = fmaxf(am1, subwarp32_xor(am1, 4));
+        am1 = fmaxf(am1, subwarp32_xor(am1, 2));
+        am1 = fmaxf(am1, subwarp32_xor(am1, 1));
+
+        const float d1   = am1 * (1.0f / 127.0f);
+        const float inv1 = (am1 > 0.0f) ? (127.0f / am1) : 0.0f;
+        int q1 = static_cast<int>(rintf(res * inv1));
+        if (q1 > 127) q1 = 127;
+        if (q1 < -127) q1 = -127;
+
+        const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(q1));
+        const uint32_t p1 = b1 | (subwarp32_xor(b1, 1) << 8u);
+        const uint32_t w1 = p1 | (subwarp32_xor(p1, 2) << 16u);
+        const int base_lane = static_cast<int>(half * 16u);
+        const int32_t x0 = static_cast<int32_t>(si_shfl32_u32(w1, base_lane + 0));
+        const int32_t x1 = static_cast<int32_t>(si_shfl32_u32(w1, base_lane + 4));
+        const int32_t x2 = static_cast<int32_t>(si_shfl32_u32(w1, base_lane + 8));
+        const int32_t x3 = static_cast<int32_t>(si_shfl32_u32(w1, base_lane + 12));
+        if (l16 == 0u) {
+            q_out[static_cast<std::size_t>(total_blk16) + blk] = make_int4(x0, x1, x2, x3);
+            d_out[static_cast<std::size_t>(total_blk16) + blk] = d1;
+        }
+    }
+}
+
+template <bool IS_SPLIT>
+__device__ __forceinline__ void si_qs_load_nvfp4_sb16_i8(
+    const uint8_t* __restrict__ B, uint32_t gn, uint32_t K,
+    uint32_t blk64, uint32_t sb, int4& out_q, float& out_sc) {
+    if constexpr (!IS_SPLIT) {
+        const uint32_t nb64 = K >> 6u;
+        const uint32_t* bp = reinterpret_cast<const uint32_t*>(B) +
+                             (static_cast<std::size_t>(gn) * nb64 + blk64) * 10u;
+        const float d_blk = __uint_as_float(bp[0]) * 0.5f;
+        const uint32_t sp = bp[1];
+        out_sc = d_blk * si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
+        int32_t q0, q1, q2, q3;
+        si_nvfp4_w8_to_i8x4x2(bp[2u + (sb << 1u) + 0u], q0, q1);
+        si_nvfp4_w8_to_i8x4x2(bp[2u + (sb << 1u) + 1u], q2, q3);
+        out_q = make_int4(q0, q1, q2, q3);
+    } else {
+        const uint32_t nib_cols = K >> 1u;
+        const std::size_t row_bytes = static_cast<std::size_t>(nib_cols) + (K >> 4u);
+        const uint8_t* brow = B + static_cast<std::size_t>(gn) * row_bytes;
+        const uint8_t* nib_p = brow + static_cast<std::size_t>(blk64) * 32u + sb * 8u;
+        const uint8_t* sc_p  = brow + nib_cols + static_cast<std::size_t>(blk64) * 4u;
+        out_sc = 0.5f * si_nvfp4_e4m3_pos_f32(sc_p[sb]);
+        int32_t q0, q1, q2, q3;
+        si_nvfp4_w8_to_i8x4x2(rad_ggml_ld_u32(nib_p + 0u), q0, q1);
+        si_nvfp4_w8_to_i8x4x2(rad_ggml_ld_u32(nib_p + 4u), q2, q3);
+        out_q = make_int4(q0, q1, q2, q3);
+    }
+}
+
+#if defined(__HIPCC__)
+template <bool IS_SPLIT, uint32_t PLANES>
+__global__ void __launch_bounds__(256)
+k_nvfp4_rdna34_qs_i8_wmma(const int4* __restrict__ Aq, const float* __restrict__ Ad,
+                          const uint8_t* __restrict__ B, float* __restrict__ C,
+                          uint32_t M, uint32_t N, uint32_t K, float alpha, float beta) {
+#if SI_HIP_HAS_RDNA3_WMMA || SI_HIP_HAS_RDNA4_WMMA
+    using v4int = int __attribute__((ext_vector_type(4)));
+    using v8int = int __attribute__((ext_vector_type(8)));
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;    // 0..7
+    const uint32_t lane = tid & 31u;
+    const uint32_t r    = lane & 15u;   // 0..15
+    const uint32_t half = lane >> 4u;   // 0..1
+    const uint32_t wy   = warp >> 2u;   // 0..1 -> 32 M rows (2x16)
+    const uint32_t wx   = warp & 3u;    // 0..3 -> 16 N cols
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t m_lim = (m0 < M) ? ((M - m0 < 64u) ? (M - m0) : 64u) : 0u;
+    const uint32_t nb64  = K >> 6u;
+    const uint32_t nb16  = K >> 4u;
+    const std::size_t plane_stride = static_cast<std::size_t>(M) * nb16;
+    const uint32_t wn_col = wx * 16u + r;
+
+    __shared__ int4  sA[PLANES][64][4];
+    __shared__ float sDa[PLANES][64][4];
+    __shared__ int4  sW[64][4];
+    __shared__ float sDw[64][4];
+
+    float acc[2][8];
+    #pragma unroll
+    for (uint32_t mt = 0u; mt < 2u; ++mt) {
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) acc[mt][e] = 0.0f;
+    }
+
+    const uint32_t lr = tid >> 2u;  // 0..63
+    const uint32_t ls = tid & 3u;   // 0..3
+
+    for (uint32_t blk64 = 0u; blk64 < nb64; ++blk64) {
+        const uint32_t gm = m0 + lr;
+        if (gm < M) {
+            const std::size_t ai = static_cast<std::size_t>(gm) * nb16 + (blk64 << 2u) + ls;
+            sA[0][lr][ls]  = Aq[ai];
+            sDa[0][lr][ls] = Ad[ai];
+            if constexpr (PLANES >= 2u) {
+                sA[1][lr][ls]  = Aq[plane_stride + ai];
+                sDa[1][lr][ls] = Ad[plane_stride + ai];
+            }
+        } else {
+            sA[0][lr][ls]  = make_int4(0, 0, 0, 0);
+            sDa[0][lr][ls] = 0.0f;
+            if constexpr (PLANES >= 2u) {
+                sA[1][lr][ls]  = make_int4(0, 0, 0, 0);
+                sDa[1][lr][ls] = 0.0f;
+            }
+        }
+
+        const uint32_t gn = n0 + lr;
+        if (gn < N) {
+            int4 wq;
+            float ws;
+            si_qs_load_nvfp4_sb16_i8<IS_SPLIT>(B, gn, K, blk64, ls, wq, ws);
+            sW[lr][ls]  = wq;
+            sDw[lr][ls] = ws;
+        } else {
+            sW[lr][ls]  = make_int4(0, 0, 0, 0);
+            sDw[lr][ls] = 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t sb = 0u; sb < 4u; ++sb) {
+            const int4 bw = sW[wn_col][sb];
+            const float w_sc = sDw[wn_col][sb];
+            const v4int b_vec = { bw.x, bw.y, bw.z, bw.w };
+            const v8int z8 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+            #pragma unroll
+            for (uint32_t mt = 0u; mt < 2u; ++mt) {
+                const uint32_t m_base = wy * 32u + mt * 16u;
+                const int4 aw0 = sA[0][m_base + r][sb];
+                const v4int a0 = { aw0.x, aw0.y, aw0.z, aw0.w };
+#if SI_HIP_HAS_RDNA4_WMMA
+                const v8int d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b_vec, z8, false);
+#else
+                const v8int d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec, z8, false);
+#endif
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t mr = m_base + 2u * e + half;
+                    acc[mt][e] = fmaf(sDa[0][mr][sb] * w_sc, static_cast<float>(d0[e]), acc[mt][e]);
+                }
+                if constexpr (PLANES >= 2u) {
+                    const int4 aw1 = sA[1][m_base + r][sb];
+                    const v4int a1 = { aw1.x, aw1.y, aw1.z, aw1.w };
+#if SI_HIP_HAS_RDNA4_WMMA
+                    const v8int d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b_vec, z8, false);
+#else
+                    const v8int d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec, z8, false);
+#endif
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t mr = m_base + 2u * e + half;
+                        acc[mt][e] = fmaf(sDa[1][mr][sb] * w_sc, static_cast<float>(d1[e]), acc[mt][e]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t nc = n0 + wn_col;
+    if (nc < N) {
+        #pragma unroll
+        for (uint32_t mt = 0u; mt < 2u; ++mt) {
+            const uint32_t m_base = wy * 32u + mt * 16u;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t mr = m_base + 2u * e + half;
+                if (mr < m_lim) {
+                    const std::size_t oi = static_cast<std::size_t>(m0 + mr) * N + nc;
+                    float val = alpha * acc[mt][e];
+                    if (beta != 0.0f) val += beta * C[oi];
+                    C[oi] = val;
+                }
+            }
+        }
+    }
+#else
+    (void)Aq; (void)Ad; (void)B; (void)C; (void)M; (void)N; (void)K; (void)alpha; (void)beta;
+#endif
+}
+#endif
+
+#if defined(__CUDACC__)
+template <bool IS_SPLIT, uint32_t PLANES>
+__global__ void __launch_bounds__(256)
+k_nvfp4_cuda_qs_i8_mma(const int4* __restrict__ Aq, const float* __restrict__ Ad,
+                       const uint8_t* __restrict__ B, float* __restrict__ C,
+                       uint32_t M, uint32_t N, uint32_t K, float alpha, float beta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;    // 0..7
+    const uint32_t lane = tid & 31u;
+    const uint32_t wy   = warp >> 1u;   // 0..3 -> 16 M rows (2 x m8)
+    const uint32_t wx   = warp & 1u;    // 0..1 -> 32 N cols (4 x n8)
+    const uint32_t grp  = lane >> 2u;   // 0..7
+    const uint32_t tig  = lane & 3u;    // 0..3
+
+    const uint32_t m0 = blockIdx.x * 64u;
+    const uint32_t n0 = blockIdx.y * 64u;
+    const uint32_t nb64 = K >> 6u;
+    const uint32_t nb16 = K >> 4u;
+    const std::size_t plane_stride = static_cast<std::size_t>(M) * nb16;
+
+    __shared__ int32_t sA[PLANES][64][17];
+    __shared__ float   sDa[PLANES][64][4];
+    __shared__ int32_t sW[64][17];
+    __shared__ float   sDw[64][4];
+
+    float acc[2][4][2];
+    #pragma unroll
+    for (uint32_t mt = 0u; mt < 2u; ++mt) {
+        #pragma unroll
+        for (uint32_t nt = 0u; nt < 4u; ++nt) {
+            acc[mt][nt][0] = 0.0f;
+            acc[mt][nt][1] = 0.0f;
+        }
+    }
+
+    const uint32_t lr = tid >> 2u;  // 0..63
+    const uint32_t ls = tid & 3u;   // 0..3
+    const uint32_t lc = ls << 2u;   // 0, 4, 8, 12
+
+    for (uint32_t blk64 = 0u; blk64 < nb64; ++blk64) {
+        const uint32_t gm = m0 + lr;
+        if (gm < M) {
+            const std::size_t ai = static_cast<std::size_t>(gm) * nb16 + (blk64 << 2u) + ls;
+            const int4 v0 = Aq[ai];
+            sA[0][lr][lc + 0u] = v0.x; sA[0][lr][lc + 1u] = v0.y;
+            sA[0][lr][lc + 2u] = v0.z; sA[0][lr][lc + 3u] = v0.w;
+            sDa[0][lr][ls] = Ad[ai];
+            if constexpr (PLANES >= 2u) {
+                const int4 v1 = Aq[plane_stride + ai];
+                sA[1][lr][lc + 0u] = v1.x; sA[1][lr][lc + 1u] = v1.y;
+                sA[1][lr][lc + 2u] = v1.z; sA[1][lr][lc + 3u] = v1.w;
+                sDa[1][lr][ls] = Ad[plane_stride + ai];
+            }
+        } else {
+            sA[0][lr][lc + 0u] = 0; sA[0][lr][lc + 1u] = 0;
+            sA[0][lr][lc + 2u] = 0; sA[0][lr][lc + 3u] = 0;
+            sDa[0][lr][ls] = 0.0f;
+            if constexpr (PLANES >= 2u) {
+                sA[1][lr][lc + 0u] = 0; sA[1][lr][lc + 1u] = 0;
+                sA[1][lr][lc + 2u] = 0; sA[1][lr][lc + 3u] = 0;
+                sDa[1][lr][ls] = 0.0f;
+            }
+        }
+
+        const uint32_t gn = n0 + lr;
+        if (gn < N) {
+            int4 wq;
+            float ws;
+            si_qs_load_nvfp4_sb16_i8<IS_SPLIT>(B, gn, K, blk64, ls, wq, ws);
+            sW[lr][lc + 0u] = wq.x; sW[lr][lc + 1u] = wq.y;
+            sW[lr][lc + 2u] = wq.z; sW[lr][lc + 3u] = wq.w;
+            sDw[lr][ls] = ws;
+        } else {
+            sW[lr][lc + 0u] = 0; sW[lr][lc + 1u] = 0;
+            sW[lr][lc + 2u] = 0; sW[lr][lc + 3u] = 0;
+            sDw[lr][ls] = 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t sb = 0u; sb < 4u; ++sb) {
+            const uint32_t k0 = sb << 2u;
+            uint32_t b_reg[4];
+            float dw0[4], dw1[4];
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                const uint32_t nb = wx * 32u + nt * 8u;
+                b_reg[nt] = static_cast<uint32_t>(sW[nb + grp][k0 + tig]);
+                dw0[nt]   = sDw[nb + tig * 2u + 0u][sb];
+                dw1[nt]   = sDw[nb + tig * 2u + 1u][sb];
+            }
+
+            #pragma unroll
+            for (uint32_t pl = 0u; pl < PLANES; ++pl) {
+                #pragma unroll
+                for (uint32_t mt = 0u; mt < 2u; ++mt) {
+                    const uint32_t ar = wy * 16u + mt * 8u + grp;
+                    const uint32_t a_reg = static_cast<uint32_t>(sA[pl][ar][k0 + tig]);
+                    const float da = sDa[pl][ar][sb];
+                    #pragma unroll
+                    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                        int32_t d0 = 0, d1 = 0;
+                        asm volatile(
+                            "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                            "{%0,%1}, {%2}, {%3}, {%4,%5};\n"
+                            : "=r"(d0), "=r"(d1)
+                            : "r"(a_reg), "r"(b_reg[nt]), "r"(0), "r"(0));
+                        acc[mt][nt][0] = fmaf(static_cast<float>(d0), da * dw0[nt], acc[mt][nt][0]);
+                        acc[mt][nt][1] = fmaf(static_cast<float>(d1), da * dw1[nt], acc[mt][nt][1]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint32_t mt = 0u; mt < 2u; ++mt) {
+        const uint32_t gm = m0 + wy * 16u + mt * 8u + grp;
+        if (gm < M) {
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                const uint32_t gn0 = n0 + wx * 32u + nt * 8u + tig * 2u;
+                const uint32_t gn1 = gn0 + 1u;
+                if (gn0 < N) {
+                    const std::size_t oi = static_cast<std::size_t>(gm) * N + gn0;
+                    const float val = alpha * acc[mt][nt][0];
+                    C[oi] = (beta != 0.0f) ? fmaf(beta, C[oi], val) : val;
+                }
+                if (gn1 < N) {
+                    const std::size_t oi = static_cast<std::size_t>(gm) * N + gn1;
+                    const float val = alpha * acc[mt][nt][1];
+                    C[oi] = (beta != 0.0f) ? fmaf(beta, C[oi], val) : val;
+                }
+            }
+        }
+    }
+#else
+    (void)Aq; (void)Ad; (void)B; (void)C; (void)M; (void)N; (void)K; (void)alpha; (void)beta;
+#endif
+}
+#endif
+
+// Portable dp4a / v_dot4_i32_i8 multi-plane integer NVFP4 GEMM (32x32 tile, 2x2 per thread).
+// Works across AMD Vega/RDNA2/CDNA, non-MMA fallback, and CUDA sm_61+.
+template <bool IS_SPLIT, uint32_t PLANES>
+__global__ void __launch_bounds__(256)
+k_nvfp4_dp4a_qs_i8(const int4* __restrict__ Aq, const float* __restrict__ Ad,
+                   const uint8_t* __restrict__ B, float* __restrict__ C,
+                   uint32_t M, uint32_t N, uint32_t K, float alpha, float beta) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tx  = tid & 15u;  // 0..15 -> 2 N cols
+    const uint32_t ty  = tid >> 4u;  // 0..15 -> 2 M rows
+
+    const uint32_t n0 = blockIdx.x * 32u;
+    const uint32_t m0 = blockIdx.y * 32u;
+    const uint32_t nb64 = K >> 6u;
+    const uint32_t nb16 = K >> 4u;
+    const std::size_t plane_stride = static_cast<std::size_t>(M) * nb16;
+
+    __shared__ int4  sA[PLANES][32][4];
+    __shared__ float sDa[PLANES][32][4];
+    __shared__ int4  sW[32][4];
+    __shared__ float sDw[32][4];
+
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+
+    for (uint32_t blk64 = 0u; blk64 < nb64; ++blk64) {
+        if (tid < 128u) {
+            const uint32_t lr = tid >> 2u;  // 0..31
+            const uint32_t ls = tid & 3u;   // 0..3
+            const uint32_t gm = m0 + lr;
+            if (gm < M) {
+                const std::size_t ai = static_cast<std::size_t>(gm) * nb16 + (blk64 << 2u) + ls;
+                sA[0][lr][ls]  = Aq[ai];
+                sDa[0][lr][ls] = Ad[ai];
+                if constexpr (PLANES >= 2u) {
+                    sA[1][lr][ls]  = Aq[plane_stride + ai];
+                    sDa[1][lr][ls] = Ad[plane_stride + ai];
+                }
+            } else {
+                sA[0][lr][ls]  = make_int4(0, 0, 0, 0);
+                sDa[0][lr][ls] = 0.0f;
+                if constexpr (PLANES >= 2u) {
+                    sA[1][lr][ls]  = make_int4(0, 0, 0, 0);
+                    sDa[1][lr][ls] = 0.0f;
+                }
+            }
+        } else {
+            const uint32_t lr = (tid - 128u) >> 2u;  // 0..31
+            const uint32_t ls = (tid - 128u) & 3u;   // 0..3
+            const uint32_t gn = n0 + lr;
+            if (gn < N) {
+                int4 wq;
+                float ws;
+                si_qs_load_nvfp4_sb16_i8<IS_SPLIT>(B, gn, K, blk64, ls, wq, ws);
+                sW[lr][ls]  = wq;
+                sDw[lr][ls] = ws;
+            } else {
+                sW[lr][ls]  = make_int4(0, 0, 0, 0);
+                sDw[lr][ls] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t mr0 = ty * 2u;
+        const uint32_t mr1 = mr0 + 1u;
+        const uint32_t nr0 = tx * 2u;
+        const uint32_t nr1 = nr0 + 1u;
+
+        #pragma unroll
+        for (uint32_t sb = 0u; sb < 4u; ++sb) {
+            const int4 w0 = sW[nr0][sb];
+            const int4 w1 = sW[nr1][sb];
+            const float ws0 = sDw[nr0][sb];
+            const float ws1 = sDw[nr1][sb];
+
+            #pragma unroll
+            for (uint32_t pl = 0u; pl < PLANES; ++pl) {
+                const int4 a0 = sA[pl][mr0][sb];
+                const int4 a1 = sA[pl][mr1][sb];
+                const float as0 = sDa[pl][mr0][sb];
+                const float as1 = sDa[pl][mr1][sb];
+
+                int32_t d00 = rad_ggml_sdot4(a0.x, w0.x, 0);
+                d00 = rad_ggml_sdot4(a0.y, w0.y, d00);
+                d00 = rad_ggml_sdot4(a0.z, w0.z, d00);
+                d00 = rad_ggml_sdot4(a0.w, w0.w, d00);
+
+                int32_t d01 = rad_ggml_sdot4(a0.x, w1.x, 0);
+                d01 = rad_ggml_sdot4(a0.y, w1.y, d01);
+                d01 = rad_ggml_sdot4(a0.z, w1.z, d01);
+                d01 = rad_ggml_sdot4(a0.w, w1.w, d01);
+
+                int32_t d10 = rad_ggml_sdot4(a1.x, w0.x, 0);
+                d10 = rad_ggml_sdot4(a1.y, w0.y, d10);
+                d10 = rad_ggml_sdot4(a1.z, w0.z, d10);
+                d10 = rad_ggml_sdot4(a1.w, w0.w, d10);
+
+                int32_t d11 = rad_ggml_sdot4(a1.x, w1.x, 0);
+                d11 = rad_ggml_sdot4(a1.y, w1.y, d11);
+                d11 = rad_ggml_sdot4(a1.z, w1.z, d11);
+                d11 = rad_ggml_sdot4(a1.w, w1.w, d11);
+
+                acc00 = fmaf(as0 * ws0, static_cast<float>(d00), acc00);
+                acc01 = fmaf(as0 * ws1, static_cast<float>(d01), acc01);
+                acc10 = fmaf(as1 * ws0, static_cast<float>(d10), acc10);
+                acc11 = fmaf(as1 * ws1, static_cast<float>(d11), acc11);
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t gm0 = m0 + ty * 2u, gm1 = gm0 + 1u;
+    const uint32_t gn0 = n0 + tx * 2u, gn1 = gn0 + 1u;
+    auto write_c = [&](uint32_t gm, uint32_t gn, float acc) {
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            const float val = alpha * acc;
+            C[oi] = (beta != 0.0f) ? fmaf(beta, C[oi], val) : val;
+        }
+    };
+    write_c(gm0, gn0, acc00);
+    write_c(gm0, gn1, acc01);
+    write_c(gm1, gn0, acc10);
+    write_c(gm1, gn1, acc11);
+}
+
+template <typename StreamT>
+inline void launch_quantize_qs_i8_blk16(StreamT stream,
+                                        const float* A,
+                                        int4* q_out,
+                                        float* d_out,
+                                        uint32_t M,
+                                        uint32_t K,
+                                        uint32_t planes) {
+    const uint32_t total_blk16 = static_cast<uint32_t>(static_cast<std::size_t>(M) * (K >> 4u));
+    const dim3 grd((total_blk16 + 7u) / 8u, 1u, 1u);
+    if (planes >= 2u) {
+        k_quantize_qs_i8_blk16<2u><<<grd, 128u, 0, stream>>>(A, q_out, d_out, total_blk16);
+    } else {
+        k_quantize_qs_i8_blk16<1u><<<grd, 128u, 0, stream>>>(A, q_out, d_out, total_blk16);
+    }
+}
+
+template <typename StreamT>
+inline bool launch_nvfp4_qs_i8_gemm(DType b_dtype,
+                                    StreamT stream,
+                                    GpuMmaKind mma_kind,
+                                    const int4* Aq,
+                                    const float* Ad,
+                                    const uint8_t* B,
+                                    float* C,
+                                    uint32_t M,
+                                    uint32_t N,
+                                    uint32_t K,
+                                    float alpha,
+                                    float beta,
+                                    uint32_t planes) {
+    if ((b_dtype != DType::NVFP4 && b_dtype != DType::NVFP4_SPLIT) || (K & 63u) != 0u) return false;
+    const bool is_split = (b_dtype == DType::NVFP4_SPLIT);
+    const bool dual = (planes >= 2u);
+#if defined(__HIPCC__)
+    if (mma_kind == GpuMmaKind::Rdna3Wmma || mma_kind == GpuMmaKind::Rdna4Wmma) {
+        const dim3 grd((N + 63u) / 64u, (M + 63u) / 64u, 1u);
+        if (!is_split) {
+            if (dual) k_nvfp4_rdna34_qs_i8_wmma<false, 2u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+            else      k_nvfp4_rdna34_qs_i8_wmma<false, 1u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+        } else {
+            if (dual) k_nvfp4_rdna34_qs_i8_wmma<true, 2u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+            else      k_nvfp4_rdna34_qs_i8_wmma<true, 1u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+        }
+        return true;
+    }
+#elif defined(__CUDACC__)
+    if (mma_kind == GpuMmaKind::CudaWmma) {
+        const dim3 grd((M + 63u) / 64u, (N + 63u) / 64u, 1u);
+        if (!is_split) {
+            if (dual) k_nvfp4_cuda_qs_i8_mma<false, 2u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+            else      k_nvfp4_cuda_qs_i8_mma<false, 1u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+        } else {
+            if (dual) k_nvfp4_cuda_qs_i8_mma<true, 2u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+            else      k_nvfp4_cuda_qs_i8_mma<true, 1u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+        }
+        return true;
+    }
+#endif
+    (void)mma_kind;
+    const dim3 grd((N + 31u) / 32u, (M + 31u) / 32u, 1u);
+    if (!is_split) {
+        if (dual) k_nvfp4_dp4a_qs_i8<false, 2u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+        else      k_nvfp4_dp4a_qs_i8<false, 1u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+    } else {
+        if (dual) k_nvfp4_dp4a_qs_i8<true, 2u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+        else      k_nvfp4_dp4a_qs_i8<true, 1u><<<grd, 256u, 0, stream>>>(Aq, Ad, B, C, M, N, K, alpha, beta);
+    }
+    return true;
+}
+
 } // namespace si::gpu

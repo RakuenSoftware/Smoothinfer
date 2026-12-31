@@ -134,7 +134,7 @@ QsBackendCaps CudaDevice::qs_caps() const noexcept {
     caps.has_fp4_mma = has_fp4_mma_;
     caps.has_sm120_e0m3 = has_fp4_mma_ && has_sm120_e0m3_runtime(dev_id_, cc_major_, cc_minor_);
     caps.supports_packed_int4_kv = true;
-    caps.supports_multiplane_gemm = has_fp4_tc_;
+    caps.supports_multiplane_gemm = (has_fp4_tc_ || has_tensor_cores_ || caps.has_dp4a);
     caps.max_act_planes = has_fp4_tc_ ? 3u : 2u;
     if (caps.has_sm120_e0m3) {
         caps.preferred_kv_arith = QsArithmetic::GpuSm120E0M3;

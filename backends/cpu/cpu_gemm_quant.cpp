@@ -637,10 +637,10 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
     }
 
     const uint32_t nb_q8 = p.K >> 5u;
-    const uint32_t qs_lv = qs_resolve_act_levels(qs_policy, p.M, p.qs_role, p.N, p.qs_act_levels);
+    const uint32_t qs_planes = qs_resolve_i8_planes(qs_policy, p.M, p.qs_role, p.N, p.qs_act_levels);
     const bool use_nvfp4_dual_15b =
         (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) &&
-        cpu_nvfp4_hi_prec_enabled() && (qs_lv >= 2u);
+        cpu_nvfp4_hi_prec_enabled() && (qs_planes >= 2u);
     const uint32_t eff_M = use_nvfp4_dual_15b ? (p.M * 2u) : p.M;
     thread_local std::vector<BlockQ8_1> a_q8_dual;
     const BlockQ8_1* a_q8_ptr = nullptr;
@@ -1730,11 +1730,11 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     const auto* g_bytes = static_cast<const uint8_t*>(w_gate);
     const auto* u_bytes = static_cast<const uint8_t*>(w_up);
 
-    const uint32_t qs_lv = qs_resolve_act_levels(qs_policy, M, QsGemmRole::FfnGateUp, FF);
+    const uint32_t qs_planes = qs_resolve_i8_planes(qs_policy, M, QsGemmRole::FfnGateUp, FF);
     const bool use_dual_15b =
         ((gate_dt == DType::NVFP4 || gate_dt == DType::NVFP4_SPLIT) ||
          (up_dt   == DType::NVFP4 || up_dt   == DType::NVFP4_SPLIT)) &&
-        cpu_nvfp4_hi_prec_enabled() && (qs_lv >= 2u);
+        cpu_nvfp4_hi_prec_enabled() && (qs_planes >= 2u);
 
     // Fused M=2..8 4x4 Q8_1 VNNI Gate+Up+SiLU/GeGLU (1 Q8_1 quantize, 1 barrier, zero intermediate DRAM traffic!).
     const bool allow_m_4x4 = (M >= 2u) && ((M <= 3u) || (features.simd == SimdLevel::Avx2Fma && M <= 8u));
@@ -2014,12 +2014,12 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     const std::size_t gk = KV_dim >> 2;
     const std::size_t total_g = gq + gk + gk;
 
-    const uint32_t qs_lv = qs_resolve_act_levels(qs_policy, M, QsGemmRole::Qkv, Q_dim);
+    const uint32_t qs_planes = qs_resolve_i8_planes(qs_policy, M, QsGemmRole::Qkv, Q_dim);
     const bool use_dual_15b =
         ((q_dt == DType::NVFP4 || q_dt == DType::NVFP4_SPLIT) ||
          (k_dt == DType::NVFP4 || k_dt == DType::NVFP4_SPLIT) ||
          (v_dt == DType::NVFP4 || v_dt == DType::NVFP4_SPLIT)) &&
-        cpu_nvfp4_hi_prec_enabled() && (qs_lv >= 2u);
+        cpu_nvfp4_hi_prec_enabled() && (qs_planes >= 2u);
 
     // Fused M=2..8 4x4 Q8_1 VNNI QKV (1 Q8_1 quantize, 1 barrier instead of 3!).
     const bool allow_m_4x4 = (M >= 2u) && ((M <= 3u) || (features.simd == SimdLevel::Avx2Fma && M <= 8u));

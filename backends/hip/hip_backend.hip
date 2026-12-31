@@ -316,7 +316,7 @@ public:
                             info_.arch == "gfx942" || info_.arch == "gfx950");
         caps.has_fp4_mma = (info_.arch == "gfx950");
         caps.supports_packed_int4_kv = true;
-        caps.supports_multiplane_gemm = false;
+        caps.supports_multiplane_gemm = (caps.has_int8_mma || caps.has_dp4a);
         caps.max_act_planes = 2u;
         if (caps.has_int8_mma) {
             caps.preferred_kv_arith = QsArithmetic::GpuInt8Mma;
@@ -1890,6 +1890,53 @@ public:
         }
         const void* a_ptr = a.native_handle();
         const void* c_ptr = c.native_handle();
+        if ((p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) &&
+            p.trans_b && (p.K & 63u) == 0u && p.M >= 16u &&
+            p.ldc == 0u && p.c_col_offset == 0u &&
+            (qs_policy_.tier != QsTier::Off || p.qs_act_levels > 0u || mma_kind_ == si::gpu::GpuMmaKind::None)) {
+            hipStream_t hs_qs = static_cast<HipStream&>(s_arg).handle();
+            const uint32_t planes = qs_resolve_i8_planes(qs_policy_, p.M, p.qs_role, p.N, p.qs_act_levels);
+            const std::size_t total_blk16 = static_cast<std::size_t>(p.M) * (p.K >> 4u);
+            const std::size_t q_bytes = static_cast<std::size_t>(planes) * total_blk16 * sizeof(int4);
+            const std::size_t d_bytes = static_cast<std::size_t>(planes) * total_blk16 * sizeof(float);
+            if (!qs_a_i8_q_ || qs_a_i8_q_->size_bytes() < q_bytes) {
+                auto qb = allocate(q_bytes, MemDomain::DeviceLocal);
+                if (!qb) return qb.status();
+                qs_a_i8_q_ = std::move(*qb);
+                qs_a_i8_src_ = nullptr;
+            }
+            if (!qs_a_i8_d_ || qs_a_i8_d_->size_bytes() < d_bytes) {
+                auto db = allocate(d_bytes, MemDomain::DeviceLocal);
+                if (!db) return db.status();
+                qs_a_i8_d_ = std::move(*db);
+                qs_a_i8_src_ = nullptr;
+            }
+            const bool cache_hit = p.reuse_a_preq && qs_a_i8_src_ == a_ptr &&
+                                   qs_a_i8_m_ == p.M && qs_a_i8_k_ == p.K &&
+                                   qs_a_i8_planes_ == planes && c_ptr != a_ptr;
+            auto* aq = static_cast<int4*>(qs_a_i8_q_->native_handle());
+            auto* ad = static_cast<float*>(qs_a_i8_d_->native_handle());
+            if (!cache_hit) {
+                si::gpu::launch_quantize_qs_i8_blk16(
+                    hs_qs, static_cast<const float*>(a_ptr), aq, ad, p.M, p.K, planes);
+                if (c_ptr != a_ptr) {
+                    qs_a_i8_src_ = a_ptr;
+                    qs_a_i8_m_ = p.M;
+                    qs_a_i8_k_ = p.K;
+                    qs_a_i8_planes_ = planes;
+                } else {
+                    qs_a_i8_src_ = nullptr;
+                }
+            }
+            preq_invalidate(c_ptr);
+            if (si::gpu::launch_nvfp4_qs_i8_gemm(
+                    p.b_dtype, hs_qs, mma_kind_, aq, ad,
+                    static_cast<const uint8_t*>(b.native_handle()),
+                    static_cast<float*>(c.native_handle()),
+                    p.M, p.N, p.K, p.alpha, p.beta, planes)) {
+                return check_launch();
+            }
+        }
         RadGgmlQ8_1* q8_ptr = nullptr;
         uint8_t preq_kind = 0u;
         std::size_t need_b = 0u;
@@ -5463,6 +5510,12 @@ private:
     W8A8ActMode w8a8_a_mode_ = W8A8ActMode::None;
     uint32_t w8a8_a_policy_ = 0u;
     uint32_t w8a8_a_sbits_ = 0u;
+    BufferPtr qs_a_i8_q_;
+    BufferPtr qs_a_i8_d_;
+    const void* qs_a_i8_src_ = nullptr;
+    uint32_t qs_a_i8_m_ = 0u;
+    uint32_t qs_a_i8_k_ = 0u;
+    uint32_t qs_a_i8_planes_ = 0u;
 
     void preq_invalidate(const void* p) noexcept {
         if (!p) return;
@@ -5470,10 +5523,12 @@ private:
             if (s.a == p) s.kind = 0u;
         }
         if (w8a8_a_src_ == p) w8a8_a_src_ = nullptr;
+        if (qs_a_i8_src_ == p) qs_a_i8_src_ = nullptr;
     }
     void preq_invalidate_all() noexcept {
         for (auto& s : preq_) s.kind = 0u;
         w8a8_a_src_ = nullptr;
+        qs_a_i8_src_ = nullptr;
     }
     PreqSlot* preq_find(const void* a, uint32_t m, uint32_t k, uint8_t kind) noexcept {
         if (!a || kind == 0u) return nullptr;

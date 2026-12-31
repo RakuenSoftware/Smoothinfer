@@ -524,13 +524,17 @@ public:
         caps.has_fp16_mma = has_xmx;
         caps.has_int8_mma = has_xmx;
         caps.supports_packed_int4_kv = true;
-        caps.supports_multiplane_gemm = false;
+        caps.supports_multiplane_gemm = true;
         caps.max_act_planes = 2u;
         caps.preferred_kv_arith = QsArithmetic::GpuDp4a;
         caps.preferred_gemm_arith = has_xmx ? QsArithmetic::GpuInt8Mma : QsArithmetic::GpuDp4a;
         return caps;
     }
     void set_qs_policy(const QsPolicy& policy) noexcept override {
+        if (qs_policy_.policy_id != policy.policy_id ||
+            qs_policy_.act_levels != policy.act_levels) {
+            qs_a_i8_src_ = nullptr;
+        }
         qs_policy_ = policy;
     }
 
@@ -1423,6 +1427,157 @@ public:
         auto* cp = static_cast<float*>(c.native_handle());
         const uint32_t M = p.M, N = p.N, K = p.K;
         const float alpha = p.alpha, beta = p.beta;
+
+        // Generalized Core QS Multi-Plane Native Integer NVFP4/NVFP4_SPLIT SYCL path (W4A8_I8 / W4A15_I8).
+        if ((p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) &&
+            p.trans_b && (K & 63u) == 0u && M >= 16u &&
+            p.ldc == 0u && p.c_col_offset == 0u &&
+            (qs_policy_.tier != QsTier::Off || p.qs_act_levels > 0u)) {
+            const uint32_t planes = qs_resolve_i8_planes(qs_policy_, M, p.qs_role, N, p.qs_act_levels);
+            const uint32_t nb16 = K >> 4u;
+            const std::size_t total_blk16 = static_cast<std::size_t>(M) * nb16;
+            const std::size_t q_bytes = static_cast<std::size_t>(planes) * total_blk16 * 16u;
+            const std::size_t d_bytes = static_cast<std::size_t>(planes) * total_blk16 * sizeof(float);
+            if (!qs_a_i8_q_ || qs_a_i8_q_->size_bytes() < q_bytes) {
+                auto qb = allocate(q_bytes, MemDomain::DeviceLocal);
+                if (!qb) return qb.status();
+                qs_a_i8_q_ = std::move(*qb);
+                qs_a_i8_src_ = nullptr;
+            }
+            if (!qs_a_i8_d_ || qs_a_i8_d_->size_bytes() < d_bytes) {
+                auto db = allocate(d_bytes, MemDomain::DeviceLocal);
+                if (!db) return db.status();
+                qs_a_i8_d_ = std::move(*db);
+                qs_a_i8_src_ = nullptr;
+            }
+            const bool cache_hit = p.reuse_a_preq && qs_a_i8_src_ == ap &&
+                                   qs_a_i8_m_ == M && qs_a_i8_k_ == K &&
+                                   qs_a_i8_planes_ == planes &&
+                                   static_cast<const void*>(cp) != static_cast<const void*>(ap);
+            auto* aq = static_cast<int8_t*>(qs_a_i8_q_->native_handle());
+            auto* ad = static_cast<float*>(qs_a_i8_d_->native_handle());
+            if (!cache_hit) {
+                q_.parallel_for(sycl::range<1>(total_blk16), [=](sycl::id<1> idx) {
+                    const std::size_t blk = idx[0];
+                    const float* x = ap + blk * 16u;
+                    float am0 = 0.0f;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const float av = sycl::fabs(x[j]);
+                        if (av > am0) am0 = av;
+                    }
+                    const float d0 = am0 * (1.0f / 127.0f);
+                    const float inv0 = (am0 > 0.0f) ? (127.0f / am0) : 0.0f;
+                    int8_t* q0 = aq + blk * 16u;
+                    float res[16];
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        int qv = static_cast<int>(sycl::rint(x[j] * inv0));
+                        if (qv > 127) qv = 127;
+                        else if (qv < -127) qv = -127;
+                        q0[j] = static_cast<int8_t>(qv);
+                        res[j] = x[j] - static_cast<float>(qv) * d0;
+                    }
+                    ad[blk] = d0;
+                    if (planes >= 2u) {
+                        float am1 = 0.0f;
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const float av = sycl::fabs(res[j]);
+                            if (av > am1) am1 = av;
+                        }
+                        const float d1 = am1 * (1.0f / 127.0f);
+                        const float inv1 = (am1 > 0.0f) ? (127.0f / am1) : 0.0f;
+                        int8_t* q1 = aq + (total_blk16 + blk) * 16u;
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            int qv = static_cast<int>(sycl::rint(res[j] * inv1));
+                            if (qv > 127) qv = 127;
+                            else if (qv < -127) qv = -127;
+                            q1[j] = static_cast<int8_t>(qv);
+                        }
+                        ad[total_blk16 + blk] = d1;
+                    }
+                });
+                if (static_cast<const void*>(cp) != static_cast<const void*>(ap)) {
+                    qs_a_i8_src_ = ap;
+                    qs_a_i8_m_ = M;
+                    qs_a_i8_k_ = K;
+                    qs_a_i8_planes_ = planes;
+                } else {
+                    qs_a_i8_src_ = nullptr;
+                }
+            }
+            if (static_cast<const void*>(cp) == qs_a_i8_src_) qs_a_i8_src_ = nullptr;
+            const bool is_split = (p.b_dtype == DType::NVFP4_SPLIT);
+            constexpr uint32_t kWg = 64u;
+            constexpr uint32_t kRowsPass = 4u;
+            const uint32_t m_passes = (M + kRowsPass - 1u) / kRowsPass;
+            const uint32_t nb64 = K >> 6u;
+            const uint32_t nib_cols = K >> 1u;
+            const std::size_t split_rb = static_cast<std::size_t>(nib_cols) + nb16;
+            q_.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(m_passes) * N, kWg),
+                                  sycl::range<2>(1, kWg)),
+                [=](sycl::nd_item<2> item) {
+                    const uint32_t grp_id = static_cast<uint32_t>(item.get_group(0));
+                    const uint32_t lid = static_cast<uint32_t>(item.get_local_id(1));
+                    const uint32_t col = grp_id % N;
+                    const uint32_t m0 = (grp_id / N) * kRowsPass;
+                    const uint32_t mp = (M - m0 < kRowsPass) ? (M - m0) : kRowsPass;
+                    auto nib_to_i8_x2 = [](uint32_t nib) noexcept -> int32_t {
+                        const int32_t mag = static_cast<int32_t>((0xC8643210u >> ((nib & 7u) * 4u)) & 0x0Fu);
+                        return (nib & 8u) ? -mag : mag;
+                    };
+                    float acc[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint32_t blk16 = lid; blk16 < nb16; blk16 += kWg) {
+                        int32_t w_i8[16];
+                        float w_sc = 0.0f;
+                        if (!is_split) {
+                            const uint32_t blk64 = blk16 >> 2u;
+                            const uint32_t sb = blk16 & 3u;
+                            const auto* pblk = reinterpret_cast<const uint32_t*>(bp) +
+                                               (static_cast<std::size_t>(col) * nb64 + blk64) * 10u;
+                            float d_blk = 0.0f;
+                            std::memcpy(&d_blk, &pblk[0], sizeof(d_blk));
+                            w_sc = 0.5f * d_blk * fp8_e4m3_to_f32(static_cast<uint8_t>((pblk[1] >> (sb * 8u)) & 0x7Fu));
+                            const uint32_t w0 = pblk[2u + (sb << 1u) + 0u];
+                            const uint32_t w1 = pblk[2u + (sb << 1u) + 1u];
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                w_i8[j]      = nib_to_i8_x2((w0 >> (j * 4u)) & 0x0Fu);
+                                w_i8[8u + j] = nib_to_i8_x2((w1 >> (j * 4u)) & 0x0Fu);
+                            }
+                        } else {
+                            const uint8_t* br = bp + static_cast<std::size_t>(col) * split_rb;
+                            w_sc = 0.5f * fp8_e4m3_to_f32(br[nib_cols + blk16] & 0x7Fu);
+                            const uint8_t* np = br + static_cast<std::size_t>(blk16) * 8u;
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                const uint8_t pk = np[j];
+                                w_i8[2u * j + 0u] = nib_to_i8_x2(pk & 0x0Fu);
+                                w_i8[2u * j + 1u] = nib_to_i8_x2(pk >> 4u);
+                            }
+                        }
+                        for (uint32_t r = 0u; r < mp; ++r) {
+                            const std::size_t a_blk = static_cast<std::size_t>(m0 + r) * nb16 + blk16;
+                            const int8_t* q0 = aq + a_blk * 16u;
+                            int32_t dp0 = 0;
+                            for (uint32_t j = 0u; j < 16u; ++j) dp0 += static_cast<int32_t>(q0[j]) * w_i8[j];
+                            acc[r] += (w_sc * ad[a_blk]) * static_cast<float>(dp0);
+                            if (planes >= 2u) {
+                                const int8_t* q1 = aq + (total_blk16 + a_blk) * 16u;
+                                int32_t dp1 = 0;
+                                for (uint32_t j = 0u; j < 16u; ++j) dp1 += static_cast<int32_t>(q1[j]) * w_i8[j];
+                                acc[r] += (w_sc * ad[total_blk16 + a_blk]) * static_cast<float>(dp1);
+                            }
+                        }
+                    }
+                    auto grp = item.get_group();
+                    for (uint32_t r = 0u; r < mp; ++r) {
+                        const float tot = sycl::reduce_over_group(grp, acc[r], sycl::plus<float>{});
+                        if (lid == 0u) {
+                            const std::size_t oi = static_cast<std::size_t>(m0 + r) * N + col;
+                            cp[oi] = (beta == 0.0f) ? (alpha * tot) : (alpha * tot + beta * cp[oi]);
+                        }
+                    }
+                });
+            return Status::ok();
+        }
 
         // Native SmoothQuant W8A8 SYCL path: direct S8 x S8 -> S32 accumulation with F32[N] row scales.
         if (p.b_dtype == DType::I8 && p.w8a8_act_mode != W8A8ActMode::None) {
@@ -2939,6 +3094,12 @@ private:
     W8A8ActMode w8a8_a_mode_ = W8A8ActMode::None;
     uint32_t w8a8_a_policy_ = 0u;
     uint32_t w8a8_a_sbits_ = 0u;
+    BufferPtr qs_a_i8_q_;
+    BufferPtr qs_a_i8_d_;
+    const void* qs_a_i8_src_ = nullptr;
+    uint32_t qs_a_i8_m_ = 0u;
+    uint32_t qs_a_i8_k_ = 0u;
+    uint32_t qs_a_i8_planes_ = 0u;
 };
 
 Device& XpuBuffer::device() const noexcept { return dev_; }

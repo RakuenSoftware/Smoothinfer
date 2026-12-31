@@ -342,6 +342,18 @@ inline uint32_t qs_resolve_max_act_levels(const QsPolicy& policy) noexcept {
     return 3u;
 }
 
+// Map canonical QS activation levels (1..3) to signed INT8 plane count (1 or 2)
+// for native INT8 MMA / WMMA / DP4A / VNNI multi-plane GEMM backends:
+//   - lv <= 2 (QS1, QS2, Auto Qkv/GateUp prefill M>32): 1 INT8 plane (W4A8_I8, ~8-bit)
+//   - lv >= 3 (QS3, QS4, Auto FfnDown/OProj/LmHead/M<=32, Default): 2 INT8 planes (W4A15_I8, ~15-bit)
+inline uint32_t qs_resolve_i8_planes(const QsPolicy& policy,
+                                     uint32_t M,
+                                     QsGemmRole role = QsGemmRole::General,
+                                     uint32_t N = 0u,
+                                     uint8_t explicit_levels = 0u) noexcept {
+    return (qs_resolve_act_levels(policy, M, role, N, explicit_levels) >= 3u) ? 2u : 1u;
+}
+
 inline QsResolvedPlan qs_resolve_plan(const QsPolicy& policy, const QsBackendCaps& caps) noexcept {
     QsResolvedPlan plan{};
     plan.requested_tier = policy.tier;
