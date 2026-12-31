@@ -107,8 +107,8 @@ void main() {
     uint wg_min_kv = (pc.sliding_window > 0u && (pc.causal != 0u ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv) > pc.sliding_window)
                          ? ((pc.causal != 0u ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv) - pc.sliding_window) : 0u;
 
-    uint k_dt = (pc.kv_dtype == 10u) ? 1u : pc.kv_dtype;
-    uint v_dt = (pc.kv_dtype == 9u || pc.kv_dtype == 10u) ? 5u : pc.kv_dtype;
+    uint k_dt = kv_k_dt(pc.kv_dtype);
+    uint v_dt = kv_v_dt(pc.kv_dtype);
     uint h_words_k = (SPEC_KV_F32 != 0u) ? pc.head_dim : kv_head_words(k_dt, pc.head_dim);
     uint h_words_v = (SPEC_KV_F32 != 0u) ? pc.head_dim : kv_head_words(v_dt, pc.head_dim);
     float m_run = -3.402823466e+38;

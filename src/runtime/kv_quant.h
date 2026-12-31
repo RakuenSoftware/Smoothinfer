@@ -32,6 +32,27 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
         out = KVDType::F16_NVFP4;
         return true;
     }
+    if (s == "q8-nvint4" || s == "q8_nvint4" || s == "Q8_NVINT4" || s == "Q8-NVINT4" ||
+        s == "q8-nvint4-2p" || s == "q8_nvint4_2p" || s == "q8-e0m3" || s == "q8_e0m3") {
+        out = KVDType::Q8_NVINT4_2P;
+        return true;
+    }
+    if (s == "f16-nvint4" || s == "f16_nvint4" || s == "F16_NVINT4" || s == "F16-NVINT4" ||
+        s == "fp16-nvint4" || s == "fp16_nvint4" || s == "f16-nvint4-2p" || s == "f16_nvint4_2p" ||
+        s == "f16-e0m3" || s == "f16_e0m3") {
+        out = KVDType::F16_NVINT4_2P;
+        return true;
+    }
+    if (s == "q8-nvint4-j2p" || s == "q8_nvint4_j2p" || s == "Q8_NVINT4_J2P" || s == "Q8-NVINT4-J2P" ||
+        s == "q8-e0m3-j2p" || s == "q8_e0m3_j2p") {
+        out = KVDType::Q8_NVINT4_J2P;
+        return true;
+    }
+    if (s == "f16-nvint4-j2p" || s == "f16_nvint4_j2p" || s == "F16_NVINT4_J2P" || s == "F16-NVINT4-J2P" ||
+        s == "fp16-nvint4-j2p" || s == "fp16_nvint4_j2p" || s == "f16-e0m3-j2p" || s == "f16_e0m3_j2p") {
+        out = KVDType::F16_NVINT4_J2P;
+        return true;
+    }
     return false;
 }
 
@@ -59,6 +80,8 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
 // 16-element block and selects the lower block MSE at zero extra storage bits.
 void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                                uint32_t n_heads, uint32_t head_dim) noexcept;
+void kv_encode_nvfp4_heads_plain(const float* src, uint8_t* dst,
+                                 uint32_t n_heads, uint32_t head_dim) noexcept;
 
 // Independent K/V encoders & decoders (support mixed KVDType::Q8_NVFP4 where K=I8, V=NVFP4+X05).
 void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,

@@ -549,18 +549,21 @@ private:
         nvfp4_a_m_ = 0u;
         nvfp4_a_k_ = 0u;
         nvfp4_a_swizzled_ = true;
+        nvfp4_a_levels_ = 0u;
     }
-    void nvfp4_a_commit(const Buffer& a, uint32_t M, uint32_t K, bool swizzled = true) noexcept {
+    void nvfp4_a_commit(const Buffer& a, uint32_t M, uint32_t K, bool swizzled = true, uint32_t levels = 0u) noexcept {
         nvfp4_a_src_ = a.native_handle();
         nvfp4_a_m_ = M;
         nvfp4_a_k_ = K;
         nvfp4_a_swizzled_ = swizzled;
+        nvfp4_a_levels_ = levels;
     }
-    bool nvfp4_a_match(const Buffer& a, uint32_t M, uint32_t K, bool swizzled = true) const noexcept {
+    bool nvfp4_a_match(const Buffer& a, uint32_t M, uint32_t K, bool swizzled = true, uint32_t levels = 0u) const noexcept {
         return nvfp4_a_ && nvfp4_a_sf_ && nvfp4_a_src_ &&
                nvfp4_a_src_ == a.native_handle() &&
                nvfp4_a_m_ == M && nvfp4_a_k_ == K &&
-               nvfp4_a_swizzled_ == swizzled;
+               nvfp4_a_swizzled_ == swizzled &&
+               (levels == 0u || nvfp4_a_levels_ == levels);
     }
     void q8_preq_invalidate_all() noexcept {
         q8_preq_src_ = nullptr;
@@ -695,6 +698,7 @@ private:
     uint32_t nvfp4_a_m_ = 0u;
     uint32_t nvfp4_a_k_ = 0u;
     bool nvfp4_a_swizzled_ = true;
+    uint32_t nvfp4_a_levels_ = 0u;
     bool has_nvfp4_planar_weights_ = false;
     BufferPtr nvfp4_b_;
     BufferPtr nvfp4_b_sf_;
@@ -763,7 +767,8 @@ private:
                             const void* a_mat, const void* a_sc_ptr,
                             const void* b_mat, const void* b_sc_ptr,
                             void* c_ptr, float alpha_v, float beta_v,
-                            bool need_pad, std::size_t ws_bytes, uint32_t act_levels = 0u);
+                            bool need_pad, std::size_t ws_bytes, uint32_t act_levels = 0u,
+                            bool act_prescaled = true);
 #endif
     static inline void prewarm_cuda_kernel(const void* fn) noexcept {
         cudaFuncAttributes attr{};

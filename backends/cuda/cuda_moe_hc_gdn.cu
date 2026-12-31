@@ -8,6 +8,11 @@ inline bool nvfp4_moe_disabled() noexcept {
     static const bool dis = env_flag_enabled("SI_DISABLE_NVFP4_MOE");
     return dis;
 }
+
+inline bool nvfp4_allow_lossy_ggml_moe() noexcept {
+    static const bool allow = env_flag_enabled("SI_CUDA_ALLOW_LOSSY_GGML_NVFP4");
+    return allow;
+}
 inline bool small_dedup_moe_enabled() noexcept {
     static const bool en = !env_flag_enabled("SI_DISABLE_SMALL_DEDUP_MOE");
     return en;
@@ -188,7 +193,14 @@ bool CudaDevice::try_hc_read_fused_nvfp4_prefill(Stream& s, Buffer& h,
                                                  Status& out_st) {
     // Ultra-fast FP16 intermediate HC path for Blackwell prefill (M >= 64):
     // Cuts HC DRAM traffic & VRAM footprint in HALF (16 MB vs 32 MB at M=1024)!
+    static const bool hc_w4a4_ok = []() {
+        const char* v = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const bool hc_native_fp4 = (p.down_inj_dtype == DType::NVFP4 || p.down_inj_dtype == DType::NVFP4_SPLIT) &&
+                               (p.up_dtype == DType::NVFP4 || p.up_dtype == DType::NVFP4_SPLIT);
     if (nvfp4_lt_disabled() || !cublaslt_ || !has_fp4_tc_ || capturing_graph_ ||
+        !((hc_native_fp4 && hc_w4a4_ok) || nvfp4_allow_lossy_ggml_moe()) ||
         p.tokens < 64u || (hn & 63u) != 0u || (p.low_rank & 63u) != 0u || (p.hidden_dim & 15u) != 0u) {
         return false;
     }
@@ -1104,7 +1116,8 @@ Status CudaDevice::run_moe_grouped(const Buffer& x, const Buffer& gate_exps, con
     }
 
     const bool use_fp4_moe = has_fp4_mma_ && !nvfp4_moe_disabled() && (p.M >= 32u) &&
-                             ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u);
+                             ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
+                             (p.non_gated || nvfp4_allow_lossy_ggml_moe());
 
     bool fused_act_fp4 = false;
     uint32_t* fused_a_fp4_ptr = nullptr;
@@ -1555,7 +1568,7 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
         has_fp4_mma_ && !nvfp4_moe_disabled() && !want_shexp && (p.M >= 32u) &&
         (p.num_experts <= max_grouped_e) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
         (p.non_gated ? (p.up_dtype == DType::MXFP4 && (p.FF & 127u) == 0u)
-                     : (p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
+                     : (nvfp4_allow_lossy_ggml_moe() && p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
                         p.gate_dtype != DType::MXFP4 && p.gate_dtype != DType::NVFP4 &&
                         si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
                         p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4 &&

@@ -3530,7 +3530,12 @@ int main() {
                 if (st_multi.is_ok()) {
                     if (!cuda->copy_from_device(gg.data(), **gb, 0, gg.size() * 4u) ||
                         !cuda->copy_from_device(gu.data(), **ub, 0, gu.size() * 4u)) return 1;
-                    if (rel_l2(rg, gg) > tol_act || rel_l2(ru, gu) > tol_act || rel_l2(gg1, gg) > 1e-5f) {
+                    const char* lv_env_m = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+                    const bool is_auto_m = lv_env_m && (lv_env_m[0] == 'a' || lv_env_m[0] == 'A' || (lv_env_m[0] == '0' && lv_env_m[1] == '\0'));
+                    // Under QS-Auto at M>32, op_gemm (General) uses L=3 while op_gemm_multi (NormInput) uses L=2 (~0.0075 rel_l2).
+                    const float multi_vs_single_tol = (is_auto_m && M > 32u) ? 0.02f : 1e-5f;
+                    const float multi_ref_tol = (is_auto_m && M > 32u) ? 0.02f : tol_act;
+                    if (rel_l2(rg, gg) > multi_ref_tol || rel_l2(ru, gu) > multi_ref_tol || rel_l2(gg1, gg) > multi_vs_single_tol) {
                         std::cerr << "[FAIL] cuda planar NVFP4 op_gemm_multi M=" << M
                                   << " rel_g=" << rel_l2(rg, gg) << " rel_u=" << rel_l2(ru, gu)
                                   << " g_vs_single=" << rel_l2(gg1, gg) << "\n";
@@ -3891,8 +3896,9 @@ int main() {
                     const auto ref_ffn = cpu_gemm_ref(ref_act, wd_f, M_t, H_t, FF_t, 0.9f);
                     const float ffn_rl = rel_l2(ref_ffn, got_ffn);
                     const char* lv_env2 = std::getenv("SI_CUDA_NVFP4_GEMM_LEVELS");
+                    const bool is_auto2 = lv_env2 && (lv_env2[0] == 'a' || lv_env2[0] == 'A' || (lv_env2[0] == '0' && lv_env2[1] == '\0'));
                     const float ffn_tol = (lv_env2 && lv_env2[0] == '1') ? 0.22f
-                                        : (lv_env2 && lv_env2[0] == '2') ? 0.035f : 0.01f;
+                                        : ((lv_env2 && lv_env2[0] == '2') || (is_auto2 && M_t > 32u)) ? 0.035f : 0.01f;
                     if (ffn_rl > ffn_tol) {
                         std::cerr << "[FAIL] op_fused_ffn_nvfp4 gelu=" << gelu << " rel_l2=" << ffn_rl << "\n";
                         return 1;

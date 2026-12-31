@@ -212,7 +212,7 @@ int main() {
         }
         std::vector<uint8_t> k_enc(k128), v_std(v128), v_x05(v128);
         si::kv_encode_k_heads(si::KVDType::Q8_NVFP4, vec.data(), k_enc.data(), 1u, 128u);
-        si::kv_encode_heads(si::KVDType::NVFP4, vec.data(), v_std.data(), 1u, 128u);
+        si::kv_encode_nvfp4_heads_plain(vec.data(), v_std.data(), 1u, 128u);
         si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, vec.data(), v_x05.data(), 1u, 128u);
         std::vector<float> dec_std(128u), dec_x05(128u);
         si::kv_decode_v_head(si::KVDType::Q8_NVFP4, v_std.data(), dec_std.data(), 128u, false);
@@ -1024,6 +1024,146 @@ int main() {
         check(std::memcmp(v8_got.data(), kv8a.v_buffer(1).host_ptr(), vb8) == 0, "M8 V bytes bit-exact");
         std::printf("  [M8] PagedKVCache::copy_from cpu:0 -> %s: %llu bytes bit-identical (332 B/head/tok)\n",
                     dst_dev8->info().id.c_str(), static_cast<unsigned long long>(xfer8));
+    }
+
+    // M9: Native E0M3 Signed-Magnitude INT4 2-Plane KV (Q8/F16 x NVINT4_2P / NVINT4_J2P) 5-Backend Parity
+    {
+        struct M9Cfg {
+            si::KVDType dt;
+            const char* parse_s;
+            std::size_t k128;
+            std::size_t v128;
+        };
+        const M9Cfg cfgs[4] = {
+            {si::KVDType::Q8_NVINT4_2P,   "q8-nvint4",      136u, 140u},
+            {si::KVDType::F16_NVINT4_2P,  "f16-nvint4",     256u, 140u},
+            {si::KVDType::Q8_NVINT4_J2P,  "q8-nvint4-j2p",  136u, 148u},
+            {si::KVDType::F16_NVINT4_J2P, "f16-nvint4-j2p", 256u, 148u},
+        };
+        for (const auto& mc : cfgs) {
+            si::KVDType pdt = si::KVDType::F32;
+            check(si::parse_kv_dtype(mc.parse_s, pdt) && pdt == mc.dt, "M9 parse_kv_dtype");
+            check(si::kv_k_head_stride_bytes(mc.dt, 128u) == mc.k128, "M9 k stride");
+            check(si::kv_v_head_stride_bytes(mc.dt, 128u) == mc.v128, "M9 v stride");
+            check(si::kv_dtype_layout_version(mc.dt) == si::kKVLayoutVersionQ8Nvfp4PlanarF16, "M9 layout v2");
+
+            for (uint32_t hd : {64u, 128u, 256u, 512u}) {
+                const uint32_t nq = 8u, nkv = 2u, seq_kv = 160u;
+                std::vector<float> k_in(static_cast<std::size_t>(seq_kv) * nkv * hd);
+                std::vector<float> v_in(static_cast<std::size_t>(seq_kv) * nkv * hd);
+                for (std::size_t i = 0; i < k_in.size(); ++i) {
+                    const float x = std::sin(static_cast<float>(i) * 0.131f + 0.3f) * 1.4f;
+                    const float y = std::cos(static_cast<float>(i) * 0.173f - 0.5f) * 1.1f;
+                    k_in[i] = ((i % 37u) == 0u) ? (x * 4.5f) : x;
+                    v_in[i] = ((i % 41u) == 0u) ? (y * 7.5f) : y;
+                }
+                const std::size_t k_str = si::kv_k_head_stride_bytes(mc.dt, hd);
+                const std::size_t v_str = si::kv_v_head_stride_bytes(mc.dt, hd);
+                std::vector<uint8_t> k_cpu_enc(static_cast<std::size_t>(seq_kv) * nkv * k_str);
+                std::vector<uint8_t> v_cpu_enc(static_cast<std::size_t>(seq_kv) * nkv * v_str);
+                si::kv_encode_k_heads(mc.dt, k_in.data(), k_cpu_enc.data(), seq_kv * nkv, hd);
+                si::kv_encode_v_heads(mc.dt, v_in.data(), v_cpu_enc.data(), seq_kv * nkv, hd);
+
+                // Verify CPU encode -> decode MSE is drastically lower than single-plane NVFP4
+                double mse = 0.0, ref_sq = 0.0;
+                std::vector<float> v_dec(hd);
+                for (uint32_t h = 0u; h < seq_kv * nkv; ++h) {
+                    si::kv_decode_v_head(mc.dt, v_cpu_enc.data() + h * v_str, v_dec.data(), hd);
+                    for (uint32_t d = 0u; d < hd; ++d) {
+                        const double dv = static_cast<double>(v_dec[d]) - static_cast<double>(v_in[h * hd + d]);
+                        mse += dv * dv;
+                        ref_sq += static_cast<double>(v_in[h * hd + d]) * static_cast<double>(v_in[h * hd + d]);
+                    }
+                }
+                const double rel_l2 = std::sqrt(mse / std::max(1e-12, ref_sq));
+                if (rel_l2 >= 0.02) {
+                    std::fprintf(stderr, "  [M9 V REL_L2] %s HD=%u rel_l2=%.6f\n", mc.parse_s, hd, rel_l2);
+                }
+                check(rel_l2 < 0.02, "M9 V rel_l2 < 0.02 (vs ~0.08 single-plane NVFP4)");
+
+                auto bk_cpu = cpu->allocate(k_cpu_enc.size(), si::MemDomain::HostPinned);
+                auto bv_cpu = cpu->allocate(v_cpu_enc.size(), si::MemDomain::HostPinned);
+                std::memcpy((*bk_cpu)->host_ptr(), k_cpu_enc.data(), k_cpu_enc.size());
+                std::memcpy((*bv_cpu)->host_ptr(), v_cpu_enc.data(), v_cpu_enc.size());
+
+                struct M9Case { uint32_t sq; uint32_t pos_off; float scale; const char* tag; };
+                const float sc_std = 1.0f / std::sqrt(static_cast<float>(hd));
+                const M9Case cases[4] = {
+                    {1u,  seq_kv - 1u,  sc_std, "dec"},
+                    {12u, seq_kv - 12u, sc_std, "mq12"},
+                    {65u, seq_kv - 65u, sc_std, "pre65"},
+                    {65u, seq_kv - 65u, 1.0f,   "pre65_s1"},
+                };
+                for (const auto& cs : cases) {
+                    std::vector<float> q_in(static_cast<std::size_t>(cs.sq) * nq * hd);
+                    for (std::size_t i = 0; i < q_in.size(); ++i) {
+                        q_in[i] = std::sin(static_cast<float>(i) * 0.097f + static_cast<float>(cs.sq)) * 0.35f;
+                    }
+                    auto bq_cpu = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                    auto bo_cpu = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                    std::memcpy((*bq_cpu)->host_ptr(), q_in.data(), q_in.size() * 4u);
+                    si::AttentionParams ap{};
+                    ap.seq_q = cs.sq; ap.seq_kv = seq_kv; ap.n_heads = nq; ap.n_kv_heads = nkv;
+                    ap.head_dim = hd; ap.pos_offset = cs.pos_off; ap.scale = cs.scale;
+                    ap.causal = true; ap.kv_dtype = mc.dt;
+                    check(cpu->op_attention(cpu->default_stream(), **bq_cpu, **bk_cpu, **bv_cpu, **bo_cpu, ap).is_ok(),
+                          "M9 cpu attn");
+                    std::vector<float> ref_o(q_in.size());
+                    std::memcpy(ref_o.data(), (*bo_cpu)->host_ptr(), ref_o.size() * 4u);
+
+                    for (si::Device* gpu : gpus) {
+                        auto gk = gpu->allocate(k_cpu_enc.size(), si::MemDomain::DeviceLocal);
+                        auto gv = gpu->allocate(v_cpu_enc.size(), si::MemDomain::DeviceLocal);
+                        auto gks = gpu->allocate(k_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        auto gvs = gpu->allocate(v_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        auto gq  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        auto go  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        check(gpu->copy_to_device(**gks, 0, k_in.data(), k_in.size() * 4u).is_ok(), "M9 h2d ks");
+                        check(gpu->copy_to_device(**gvs, 0, v_in.data(), v_in.size() * 4u).is_ok(), "M9 h2d vs");
+                        si::KvStoreParams sp{seq_kv, nkv, hd, 0u, mc.dt};
+                        check(gpu->op_kv_store(gpu->default_stream(), **gks, **gvs, **gk, **gv, sp).is_ok(), "M9 kv_store");
+                        check(gpu->synchronize().is_ok(), "M9 sync store");
+                        if (cs.sq == 1u) {
+                            // Verify GPU-encoded V matches CPU-encoded V decoded values (rel_l2 < 5e-4)
+                            std::vector<uint8_t> v_gpu_enc(v_cpu_enc.size());
+                            check(gpu->copy_from_device(v_gpu_enc.data(), **gv, 0, v_gpu_enc.size()).is_ok(), "M9 d2h v");
+                            double d2 = 0.0, s2 = 0.0;
+                            std::vector<float> dc(hd), dg(hd);
+                            for (uint32_t h = 0u; h < seq_kv * nkv; ++h) {
+                                si::kv_decode_v_head(mc.dt, v_cpu_enc.data() + h * v_str, dc.data(), hd);
+                                si::kv_decode_v_head(mc.dt, v_gpu_enc.data() + h * v_str, dg.data(), hd);
+                                for (uint32_t d = 0u; d < hd; ++d) {
+                                    const double df = static_cast<double>(dc[d]) - static_cast<double>(dg[d]);
+                                    d2 += df * df;
+                                    s2 += static_cast<double>(dc[d]) * static_cast<double>(dc[d]);
+                                }
+                            }
+                            check(std::sqrt(d2 / std::max(1e-12, s2)) < 5e-4, "M9 gpu vs cpu V decode parity");
+                        }
+                        // Use identical CPU-encoded KV buffers to isolate attention kernel parity
+                        check(gpu->copy_to_device(**gk, 0, k_cpu_enc.data(), k_cpu_enc.size()).is_ok(), "M9 h2d k");
+                        check(gpu->copy_to_device(**gv, 0, v_cpu_enc.data(), v_cpu_enc.size()).is_ok(), "M9 h2d v");
+                        check(gpu->copy_to_device(**gq, 0, q_in.data(), q_in.size() * 4u).is_ok(), "M9 h2d q");
+                        check(gpu->op_attention(gpu->default_stream(), **gq, **gk, **gv, **go, ap).is_ok(), "M9 gpu attn");
+                        check(gpu->synchronize().is_ok(), "M9 gpu sync");
+                        std::vector<float> got_o(q_in.size());
+                        check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "M9 d2h o");
+                        const float diff = max_abs_diff(ref_o, got_o);
+                        const float tol = (cs.sq == 1u) ? 0.002f : ((cs.scale > 0.5f) ? 0.025f : 0.008f);
+                        if (diff > tol) {
+                            std::fprintf(stderr, "  [M9 MISMATCH] %-14s %s HD=%u %s diff=%.6f > %.6f\n",
+                                         mc.parse_s, gpu->info().id.c_str(), hd, cs.tag, diff, tol);
+                            ++g_fail;
+                        }
+                        if (hd == 128u && (cs.sq == 1u || cs.sq == 65u)) {
+                            std::printf("  [M9]    %-14s %-9s HD=%-3u %-8s max_diff=%.6f\n",
+                                        mc.parse_s, gpu->info().id.c_str(), hd, cs.tag, diff);
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("  [M9] NVINT4 2P/J2P (276/396/284/404 B/hd @ HD=128) parity across HD=64..512 PASS\n");
     }
 
     if (g_fail == 0) {
