@@ -376,13 +376,45 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     }
 }
 
-void quant_q_lane(uint q_base, bool hi_prec_q, out uint q_hi[QWORDS], out uint q_lo[QWORDS], out float q_sc) {
+const bool DO_K_RHT = (KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
+const uint kRhtSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+bool rht_sign_bit(uint d) { return ((kRhtSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
+
+void quant_q_lane(uint q_base, uint d0, bool hi_prec_q, out uint q_hi[QWORDS], out uint q_lo[QWORDS], out float q_sc) {
     float q_tmp[EPL];
+    for (uint e = 0u; e < EPL; ++e) {
+        q_tmp[e] = Q[q_base + e];
+    }
+    if (DO_K_RHT) {
+        for (uint e = 0u; e < EPL; ++e) {
+            if (rht_sign_bit(d0 + e)) q_tmp[e] = -q_tmp[e];
+        }
+        for (uint st = 1u; st < EPL; st <<= 1u) {
+            for (uint i = 0u; i < EPL; i += (st << 1u)) {
+                for (uint j = 0u; j < st; ++j) {
+                    float u = q_tmp[i + j], w = q_tmp[i + j + st];
+                    q_tmp[i + j] = u + w; q_tmp[i + j + st] = u - w;
+                }
+            }
+        }
+        for (uint st = EPL; st < 32u; st <<= 1u) {
+            uint xm = st / EPL;
+            bool hi = ((d0 & st) != 0u);
+            for (uint e = 0u; e < EPL; ++e) {
+                float o = subgroupShuffleXor(q_tmp[e], xm);
+                q_tmp[e] = hi ? (o - q_tmp[e]) : (q_tmp[e] + o);
+            }
+        }
+        for (uint e = 0u; e < EPL; ++e) q_tmp[e] *= 0.17677669529663688;
+    }
     float am = 0.0;
     for (uint e = 0u; e < EPL; ++e) {
-        float v = Q[q_base + e];
-        q_tmp[e] = v;
-        am = max(am, abs(v));
+        am = max(am, abs(q_tmp[e]));
     }
     float qs = am * (1.0 / 127.0);
     float inv = (qs > 0.0) ? (1.0 / qs) : 0.0;
@@ -477,8 +509,8 @@ void main() {
             for (uint e = 0u; e < EPL; ++e) q1_f[e] = Q[qb1 + e];
         }
     } else {
-        if (has_h0) quant_q_lane(q_off + h0 * HD + d0, hi_prec_q, q0_hi, q0_lo, q0_sc);
-        if (GQA_GT8 != 0u && has_h1) quant_q_lane(q_off + h1 * HD + d0, hi_prec_q, q1_hi, q1_lo, q1_sc);
+        if (has_h0) quant_q_lane(q_off + h0 * HD + d0, d0, hi_prec_q, q0_hi, q0_lo, q0_sc);
+        if (GQA_GT8 != 0u && has_h1) quant_q_lane(q_off + h1 * HD + d0, d0, hi_prec_q, q1_hi, q1_lo, q1_sc);
     }
 
     uint h_words_k = kv_head_words(K_DT, HD);

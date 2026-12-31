@@ -1156,14 +1156,12 @@ public:
                                 const float sc = g * xpu_fp8_e4m3_pos_to_f32(ci);
                                 const float inv = 1.0f / sc;
                                 uint32_t p_lo = 0u, p_hi = 0u;
-                                int8_t qq[16];
-                                float q_sum = 0.0f, qq_sum = 0.0f, xq_sum = 0.0f, loss = 0.0f;
+                                float q_sum = 0.0f, qq_sum = 0.0f, xq_sum = 0.0f, loss = 0.0f, e_sum = 0.0f, eq_sum = 0.0f;
                                 for (uint32_t i = 0u; i < blen; ++i) {
                                     const float x = buf[d0 + i];
                                     float r = sycl::rint((x - zf0) * inv);
                                     if (r > 7.0f) r = 7.0f; else if (r < -7.0f) r = -7.0f;
                                     const int32_t q = static_cast<int32_t>(r);
-                                    qq[i] = static_cast<int8_t>(q);
                                     const uint32_t nb = (q < 0) ? (8u | static_cast<uint32_t>(-q)) : (static_cast<uint32_t>(q) & 7u);
                                     if (i < 8u) p_lo |= (nb << (i * 4u));
                                     else        p_hi |= (nb << ((i - 8u) * 4u));
@@ -1173,12 +1171,15 @@ public:
                                     xq_sum = sycl::fma(x, fq, xq_sum);
                                     const float e = x - sycl::fma(sc, fq, zf0);
                                     loss = sycl::fma(e, e, loss);
+                                    e_sum += e;
+                                    eq_sum = sycl::fma(e, fq, eq_sum);
                                 }
                                 if (loss < best_err) {
                                     best_err = loss; best_sc = ci; best_zc = zc0;
                                     bp_lo = p_lo; bp_hi = p_hi;
                                 }
-                                const float q_mean = q_sum / static_cast<float>(blen);
+                                const float f_blen = static_cast<float>(blen);
+                                const float q_mean = q_sum / f_blen;
                                 const float var_q = qq_sum - q_sum * q_mean;
                                 if (var_q > 1.0e-6f) {
                                     const float sc_star = (xq_sum - x_sum * q_mean) / var_q;
@@ -1189,11 +1190,11 @@ public:
                                         const float z_star = x_mean - lsc * q_mean;
                                         const uint32_t ls_zc = xpu_f32_to_fp8_e4m3_signed(z_star * inv_7g);
                                         const float lzf = g * 7.0f * xpu_fp8_e4m3_signed_to_f32(ls_zc);
-                                        float err_ls = 0.0f;
-                                        for (uint32_t i = 0u; i < blen; ++i) {
-                                            const float e = buf[d0 + i] - sycl::fma(lsc, static_cast<float>(qq[i]), lzf);
-                                            err_ls = sycl::fma(e, e, err_ls);
-                                        }
+                                        const float ds = lsc - sc;
+                                        const float dz = lzf - zf0;
+                                        const float err_ls = loss +
+                                            ds * sycl::fma(ds, qq_sum, 2.0f * sycl::fma(dz, q_sum, -eq_sum)) +
+                                            dz * sycl::fma(f_blen, dz, -2.0f * e_sum);
                                         if (err_ls < best_err) {
                                             best_err = err_ls; best_sc = ls_sc; best_zc = ls_zc;
                                             bp_lo = p_lo; bp_hi = p_hi;
@@ -2472,7 +2473,8 @@ public:
         const uint32_t min_kv_x = (p.sliding_window > 0u && max_kv_x > p.sliding_window) ? (max_kv_x - p.sliding_window) : 0u;
         const bool xpu_sk_native = (p.seq_q == 1u) && (kv_dt_x >= 15u && kv_dt_x <= 20u) &&
                                    hd_std_x && (max_kv_x > min_kv_x) && ((max_kv_x - min_kv_x) >= 128u);
-        if ((!do_k_rht && !do_v_rht) || xpu_sk_native) {
+        const bool xpu_pre_native = (p.seq_q >= 2u) && (kv_dt_x >= 15u && kv_dt_x <= 20u) && hd_std_x;
+        if ((!do_k_rht && !do_v_rht) || xpu_sk_native || xpu_pre_native) {
             return op_attention_impl(q, k, v, out, p);
         }
         const Buffer* q_eff = &q;
@@ -2940,10 +2942,31 @@ public:
                                     if (mk > loop_max) loop_max = mk;
 
                                     float qf[kNB16];
-                                    float am_l = 0.0f;
+                                    const uint32_t k_rht_b = kv_k_rht_block_xpu(kv_dt);
                                     const std::size_t qb = (static_cast<std::size_t>(tq) * n_h + h) * HD_V;
                                     for (uint32_t b = 0u; b < kNB16; ++b) {
-                                        qf[b] = qp[qb + (b << 4u) + lid];
+                                        const uint32_t d = (b << 4u) + lid;
+                                        float v = qp[qb + d];
+                                        if (k_rht_b == 32u && (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u)) v = -v;
+                                        qf[b] = v;
+                                    }
+                                    if (k_rht_b == 32u) {
+                                        for (uint32_t b = 0u; b < kNB16; ++b) {
+                                            float x = qf[b];
+                                            for (uint32_t st = 1u; st < 16u; st <<= 1u) {
+                                                const float o = sycl::permute_group_by_xor(sg, x, st);
+                                                x = ((lid & st) != 0u) ? (o - x) : (x + o);
+                                            }
+                                            qf[b] = x;
+                                        }
+                                        for (uint32_t b = 0u; b < kNB16; b += 2u) {
+                                            const float u = qf[b], w = qf[b + 1u];
+                                            qf[b]      = (u + w) * 0.17677669529663688f;
+                                            qf[b + 1u] = (u - w) * 0.17677669529663688f;
+                                        }
+                                    }
+                                    float am_l = 0.0f;
+                                    for (uint32_t b = 0u; b < kNB16; ++b) {
                                         am_l = sycl::fmax(am_l, sycl::fabs(qf[b]));
                                     }
                                     const float am_h = sycl::reduce_over_group(sg, am_l, sycl::maximum<float>{});
@@ -3138,12 +3161,38 @@ public:
                                 }
                             }
 
+                            const uint32_t v_rht_b = kv_v_rht_block_xpu(kv_dt);
                             for (uint32_t qi = 0u; qi < QT; ++qi) {
                                 const uint32_t tq = tq0 + qi;
                                 if (tq < seq_q) {
                                     const float inv = (l_run[qi] > 0.0f) ? (1.0f / l_run[qi]) : 0.0f;
+                                    float ov[kNB16];
+                                    for (uint32_t b = 0u; b < kNB16; ++b) ov[b] = o_reg[qi][b] * inv;
+                                    if (v_rht_b == 16u || v_rht_b == 32u) {
+                                        for (uint32_t b = 0u; b < kNB16; ++b) {
+                                            float x = ov[b];
+                                            for (uint32_t st = 1u; st < 16u; st <<= 1u) {
+                                                const float o = sycl::permute_group_by_xor(sg, x, st);
+                                                x = ((lid & st) != 0u) ? (o - x) : (x + o);
+                                            }
+                                            ov[b] = x;
+                                        }
+                                        if (v_rht_b == 32u) {
+                                            for (uint32_t b = 0u; b < kNB16; b += 2u) {
+                                                const float u = ov[b], w = ov[b + 1u];
+                                                ov[b]      = (u + w) * 0.17677669529663688f;
+                                                ov[b + 1u] = (u - w) * 0.17677669529663688f;
+                                            }
+                                        } else {
+                                            for (uint32_t b = 0u; b < kNB16; ++b) ov[b] *= 0.25f;
+                                        }
+                                        for (uint32_t b = 0u; b < kNB16; ++b) {
+                                            const uint32_t d = (b << 4u) + lid;
+                                            if (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u) ov[b] = -ov[b];
+                                        }
+                                    }
                                     float* dst = op + (static_cast<std::size_t>(tq) * n_h + h) * HD_V;
-                                    for (uint32_t b = 0u; b < kNB16; ++b) dst[(b << 4u) + lid] = o_reg[qi][b] * inv;
+                                    for (uint32_t b = 0u; b < kNB16; ++b) dst[(b << 4u) + lid] = ov[b];
                                 }
                             }
                         });
@@ -3197,11 +3246,31 @@ public:
                                     q_min[qi] = mn; q_max[qi] = mk;
                                     if (mn < loop_min) loop_min = mn;
                                     if (mk > loop_max) loop_max = mk;
+                                    const uint32_t k_rht_b = kv_k_rht_block_xpu(kv_dt);
                                     const std::size_t qb = (static_cast<std::size_t>(tq) * n_h + h) * 512u;
                                     for (uint32_t b = 0u; b < kSubB16; ++b) {
-                                        const float v = qp[qb + ((b16_off + b) << 4u) + lid];
+                                        const uint32_t d = ((b16_off + b) << 4u) + lid;
+                                        float v = qp[qb + d];
+                                        if (k_rht_b == 32u && (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u)) v = -v;
                                         qf[qi][b] = v;
-                                        am_l = sycl::fmax(am_l, sycl::fabs(v));
+                                    }
+                                    if (k_rht_b == 32u) {
+                                        for (uint32_t b = 0u; b < kSubB16; ++b) {
+                                            float x = qf[qi][b];
+                                            for (uint32_t st = 1u; st < 16u; st <<= 1u) {
+                                                const float o = sycl::permute_group_by_xor(sg, x, st);
+                                                x = ((lid & st) != 0u) ? (o - x) : (x + o);
+                                            }
+                                            qf[qi][b] = x;
+                                        }
+                                        for (uint32_t b = 0u; b < kSubB16; b += 2u) {
+                                            const float u = qf[qi][b], w = qf[qi][b + 1u];
+                                            qf[qi][b]      = (u + w) * 0.17677669529663688f;
+                                            qf[qi][b + 1u] = (u - w) * 0.17677669529663688f;
+                                        }
+                                    }
+                                    for (uint32_t b = 0u; b < kSubB16; ++b) {
+                                        am_l = sycl::fmax(am_l, sycl::fabs(qf[qi][b]));
                                     }
                                 } else {
                                     q_min[qi] = 1u; q_max[qi] = 0u;
@@ -3428,13 +3497,39 @@ public:
                                 sycl::group_barrier(item.get_group());
                             }
 
+                            const uint32_t v_rht_b = kv_v_rht_block_xpu(kv_dt);
                             for (uint32_t qi = 0u; qi < kQT; ++qi) {
                                 const uint32_t tq = tq0 + qi;
                                 if (tq < seq_q) {
                                     const float inv = (l_run[qi] > 0.0f) ? (1.0f / l_run[qi]) : 0.0f;
+                                    float ov[kSubB16];
+                                    for (uint32_t bi = 0u; bi < kSubB16; ++bi) ov[bi] = o_reg[qi][bi] * inv;
+                                    if (v_rht_b == 16u || v_rht_b == 32u) {
+                                        for (uint32_t bi = 0u; bi < kSubB16; ++bi) {
+                                            float x = ov[bi];
+                                            for (uint32_t st = 1u; st < 16u; st <<= 1u) {
+                                                const float o = sycl::permute_group_by_xor(sg, x, st);
+                                                x = ((lid & st) != 0u) ? (o - x) : (x + o);
+                                            }
+                                            ov[bi] = x;
+                                        }
+                                        if (v_rht_b == 32u) {
+                                            for (uint32_t bi = 0u; bi < kSubB16; bi += 2u) {
+                                                const float u = ov[bi], w = ov[bi + 1u];
+                                                ov[bi]      = (u + w) * 0.17677669529663688f;
+                                                ov[bi + 1u] = (u - w) * 0.17677669529663688f;
+                                            }
+                                        } else {
+                                            for (uint32_t bi = 0u; bi < kSubB16; ++bi) ov[bi] *= 0.25f;
+                                        }
+                                        for (uint32_t bi = 0u; bi < kSubB16; ++bi) {
+                                            const uint32_t d = ((b16_off + bi) << 4u) + lid;
+                                            if (((kXpuKvI4rSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u) ov[bi] = -ov[bi];
+                                        }
+                                    }
                                     float* dst = op + (static_cast<std::size_t>(tq) * n_h + h) * 512u;
                                     for (uint32_t bi = 0u; bi < kSubB16; ++bi) {
-                                        dst[((b16_off + bi) << 4u) + lid] = o_reg[qi][bi] * inv;
+                                        dst[((b16_off + bi) << 4u) + lid] = ov[bi];
                                     }
                                 }
                             }

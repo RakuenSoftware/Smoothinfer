@@ -97,17 +97,6 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     if (!do_k_rht && !do_v_rht) {
         return op_attention_impl(q, k, v, out, p);
     }
-    struct RhtPush { uint32_t total_heads, head_dim, blk, fwd; };
-    const Buffer* q_eff = &q;
-    if (do_k_rht) {
-        const uint32_t total_qh = p.seq_q * p.n_heads;
-        const std::size_t need_b = static_cast<std::size_t>(total_qh) * p.head_dim * sizeof(float);
-        if (Status st = ensure_buf(rht_q_buf_, need_b); !st) return st;
-        const RhtPush rpc{total_qh, p.head_dim, k_rht, 1u};
-        if (Status st = dispatch_compute(pipe_rht_heads_, {&q, rht_q_buf_.get()},
-                                         &rpc, sizeof(rpc), total_qh * (p.head_dim >> 5u), 1, 1, 1u << 1); !st) return st;
-        q_eff = rht_q_buf_.get();
-    }
     const float scale_chk = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
     const uint32_t kv_dt_v = static_cast<uint32_t>(p.kv_dtype);
     const bool is_fp_micro_v = (kv_dt_v >= 15u && kv_dt_v <= 20u);
@@ -119,6 +108,17 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     const uint32_t min_kv0_v = (p.sliding_window > 0u && max_kv0_v > p.sliding_window) ? (max_kv0_v - p.sliding_window) : 0u;
     const uint32_t max_kva_v = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
     const bool dp4a_fused_reduce = is_fp_micro_v && has_splitk_gqa_dp4a_ && !can_wmma_v && hd_std_v && (max_kva_v > min_kv0_v);
+    struct RhtPush { uint32_t total_heads, head_dim, blk, fwd; };
+    const Buffer* q_eff = &q;
+    if (do_k_rht && !dp4a_fused_reduce) {
+        const uint32_t total_qh = p.seq_q * p.n_heads;
+        const std::size_t need_b = static_cast<std::size_t>(total_qh) * p.head_dim * sizeof(float);
+        if (Status st = ensure_buf(rht_q_buf_, need_b); !st) return st;
+        const RhtPush rpc{total_qh, p.head_dim, k_rht, 1u};
+        if (Status st = dispatch_compute(pipe_rht_heads_, {&q, rht_q_buf_.get()},
+                                         &rpc, sizeof(rpc), total_qh * (p.head_dim >> 5u), 1, 1, 1u << 1); !st) return st;
+        q_eff = rht_q_buf_.get();
+    }
     if (Status st = op_attention_impl(*q_eff, k, v, out, p); !st) return st;
     if (do_v_rht && !dp4a_fused_reduce) {
         const uint32_t total_oh = p.seq_q * p.n_heads;

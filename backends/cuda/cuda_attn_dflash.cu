@@ -325,7 +325,8 @@ void dispatch_kv_dt_i8_fp(uint32_t kv_dt, Fn&& fn) {
 Status CudaDevice::launch_attention_reduce(const Buffer& po, const Buffer& ml, Buffer& out,
                                            uint32_t n_heads, uint32_t seq_q, uint32_t head_dim,
                                            uint32_t num_splits, uint32_t kv_dt,
-                                           uint32_t red_blk, bool use_pdl) {
+                                           uint32_t red_blk, bool use_pdl,
+                                           RadGgmlQ8_1* out_q8) {
     dim3 red_grd(n_heads, seq_q);
     if (use_pdl) {
         si::gpu::si_launch_pdl(true, red_grd, dim3(red_blk), stream_->handle(),
@@ -333,15 +334,19 @@ Status CudaDevice::launch_attention_reduce(const Buffer& po, const Buffer& ml, B
             static_cast<const float*>(po.native_handle()),
             static_cast<const float*>(ml.native_handle()),
             static_cast<float*>(out.native_handle()),
-            n_heads, head_dim, num_splits, kv_dt);
+            n_heads, head_dim, num_splits, kv_dt, out_q8);
     } else {
         si::gpu::k_attention_reduce<<<red_grd, red_blk, 0, stream_->handle()>>>(
             static_cast<const float*>(po.native_handle()),
             static_cast<const float*>(ml.native_handle()),
             static_cast<float*>(out.native_handle()),
-            n_heads, head_dim, num_splits, kv_dt);
+            n_heads, head_dim, num_splits, kv_dt, out_q8);
     }
-    return check_launch();
+    Status st = check_launch();
+    if (st && out_q8 && seq_q == 1u && (head_dim & 31u) == 0u && head_dim <= 512u && (red_blk & 31u) == 0u) {
+        q8_preq_commit(out, n_heads * head_dim);
+    }
+    return st;
 }
 
 bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, const Buffer& v,
@@ -450,15 +455,20 @@ bool CudaDevice::try_attention_splitk_fa2_i8(const Buffer& q, const Buffer& k, c
     }
 
     const bool is_f16_pv_sk = (kv_dt >= 15u && kv_dt <= 20u);
+    const bool is_f16_k_sk  = (kv_dt == 16u || kv_dt == 20u);
+    const bool can_per32_q_sk = (is_f16_pv_sk && !is_f16_k_sk);
     const std::size_t hi_smem_req = is_f16_pv_sk
-        ? ((p.head_dim <= 128u && kv_dt != 16u && kv_dt != 20u)
+        ? ((p.head_dim <= 128u && !is_f16_k_sk)
             ? ((256u + 32u) * p.head_dim + p.head_dim * 16u * sizeof(uint32_t))
-            : (256u * p.head_dim + std::max<std::size_t>(((kv_dt == 16u || kv_dt == 20u) ? 64u : 32u) * p.head_dim, p.head_dim * 16u * sizeof(uint32_t))))
+            : (256u * p.head_dim + std::max<std::size_t>((is_f16_k_sk ? 64u : 32u) * p.head_dim, p.head_dim * 16u * sizeof(uint32_t))))
         : ((256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t));
-    const bool use_hi_q = !env_lo_q && (hi_smem_req + 2048u <= max_optin_smem_) && (env_hi_q || true);
+    // For qs4..qs8 (Q8_0 K + FP16-TC PV), HQ=false uses per-32 INT8 Q (1 plane, 1 MMA/blk) for real scaled attention;
+    // unscaled (scale > 0.25) or SI_CUDA_FA2_HI_PREC_Q=1 uses 15-bit 2-plane Q (HQ=true).
+    const bool use_hi_q = !env_lo_q && (hi_smem_req + 2048u <= max_optin_smem_) &&
+                          (env_hi_q || !can_per32_q_sk || (scale > 0.25f));
     auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK, bool HQ>() {
         constexpr std::size_t kDynSmem = si::gpu::fa2_i8_tc_dyn_smem<HD_V, DT_V, HQ>();
-        if constexpr (kDynSmem > 49152u) {
+        if constexpr (kDynSmem > 24576u) {
             configure_optin_smem_once<si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK, HQ>>(kDynSmem);
         }
         si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK, HQ><<<grd, 256u, kDynSmem, stream_->handle()>>>(
@@ -587,9 +597,13 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         out_st = check_launch();
         if (!out_st || num_splits <= 1u) return true;
         const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
+        RadGgmlQ8_1* out_q8 = (p.emit_q8_preq && p.seq_q == 1u && !p.out_gate &&
+                               kv_dt != 3u && kv_dt != 4u &&
+                               (p.head_dim & 31u) == 0u && p.head_dim <= 512u)
+            ? q8_preq_prepare(p.n_heads * p.head_dim) : nullptr;
         out_st = launch_attention_reduce(*splitk_po_, *splitk_ml_, out,
                                          p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u, red_blk,
-                                         has_pdl_ && p.seq_q == 1u);
+                                         has_pdl_ && p.seq_q == 1u, out_q8);
         return true;
     }
 
@@ -720,9 +734,13 @@ bool CudaDevice::try_attention_decode_splitk(const Buffer& q, const Buffer& k, c
         out_st = check_launch();
         if (!out_st) return true;
         const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
+        RadGgmlQ8_1* out_q8 = (p.emit_q8_preq && p.seq_q == 1u && !p.out_gate &&
+                               kv_dt != 3u && kv_dt != 4u &&
+                               (p.head_dim & 31u) == 0u && p.head_dim <= 512u)
+            ? q8_preq_prepare(p.n_heads * p.head_dim) : nullptr;
         out_st = launch_attention_reduce(*splitk_po_, *splitk_ml_, out,
                                          p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u,
-                                         red_blk, has_pdl_ && p.seq_q == 1u);
+                                         red_blk, has_pdl_ && p.seq_q == 1u, out_q8);
         return true;
     }
 
@@ -889,17 +907,18 @@ bool CudaDevice::try_attention_prefill_tc(const Buffer& q, const Buffer& k, cons
         static const bool env_lo_q2 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
         const bool is_f16_pv2 = (kv_dt >= 15u && kv_dt <= 20u);
         const bool is_f16_k2  = (kv_dt == 12u || kv_dt == 14u || kv_dt == 16u || kv_dt == 20u);
+        const bool can_per32_q2 = (is_f16_pv2 && !is_f16_k2);
         const std::size_t hi_smem_req2 = is_f16_pv2
             ? ((p.head_dim <= 128u && !is_f16_k2)
                 ? ((2u * fa2_br + 32u) * p.head_dim + p.head_dim * 16u * sizeof(uint32_t))
                 : ((2u * fa2_br) * p.head_dim + std::max<std::size_t>((is_f16_k2 ? 64u : 32u) * p.head_dim, p.head_dim * 16u * sizeof(uint32_t))))
             : ((2u * fa2_br + 32u) * (p.head_dim + 16u) + std::max<std::size_t>(p.head_dim * 9u * sizeof(uint32_t), 32u * (p.head_dim + 16u)));
-        const std::size_t static_smem_pad = (p.head_dim == 512u) ? 20480u : 2048u;
+        const std::size_t static_smem_pad = (p.head_dim == 512u) ? 20480u : 4096u;
         const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 + static_smem_pad <= max_optin_smem_) &&
-                               (env_hi_q2 || true);
+                               (env_hi_q2 || !can_per32_q2 || (scale > 0.25f));
         auto launch_i8_hq = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool HQ>() {
             constexpr std::size_t kDynSmem = si::gpu::fa2_i8_tc_dyn_smem<HD_V, DT_V, HQ>();
-            if constexpr (kDynSmem > 49152u) {
+            if constexpr (kDynSmem > 24576u) {
                 configure_optin_smem_once<si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, false, HQ>>(kDynSmem);
             }
             si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, false, HQ><<<grd, 256u, kDynSmem, stream_->handle()>>>(

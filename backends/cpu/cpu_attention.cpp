@@ -1684,6 +1684,7 @@ static inline void attention_accum_v_int4_1p_avx2(float* __restrict o_vec,
     const __m128i lut_sm = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 0, -1, -2, -3, -4, -5, -6, -7);
     const __m128i m_lo   = _mm_set1_epi8(0x0F);
     std::fill_n(o_vec, hd, 0.0f);
+    float z_acc[32] = {};
 
     const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
     const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
@@ -1702,13 +1703,17 @@ static inline void attention_accum_v_int4_1p_avx2(float* __restrict o_vec,
             const __m256i i0_lo = _mm256_cvtepi8_epi32(s0_16);
             const __m256i i0_hi = _mm256_cvtepi8_epi32(_mm_srli_si128(s0_16, 8));
             const __m256 e0 = _mm256_set1_ps(w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]));
-            const __m256 z0 = _mm256_set1_ps(w_tok * 7.0f * cpu_kv_fp8_e4m3_signed_to_f32(zc_p[b]));
+            z_acc[b] += w_tok * 7.0f * cpu_kv_fp8_e4m3_signed_to_f32(zc_p[b]);
             float* dst = o_vec + b * 16u;
-            __m256 o_lo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0_lo), e0, _mm256_add_ps(_mm256_loadu_ps(dst), z0));
-            __m256 o_hi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0_hi), e0, _mm256_add_ps(_mm256_loadu_ps(dst + 8u), z0));
-            _mm256_storeu_ps(dst, o_lo);
-            _mm256_storeu_ps(dst + 8u, o_hi);
+            _mm256_storeu_ps(dst,      _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0_lo), e0, _mm256_loadu_ps(dst)));
+            _mm256_storeu_ps(dst + 8u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0_hi), e0, _mm256_loadu_ps(dst + 8u)));
         }
+    }
+    for (uint32_t b = 0u; b < n16; ++b) {
+        const __m256 zv = _mm256_set1_ps(z_acc[b]);
+        float* dst = o_vec + b * 16u;
+        _mm256_storeu_ps(dst,      _mm256_add_ps(_mm256_loadu_ps(dst),      zv));
+        _mm256_storeu_ps(dst + 8u, _mm256_add_ps(_mm256_loadu_ps(dst + 8u), zv));
     }
 }
 
@@ -1734,6 +1739,7 @@ static inline void attention_accum_v_int56_avx2(float* __restrict o_vec,
     const __m256i v_m1    = _mm256_set1_epi32(1);
     const __m256i v_m3    = _mm256_set1_epi32(3);
     std::fill_n(o_vec, hd, 0.0f);
+    float z_acc[32] = {};
 
     const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
     const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
@@ -1750,7 +1756,7 @@ static inline void attention_accum_v_int56_avx2(float* __restrict o_vec,
         const uint8_t* hi_p = lo_p + lo4_b;
         for (uint32_t b = 0u; b < n16; ++b) {
             const float sc = gs_step * static_cast<float>(su_p[b]);
-            const float z_eff = gz_step * static_cast<float>(zi_p[b]) + 0.5f * sc;
+            z_acc[b] += w_tok * (gz_step * static_cast<float>(zi_p[b]) + 0.5f * sc);
             const __m128i r0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(lo_p + b * 8u));
             const __m128i nb = _mm_unpacklo_epi8(_mm_and_si128(r0, m_lo), _mm_and_si128(_mm_srli_epi16(r0, 4), m_lo));
             const __m256i lo_0 = _mm256_cvtepu8_epi32(nb);
@@ -1772,11 +1778,16 @@ static inline void attention_accum_v_int56_avx2(float* __restrict o_vec,
             const __m256i q0 = _mm256_sub_epi32(_mm256_or_si256(lo_0, _mm256_slli_epi32(hi_0, 4)), v_half);
             const __m256i q1 = _mm256_sub_epi32(_mm256_or_si256(lo_1, _mm256_slli_epi32(hi_1, 4)), v_half);
             const __m256 e0 = _mm256_set1_ps(w_tok * sc);
-            const __m256 z0 = _mm256_set1_ps(w_tok * z_eff);
             float* dst = o_vec + b * 16u;
-            _mm256_storeu_ps(dst,      _mm256_fmadd_ps(_mm256_cvtepi32_ps(q0), e0, _mm256_add_ps(_mm256_loadu_ps(dst),      z0)));
-            _mm256_storeu_ps(dst + 8u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1), e0, _mm256_add_ps(_mm256_loadu_ps(dst + 8u), z0)));
+            _mm256_storeu_ps(dst,      _mm256_fmadd_ps(_mm256_cvtepi32_ps(q0), e0, _mm256_loadu_ps(dst)));
+            _mm256_storeu_ps(dst + 8u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1), e0, _mm256_loadu_ps(dst + 8u)));
         }
+    }
+    for (uint32_t b = 0u; b < n16; ++b) {
+        const __m256 zv = _mm256_set1_ps(z_acc[b]);
+        float* dst = o_vec + b * 16u;
+        _mm256_storeu_ps(dst,      _mm256_add_ps(_mm256_loadu_ps(dst),      zv));
+        _mm256_storeu_ps(dst + 8u, _mm256_add_ps(_mm256_loadu_ps(dst + 8u), zv));
     }
 }
 

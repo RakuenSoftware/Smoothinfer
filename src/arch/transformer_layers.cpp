@@ -1611,6 +1611,18 @@ struct StandardAttnRunner {
                                                        cfg.num_heads, layer_kvh, layer_hd,
                                                        cfg.attn_scale, eff_sw))) return st;
             } else {
+                const bool emit_wo_q8 = (seq_q == 1u) && !q_gate_buf && !lw.prefill_npu_dev &&
+                                        mm_bidir_spans.empty() && !self.active_lora_ && self.active_task_id_ < 0 &&
+                                        (lw.wo.dtype == DType::Q8_0 || lw.wo.dtype == DType::Q4_K ||
+                                         lw.wo.dtype == DType::Q6_K || lw.wo.dtype == DType::Q5_K ||
+                                         lw.wo.dtype == DType::Q4_0 || lw.wo.dtype == DType::Q4_1 ||
+                                         lw.wo.dtype == DType::Q5_0 || lw.wo.dtype == DType::Q5_1 ||
+                                         lw.wo.dtype == DType::Q2_K || lw.wo.dtype == DType::Q3_K ||
+                                         lw.wo.dtype == DType::IQ4_XS || lw.wo.dtype == DType::IQ4_NL ||
+                                         lw.wo.dtype == DType::IQ3_XXS || lw.wo.dtype == DType::IQ3_S ||
+                                         lw.wo.dtype == DType::IQ2_XXS || lw.wo.dtype == DType::IQ2_XS ||
+                                         lw.wo.dtype == DType::IQ2_S || lw.wo.dtype == DType::IQ1_S ||
+                                         lw.wo.dtype == DType::IQ1_M);
                 if (!(st = adev.op_attention(as, *q_buf, self.kv_cache_.k_buffer(kv_slot), self.kv_cache_.v_buffer(kv_slot), *attn_out,
                                              {.seq_q = seq_q, .seq_kv = seq_kv,
                                               .n_heads = cfg.num_heads, .n_kv_heads = layer_kvh,
@@ -1618,7 +1630,8 @@ struct StandardAttnRunner {
                                               .scale = cfg.attn_scale, .causal = cfg.is_causal_attn(),
                                               .sliding_window = cfg.is_causal_attn() ? eff_sw : 0u,
                                               .logit_softcap = cfg.attn_logit_softcapping,
-                                              .kv_dtype = self.kv_cache_.kv_dtype()}))) return st;
+                                              .kv_dtype = self.kv_cache_.kv_dtype(),
+                                              .emit_q8_preq = emit_wo_q8}))) return st;
                 if (!mm_bidir_spans.empty()) {
                     const std::size_t row_b = static_cast<std::size_t>(Q_dim) * sizeof(float);
                     for (const auto& [sp_s, sp_e] : mm_bidir_spans) {
@@ -1672,7 +1685,19 @@ struct StandardAttnRunner {
                 if (!(st = run_sigmoid_mul_or_host(adev, as, *q_gate_buf, *attn_out, seq_q, Q_dim))) return st;
             }
             if (!gpu_wo_done) {
-                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim, false, QsGemmRole::OProj))) return st;
+                const bool reuse_wo_q8 = (seq_q == 1u) && !q_gate_buf && !lw.prefill_npu_dev &&
+                                         mm_bidir_spans.empty() && !self.active_lora_ && self.active_task_id_ < 0 &&
+                                         (lw.wo.dtype == DType::Q8_0 || lw.wo.dtype == DType::Q4_K ||
+                                          lw.wo.dtype == DType::Q6_K || lw.wo.dtype == DType::Q5_K ||
+                                          lw.wo.dtype == DType::Q4_0 || lw.wo.dtype == DType::Q4_1 ||
+                                          lw.wo.dtype == DType::Q5_0 || lw.wo.dtype == DType::Q5_1 ||
+                                          lw.wo.dtype == DType::Q2_K || lw.wo.dtype == DType::Q3_K ||
+                                          lw.wo.dtype == DType::IQ4_XS || lw.wo.dtype == DType::IQ4_NL ||
+                                          lw.wo.dtype == DType::IQ3_XXS || lw.wo.dtype == DType::IQ3_S ||
+                                          lw.wo.dtype == DType::IQ2_XXS || lw.wo.dtype == DType::IQ2_XS ||
+                                          lw.wo.dtype == DType::IQ2_S || lw.wo.dtype == DType::IQ1_S ||
+                                          lw.wo.dtype == DType::IQ1_M);
+                if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, proj_out, seq_q, H, Q_dim, reuse_wo_q8, QsGemmRole::OProj))) return st;
             }
         }
         if (lw.bo.buf) {

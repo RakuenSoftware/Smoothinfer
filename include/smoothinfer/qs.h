@@ -273,32 +273,56 @@ inline constexpr QsKvCodec qs_kv_codec_for_dtype(KVDType dt) noexcept {
     return QsKvCodec::None;
 }
 
+struct QsAutoHints {
+    // Models with logit softcapping or wide heads (HD >= 256, e.g. Gemma-4 / Qwen-256)
+    // exhibit steep KLD cliffs at 4-bit V; guard them onto qs8/qs6 unless qs6 cannot fit.
+    bool high_sensitivity = false;
+    bool is_moe = false;
+    bool has_fast_int4_decode = false;
+};
+
 // Adaptive KV selector for QsTier::Auto across qs4 (Q8_INT4), qs6 (Q8_INT6), and qs8 (Q8_INT8).
-// Picks qs8 when ample VRAM/RAM headroom exists and context <= 8K; downshifts to qs4 under
-// memory pressure (>70% KV budget or weights spilling to host) or very long context (>= 32K
-// with >512 MiB KV); otherwise selects balanced qs6 (beats I8 KLD at smaller footprint).
+//   - High-sensitivity models (softcap / HD>=256): prefer qs8 up to 80% post-reserve budget (<=32K ctx),
+//     fall back to qs6 up to 92% budget, and only drop to qs4 if qs6 does not fit.
+//   - Standard models: pick qs8 up to 16K ctx when <=45% budget (faster prefill & decode AND
+//     lower KLD than qs6/i8); use balanced qs6 up to 75% budget; downshift to qs4 under tight
+//     memory pressure (>75% budget or zero headroom) or ultra-long context (>=32K & >512 MiB).
 inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
                                                  uint64_t kv_bytes_qs6,
                                                  uint64_t /*kv_bytes_qs4*/,
                                                  uint64_t avail_kv_budget,
                                                  uint32_t kv_max_seq_len,
-                                                 const char** out_reason = nullptr) noexcept {
+                                                 const char** out_reason = nullptr,
+                                                 QsAutoHints hints = {}) noexcept {
     constexpr uint64_t kLongCtxKvThresh = 512ULL * 1024ULL * 1024ULL;
     if (avail_kv_budget == 0u) {
         if (out_reason) *out_reason = "mem_pressure_no_headroom";
         return KVDType::Q8_INT4;
     }
-    if (kv_bytes_qs6 > avail_kv_budget || (kv_bytes_qs6 * 100u > avail_kv_budget * 70u)) {
-        if (out_reason) *out_reason = "mem_pressure_gt70pct";
+    if (hints.high_sensitivity) {
+        if (kv_max_seq_len <= 32768u && kv_bytes_qs8 <= avail_kv_budget &&
+            (kv_bytes_qs8 * 100u <= avail_kv_budget * 80u)) {
+            if (out_reason) *out_reason = "high_sens_qs8";
+            return KVDType::Q8_INT8;
+        }
+        if (kv_bytes_qs6 <= avail_kv_budget && (kv_bytes_qs6 * 100u <= avail_kv_budget * 92u)) {
+            if (out_reason) *out_reason = "high_sens_qs6";
+            return KVDType::Q8_INT6;
+        }
+        if (out_reason) *out_reason = "high_sens_mem_pressure_qs4";
+        return KVDType::Q8_INT4;
+    }
+    if (kv_bytes_qs6 > avail_kv_budget || (kv_bytes_qs6 * 100u > avail_kv_budget * 75u)) {
+        if (out_reason) *out_reason = "mem_pressure_gt75pct";
         return KVDType::Q8_INT4;
     }
     if (kv_max_seq_len >= 32768u && kv_bytes_qs6 > kLongCtxKvThresh) {
         if (out_reason) *out_reason = "long_ctx_bandwidth";
         return KVDType::Q8_INT4;
     }
-    if (kv_max_seq_len <= 8192u && kv_bytes_qs8 <= avail_kv_budget &&
-        (kv_bytes_qs8 * 100u <= avail_kv_budget * 35u)) {
-        if (out_reason) *out_reason = "ample_headroom_short_ctx";
+    if (kv_max_seq_len <= 16384u && kv_bytes_qs8 <= avail_kv_budget &&
+        (kv_bytes_qs8 * 100u <= avail_kv_budget * 45u)) {
+        if (out_reason) *out_reason = "ample_headroom_qs8";
         return KVDType::Q8_INT8;
     }
     if (out_reason) *out_reason = "balanced_default";
