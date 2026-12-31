@@ -46,7 +46,7 @@ void main() {
     uint t = head_lin / pc.n_kv_heads;
     uint h = head_lin % pc.n_kv_heads;
     uint src_base = head_lin * pc.head_dim;
-    uint eff_dt  = (pc.kv_dtype == 9u) ? (is_v ? 5u : 9u) : ((pc.kv_dtype == 10u) ? (is_v ? 5u : 1u) : pc.kv_dtype);
+    uint eff_dt  = is_v ? kv_v_dt(pc.kv_dtype) : kv_k_dt(pc.kv_dtype);
     uint h_words = kv_head_words(eff_dt, pc.head_dim);
     uint dst_base = ((pc.dst_pos_offset + t) * pc.n_kv_heads + h) * h_words;
 

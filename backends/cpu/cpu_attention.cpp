@@ -1461,6 +1461,55 @@ static inline void attention_accum_v_fp_vnni_avx512(float* __restrict o_vec,
     }
     for (uint32_t b = 0u; b < n16; ++b) _mm512_storeu_ps(o_vec + b * 16u, o_acc[b]);
 }
+
+template <bool IS_J2P>
+__attribute__((target("avx512f,avx512bw,avx512vl,fma")))
+static inline void attention_accum_v_nvint4_avx512(float* __restrict o_vec,
+                                                   const float* __restrict scores, float inv,
+                                                   const uint8_t* __restrict v_bytes,
+                                                   std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                                   uint32_t min_kv, uint32_t max_kv, uint32_t hd) noexcept {
+    const uint32_t n16 = hd >> 4u;
+    const uint32_t sc_b16 = (((hd + 15u) >> 4u) + 3u) & ~3u;
+    const uint32_t dat_b  = (((hd + 1u) >> 1u) + 3u) & ~3u;
+    const __m128i lut_e0m3 = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 0, -1, -2, -3, -4, -5, -6, -7);
+    const __m128i m_lo     = _mm_set1_epi8(0x0F);
+    const __m512i v14      = _mm512_set1_epi32(14);
+    __m512 o_acc[32];
+    for (uint32_t b = 0u; b < n16; ++b) o_acc[b] = _mm512_setzero_ps();
+
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    for (uint32_t tk = min_kv; tk < max_kv; ++tk, vp += tok_step) {
+        float g = 0.0f;
+        std::memcpy(&g, vp, sizeof(float));
+        const float w_tok = scores[tk] * inv * g;
+        if (w_tok <= 0.0f) continue;
+        const uint8_t* s0_p = vp + 4u;
+        const uint8_t* s1_p = IS_J2P ? (s0_p + sc_b16) : s0_p;
+        const uint8_t* p0_p = vp + 4u + (IS_J2P ? (2u * sc_b16) : sc_b16);
+        const uint8_t* p1_p = p0_p + dat_b;
+        for (uint32_t b = 0u; b < n16; ++b) {
+            const __m128i r0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0_p + b * 8u));
+            const __m128i nb0 = _mm_unpacklo_epi8(_mm_and_si128(r0, m_lo), _mm_and_si128(_mm_srli_epi16(r0, 4), m_lo));
+            const __m512i i0 = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut_e0m3, nb0));
+            const __m128i r1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1_p + b * 8u));
+            const __m128i nb1 = _mm_unpacklo_epi8(_mm_and_si128(r1, m_lo), _mm_and_si128(_mm_srli_epi16(r1, 4), m_lo));
+            const __m512i i1 = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut_e0m3, nb1));
+            if constexpr (!IS_J2P) {
+                const __m512i comb = _mm512_add_epi32(_mm512_mullo_epi32(i0, v14), i1);
+                const float eff = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]) * (1.0f / 14.0f);
+                o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(comb), _mm512_set1_ps(eff), o_acc[b]);
+            } else {
+                const float e0 = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]);
+                const float e1 = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s1_p[b]) * 0.0625f;
+                o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(e0), o_acc[b]);
+                o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(e1), o_acc[b]);
+            }
+        }
+    }
+    for (uint32_t b = 0u; b < n16; ++b) _mm512_storeu_ps(o_vec + b * 16u, o_acc[b]);
+}
 #endif
 
 // Portable direct exact-integer fallback for FP8/MXFP8/MXFP4/NVFP4 (AVX2 / ARM64 / scalar, ZERO FP16/FP32 dequant!)
@@ -1551,6 +1600,57 @@ static inline void attention_accum_v_fp_direct_int(float* __restrict o_vec,
     const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
     const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
     for (uint32_t tk = min_kv; tk < max_kv; ++tk, vp += tok_step) {
+        if constexpr (DT == KVDType::Q8_NVINT4_2P || DT == KVDType::Q8_NVINT4_J2P) {
+            float g = 0.0f;
+            std::memcpy(&g, vp, sizeof(float));
+            const float w_tok = scores[tk] * inv * g;
+            if (w_tok <= 0.0f) continue;
+            const uint32_t dat_b = (((hd + 1u) >> 1u) + 3u) & ~3u;
+            if constexpr (DT == KVDType::Q8_NVINT4_2P) {
+                const uint8_t* sc_p = vp + 4u;
+                const uint8_t* p0_p = vp + 4u + sc_b16;
+                const uint8_t* p1_p = p0_p + dat_b;
+                for (uint32_t b = 0u; b < n_blks16; ++b) {
+                    const float eff = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(sc_p[b]) * (1.0f / 14.0f);
+                    float* dst = o_vec + b * 16u;
+                    const uint8_t* q0p = p0_p + b * 8u;
+                    const uint8_t* q1p = p1_p + b * 8u;
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t a0 = q0p[i] & 0x0Fu, a1 = (q0p[i] >> 4u) & 0x0Fu;
+                        const uint32_t b0 = q1p[i] & 0x0Fu, b1 = (q1p[i] >> 4u) & 0x0Fu;
+                        const int32_t v0_0 = (a0 & 8u) ? -int32_t(a0 & 7u) : int32_t(a0 & 7u);
+                        const int32_t v0_1 = (a1 & 8u) ? -int32_t(a1 & 7u) : int32_t(a1 & 7u);
+                        const int32_t v1_0 = (b0 & 8u) ? -int32_t(b0 & 7u) : int32_t(b0 & 7u);
+                        const int32_t v1_1 = (b1 & 8u) ? -int32_t(b1 & 7u) : int32_t(b1 & 7u);
+                        dst[i * 2 + 0] += eff * static_cast<float>(v0_0 * 14 + v1_0);
+                        dst[i * 2 + 1] += eff * static_cast<float>(v0_1 * 14 + v1_1);
+                    }
+                }
+            } else {
+                const uint8_t* s0_p = vp + 4u;
+                const uint8_t* s1_p = s0_p + sc_b16;
+                const uint8_t* p0_p = s1_p + sc_b16;
+                const uint8_t* p1_p = p0_p + dat_b;
+                for (uint32_t b = 0u; b < n_blks16; ++b) {
+                    const float e0 = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]);
+                    const float e1 = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s1_p[b]) * 0.0625f;
+                    float* dst = o_vec + b * 16u;
+                    const uint8_t* q0p = p0_p + b * 8u;
+                    const uint8_t* q1p = p1_p + b * 8u;
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t a0 = q0p[i] & 0x0Fu, a1 = (q0p[i] >> 4u) & 0x0Fu;
+                        const uint32_t b0 = q1p[i] & 0x0Fu, b1 = (q1p[i] >> 4u) & 0x0Fu;
+                        const int32_t v0_0 = (a0 & 8u) ? -int32_t(a0 & 7u) : int32_t(a0 & 7u);
+                        const int32_t v0_1 = (a1 & 8u) ? -int32_t(a1 & 7u) : int32_t(a1 & 7u);
+                        const int32_t v1_0 = (b0 & 8u) ? -int32_t(b0 & 7u) : int32_t(b0 & 7u);
+                        const int32_t v1_1 = (b1 & 8u) ? -int32_t(b1 & 7u) : int32_t(b1 & 7u);
+                        dst[i * 2 + 0] += e0 * static_cast<float>(v0_0) + e1 * static_cast<float>(v1_0);
+                        dst[i * 2 + 1] += e0 * static_cast<float>(v0_1) + e1 * static_cast<float>(v1_1);
+                    }
+                }
+            }
+            continue;
+        }
         float h_sc = 1.0f;
         if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4 || DT == KVDType::FP8) {
             std::memcpy(&h_sc, vp, sizeof(float));
@@ -2038,7 +2138,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
     // Fast GQA-batched (decode + Split-K across threads) and 8-Q-tiled (prefill) direct-integer AVX-512 path!
     // Unpacks each K and V token ONCE into ZMM int16 registers across up to 8 Q vectors (ZERO FP16/FP32 dequant!).
 #if SI_X86_64
-    if (is_direct_fp_kv && p.kv_dtype != KVDType::F16_NVFP4 && (p.head_dim & 31u) == 0u && span_all > 0u) {
+    if (is_direct_fp_kv && p.kv_dtype != KVDType::F16_NVFP4 && !kv_dtype_is_nvint4(p.kv_dtype) && (p.head_dim & 31u) == 0u && span_all > 0u) {
         static const bool has_avx512_fp_kv =
             (__builtin_cpu_init(),
              __builtin_cpu_supports("avx512f") != 0 &&
@@ -2432,25 +2532,32 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                  __builtin_cpu_supports("avx512bw") != 0 &&
                  __builtin_cpu_supports("avx512vl") != 0);
 #endif
-            if (is_direct_fp_kv && p.kv_dtype != KVDType::F16_NVFP4) {
+            const bool is_f16_k_mixed = (p.kv_dtype == KVDType::F16_NVFP4 ||
+                                         p.kv_dtype == KVDType::F16_NVINT4_2P ||
+                                         p.kv_dtype == KVDType::F16_NVINT4_J2P);
+            if (is_direct_fp_kv && !is_f16_k_mixed) {
 #if SI_X86_64
                 if (has_avx512_vnni_kv) {
                     switch (p.kv_dtype) {
-                        case KVDType::NVFP4:    max_s = attention_scores_fp_vnni_avx512<KVDType::NVFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        case KVDType::Q8_NVFP4: max_s = attention_scores_fp_vnni_avx512<KVDType::Q8_NVFP4>(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        case KVDType::MXFP4:    max_s = attention_scores_fp_vnni_avx512<KVDType::MXFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        case KVDType::FP8:      max_s = attention_scores_fp_vnni_avx512<KVDType::FP8>     (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        default:                max_s = attention_scores_fp_vnni_avx512<KVDType::MXFP8>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::NVFP4:         max_s = attention_scores_fp_vnni_avx512<KVDType::NVFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::Q8_NVFP4:
+                        case KVDType::Q8_NVINT4_2P:
+                        case KVDType::Q8_NVINT4_J2P: max_s = attention_scores_fp_vnni_avx512<KVDType::Q8_NVFP4>(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::MXFP4:         max_s = attention_scores_fp_vnni_avx512<KVDType::MXFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::FP8:           max_s = attention_scores_fp_vnni_avx512<KVDType::FP8>     (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        default:                     max_s = attention_scores_fp_vnni_avx512<KVDType::MXFP8>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
                     }
                 } else
 #endif
                 {
                     switch (p.kv_dtype) {
-                        case KVDType::NVFP4:    max_s = attention_scores_fp_direct_int<KVDType::NVFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        case KVDType::Q8_NVFP4: max_s = attention_scores_fp_direct_int<KVDType::Q8_NVFP4>(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        case KVDType::MXFP4:    max_s = attention_scores_fp_direct_int<KVDType::MXFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        case KVDType::FP8:      max_s = attention_scores_fp_direct_int<KVDType::FP8>     (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
-                        default:                max_s = attention_scores_fp_direct_int<KVDType::MXFP8>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::NVFP4:         max_s = attention_scores_fp_direct_int<KVDType::NVFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::Q8_NVFP4:
+                        case KVDType::Q8_NVINT4_2P:
+                        case KVDType::Q8_NVINT4_J2P: max_s = attention_scores_fp_direct_int<KVDType::Q8_NVFP4>(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::MXFP4:         max_s = attention_scores_fp_direct_int<KVDType::MXFP4>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        case KVDType::FP8:           max_s = attention_scores_fp_direct_int<KVDType::FP8>     (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
+                        default:                     max_s = attention_scores_fp_direct_int<KVDType::MXFP8>   (q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data()); break;
                     }
                 }
             } else
@@ -2458,7 +2565,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F32) {
                 max_s = attention_scores_f32_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
                                                     min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
-            } else if (simd == SimdLevel::Avx512F && (p.kv_dtype == KVDType::F16 || p.kv_dtype == KVDType::F16_NVFP4)) {
+            } else if (simd == SimdLevel::Avx512F && (p.kv_dtype == KVDType::F16 || is_f16_k_mixed)) {
                 max_s = attention_scores_f16_avx512(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h,
                                                     min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
             } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::I8) {
@@ -2470,7 +2577,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             } else if (simd == SimdLevel::Avx2Fma && p.kv_dtype == KVDType::F32) {
                 max_s = attention_scores_f32_avx2(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
                                                   min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
-            } else if (simd == SimdLevel::Avx2Fma && (p.kv_dtype == KVDType::F16 || p.kv_dtype == KVDType::F16_NVFP4)) {
+            } else if (simd == SimdLevel::Avx2Fma && (p.kv_dtype == KVDType::F16 || is_f16_k_mixed)) {
                 max_s = attention_scores_f16_avx2(q_vec, k_bytes, k_stride, p.n_kv_heads, kv_h,
                                                   min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
             } else if (simd == SimdLevel::Avx2Fma && p.kv_dtype == KVDType::I8) {
@@ -2508,22 +2615,30 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                 if (has_avx512_vnni_kv) {
                     switch (p.kv_dtype) {
                         case KVDType::NVFP4:
-                        case KVDType::F16_NVFP4: attention_accum_v_fp_vnni_avx512<KVDType::NVFP4>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        case KVDType::Q8_NVFP4: attention_accum_v_fp_vnni_avx512<KVDType::Q8_NVFP4>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        case KVDType::MXFP4:    attention_accum_v_fp_vnni_avx512<KVDType::MXFP4>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        case KVDType::FP8:      attention_accum_v_fp_vnni_avx512<KVDType::FP8>     (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        default:                attention_accum_v_fp_vnni_avx512<KVDType::MXFP8>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::F16_NVFP4:      attention_accum_v_fp_vnni_avx512<KVDType::NVFP4>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::Q8_NVFP4:       attention_accum_v_fp_vnni_avx512<KVDType::Q8_NVFP4>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::Q8_NVINT4_2P:
+                        case KVDType::F16_NVINT4_2P:  attention_accum_v_nvint4_avx512<false>            (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::Q8_NVINT4_J2P:
+                        case KVDType::F16_NVINT4_J2P: attention_accum_v_nvint4_avx512<true>             (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::MXFP4:          attention_accum_v_fp_vnni_avx512<KVDType::MXFP4>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::FP8:            attention_accum_v_fp_vnni_avx512<KVDType::FP8>    (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        default:                      attention_accum_v_fp_vnni_avx512<KVDType::MXFP8>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                     }
                 } else
 #endif
                 {
                     switch (p.kv_dtype) {
                         case KVDType::NVFP4:
-                        case KVDType::F16_NVFP4: attention_accum_v_fp_direct_int<KVDType::NVFP4>  (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        case KVDType::Q8_NVFP4: attention_accum_v_fp_direct_int<KVDType::Q8_NVFP4>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        case KVDType::MXFP4:    attention_accum_v_fp_direct_int<KVDType::MXFP4>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        case KVDType::FP8:      attention_accum_v_fp_direct_int<KVDType::FP8>     (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
-                        default:                attention_accum_v_fp_direct_int<KVDType::MXFP8>   (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::F16_NVFP4:      attention_accum_v_fp_direct_int<KVDType::NVFP4>       (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::Q8_NVFP4:       attention_accum_v_fp_direct_int<KVDType::Q8_NVFP4>    (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::Q8_NVINT4_2P:
+                        case KVDType::F16_NVINT4_2P:  attention_accum_v_fp_direct_int<KVDType::Q8_NVINT4_2P>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::Q8_NVINT4_J2P:
+                        case KVDType::F16_NVINT4_J2P: attention_accum_v_fp_direct_int<KVDType::Q8_NVINT4_J2P>(o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::MXFP4:          attention_accum_v_fp_direct_int<KVDType::MXFP4>       (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        case KVDType::FP8:            attention_accum_v_fp_direct_int<KVDType::FP8>         (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
+                        default:                      attention_accum_v_fp_direct_int<KVDType::MXFP8>       (o_vec, scores.data(), inv, v_bytes, v_stride, p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim); break;
                     }
                 }
             } else

@@ -169,9 +169,9 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
     const uint32_t hd = cfg_.head_dim;
 
     // Verify VRAM headroom (~115 MiB needed for dense weights + 1-layer KV + 63 MiB GDN snapshot).
-    const std::size_t kv_stride = kv_head_stride_bytes(kv_dtype, hd);
-    const std::size_t kv_bytes = static_cast<std::size_t>(max_seq_len) * n_kvh * kv_stride;
-    const uint64_t est_need = 110ULL * 1024ULL * 1024ULL + 2u * kv_bytes;
+    const std::size_t k_bytes = static_cast<std::size_t>(max_seq_len) * n_kvh * kv_k_head_stride_bytes(kv_dtype, hd);
+    const std::size_t v_bytes = static_cast<std::size_t>(max_seq_len) * n_kvh * kv_v_head_stride_bytes(kv_dtype, hd);
+    const uint64_t est_need = 110ULL * 1024ULL * 1024ULL + k_bytes + v_bytes;
     if (dev.info().kind != DeviceKind::Cpu && dev.query_free_mem_bytes() < est_need) {
         SI_LOG_INFO("Qwen4 MTP blk.%u skipped (free VRAM %.1f MiB < %.1f MiB needed)",
                     cfg_.num_layers,
@@ -247,8 +247,8 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
     }
 
     // Allocate dedicated 1-layer KV cache for MTP attention.
-    auto kk = dev.allocate(kv_bytes, MemDomain::DeviceLocal);
-    auto kv = dev.allocate(kv_bytes, MemDomain::DeviceLocal);
+    auto kk = dev.allocate(k_bytes, MemDomain::DeviceLocal);
+    auto kv = dev.allocate(v_bytes, MemDomain::DeviceLocal);
     if (!kk || !kv) return Status::out_of_memory("MTP KV cache allocation failed");
     qwen4_mtp_.kv_k = std::move(*kk);
     qwen4_mtp_.kv_v = std::move(*kv);
@@ -393,7 +393,7 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
     qwen4_mtp_.active = true;
     SI_LOG_INFO("Loaded native Qwen4 MTP blk.%u (draft_k=%u, dense=VRAM, 256 experts=%s, KV=%.1f MiB, free_after=%.1f MiB)",
                 cfg_.num_layers, mtp_draft_k_, exp_loc_desc.c_str(),
-                static_cast<double>(2u * kv_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(k_bytes + v_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(dev.query_free_mem_bytes()) / (1024.0 * 1024.0));
     return Status::ok();
 }

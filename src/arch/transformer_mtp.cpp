@@ -302,7 +302,8 @@ Status TransformerModel::load_mtp_model(const std::string& mtp_gguf_path, uint32
 
     const bool has_q_gate = (!t_wq->shape.empty() && static_cast<uint64_t>(t_wq->shape[0]) == 2ULL * cfg_.num_heads * hd);
     mtp_.max_seq_len = kv_cache_.max_seq_len();
-    const std::size_t kv_head_stride = kv_head_stride_bytes(kv_cache_.kv_dtype(), hd);
+    const std::size_t k_head_stride = kv_k_head_stride_bytes(kv_cache_.kv_dtype(), hd);
+    const std::size_t v_head_stride = kv_v_head_stride_bytes(kv_cache_.kv_dtype(), hd);
 
     for (int r = 0; r < 2; ++r) {
         Device& d = *devs[r];
@@ -389,9 +390,10 @@ Status TransformerModel::load_mtp_model(const std::string& mtp_gguf_path, uint32
             }
         }
 
-        const std::size_t kv_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * kv_head_stride;
-        auto kk = d.allocate(kv_bytes, MemDomain::DeviceLocal); if (!kk) return kk.status();
-        auto kv = d.allocate(kv_bytes, MemDomain::DeviceLocal); if (!kv) return kv.status();
+        const std::size_t k_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * k_head_stride;
+        const std::size_t v_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * v_head_stride;
+        auto kk = d.allocate(k_bytes, MemDomain::DeviceLocal); if (!kk) return kk.status();
+        auto kv = d.allocate(v_bytes, MemDomain::DeviceLocal); if (!kv) return kv.status();
         mtp_.kv_k[r] = std::move(*kk);
         mtp_.kv_v[r] = std::move(*kv);
     }
@@ -550,7 +552,8 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
     }
 
     mtp_.max_seq_len = kv_cache_.max_seq_len();
-    const std::size_t kv_head_stride = kv_head_stride_bytes(kv_cache_.kv_dtype(), hd);
+    const std::size_t k_head_stride = kv_k_head_stride_bytes(kv_cache_.kv_dtype(), hd);
+    const std::size_t v_head_stride = kv_v_head_stride_bytes(kv_cache_.kv_dtype(), hd);
 
     for (int r = 0; r < 2; ++r) {
         Device& d = *devs[r];
@@ -625,9 +628,10 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
         lw.moe_down_exps   = std::move(*de);
         lw.moe_split_mxfp4 = use_split;
 
-        const std::size_t kv_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * kv_head_stride;
-        auto kk = d.allocate(kv_bytes, MemDomain::DeviceLocal); if (!kk) return kk.status();
-        auto kv = d.allocate(kv_bytes, MemDomain::DeviceLocal); if (!kv) return kv.status();
+        const std::size_t k_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * k_head_stride;
+        const std::size_t v_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * v_head_stride;
+        auto kk = d.allocate(k_bytes, MemDomain::DeviceLocal); if (!kk) return kk.status();
+        auto kv = d.allocate(v_bytes, MemDomain::DeviceLocal); if (!kv) return kv.status();
         mtp_.kv_k[r] = std::move(*kk);
         mtp_.kv_v[r] = std::move(*kv);
     }
