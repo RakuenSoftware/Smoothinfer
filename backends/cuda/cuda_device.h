@@ -892,7 +892,8 @@ private:
     Status launch_attention_reduce(const Buffer& po, const Buffer& ml, Buffer& out,
                                    uint32_t n_heads, uint32_t seq_q, uint32_t head_dim,
                                    uint32_t num_splits, uint32_t kv_dt,
-                                   uint32_t red_blk, bool use_pdl);
+                                   uint32_t red_blk, bool use_pdl,
+                                   RadGgmlQ8_1* out_q8 = nullptr);
     std::unordered_map<uint64_t, Nvfp4Plan> nvfp4_plan_cache_;
     std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> nvfp4_algo_cache_;
     BufferPtr phase_arena_;

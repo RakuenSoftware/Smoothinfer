@@ -128,21 +128,31 @@ void test_tier_parsing_and_policy() {
           p_qs16.policy_id != p_auto.policy_id && p_auto.policy_id != p_ovr.policy_id,
           "distinct policy ids");
 
-    // Adaptive qs_select_auto_kv_dtype across qs4 / qs6 / qs8
+    // Adaptive qs_select_auto_kv_dtype across qs4 / qs6 / qs8 (standard + high-sensitivity models)
     const uint64_t MiB = 1024ULL * 1024ULL;
     const char* rsn = nullptr;
     CHECK(qs_select_auto_kv_dtype(300 * MiB, 278 * MiB, 242 * MiB, 4096 * MiB, 4096u, &rsn) == KVDType::Q8_INT8,
           "auto selects qs8 with ample headroom and short ctx");
-    CHECK(qs_select_auto_kv_dtype(1100 * MiB, 1020 * MiB, 890 * MiB, 4096 * MiB, 16384u, &rsn) == KVDType::Q8_INT6,
-          "auto selects qs6 for medium/16K ctx");
+    CHECK(qs_select_auto_kv_dtype(1100 * MiB, 1020 * MiB, 890 * MiB, 4096 * MiB, 16384u, &rsn) == KVDType::Q8_INT8,
+          "auto selects qs8 for 16K ctx when <=45pct budget");
+    CHECK(qs_select_auto_kv_dtype(1600 * MiB, 1480 * MiB, 1290 * MiB, 4096 * MiB, 24576u, &rsn) == KVDType::Q8_INT6,
+          "auto selects qs6 for >16K ctx");
     CHECK(qs_select_auto_kv_dtype(700 * MiB, 650 * MiB, 560 * MiB, 1300 * MiB, 4096u, &rsn) == KVDType::Q8_INT6,
-          "auto selects qs6 when qs8 > 35%% budget but qs6 <= 70%%");
+          "auto selects qs6 when qs8 > 45pct budget but qs6 <= 75pct");
     CHECK(qs_select_auto_kv_dtype(1100 * MiB, 1020 * MiB, 890 * MiB, 1200 * MiB, 8192u, &rsn) == KVDType::Q8_INT4,
-          "auto downshifts to qs4 under >70%% VRAM pressure");
+          "auto downshifts to qs4 under >75pct VRAM pressure");
     CHECK(qs_select_auto_kv_dtype(200 * MiB, 185 * MiB, 160 * MiB, 0u, 2048u, &rsn) == KVDType::Q8_INT4,
           "auto downshifts to qs4 when weights exceed VRAM (budget=0)");
     CHECK(qs_select_auto_kv_dtype(2200 * MiB, 2040 * MiB, 1780 * MiB, 10240 * MiB, 32768u, &rsn) == KVDType::Q8_INT4,
           "auto downshifts to qs4 at >=32K ctx when KV > 512 MiB");
+    QsAutoHints sens{};
+    sens.high_sensitivity = true;
+    CHECK(qs_select_auto_kv_dtype(714 * MiB, 656 * MiB, 572 * MiB, 1013 * MiB, 4096u, &rsn, sens) == KVDType::Q8_INT8,
+          "high-sensitivity model prefers qs8 up to 80pct post-reserve budget (Gemma-4 12B 4K)");
+    CHECK(qs_select_auto_kv_dtype(880 * MiB, 815 * MiB, 710 * MiB, 1000 * MiB, 16384u, &rsn, sens) == KVDType::Q8_INT6,
+          "high-sensitivity model guards at qs6 up to 92pct budget");
+    CHECK(qs_select_auto_kv_dtype(980 * MiB, 940 * MiB, 820 * MiB, 1000 * MiB, 16384u, &rsn, sens) == KVDType::Q8_INT4,
+          "high-sensitivity model falls back to qs4 only when qs6 > 92pct");
 }
 
 void test_level_resolution_and_env_override() {

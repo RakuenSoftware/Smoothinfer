@@ -882,14 +882,25 @@ struct ModelLoader {
             const uint64_t need_weights = est_weights + reserve;
             avail_kv_budget = (free_mem > need_weights) ? (free_mem - need_weights) : 0u;
         }
+        uint32_t max_hd = cfg.head_dim;
+        for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+            max_hd = std::max(max_hd, cfg.layer_hd(l));
+        }
+        QsAutoHints hints{};
+        hints.high_sensitivity = (cfg.attn_logit_softcapping > 0.0f) || (max_hd >= 256u);
+        hints.is_moe = cfg.is_moe();
+        if (plan.embed_device) {
+            hints.has_fast_int4_decode = plan.embed_device->qs_caps().has_sm120_e0m3;
+        }
         const char* auto_reason = "";
-        const KVDType chosen = qs_select_auto_kv_dtype(kv_b8, kv_b6, kv_b4, avail_kv_budget, kv_max, &auto_reason);
-        SI_LOG_INFO("qs_auto: selected %s (kv_max=%u, qs8=%.1f MiB, qs6=%.1f MiB, qs4=%.1f MiB, kv_budget=%.1f MiB, mode=%s, reason=%s)",
+        const KVDType chosen = qs_select_auto_kv_dtype(kv_b8, kv_b6, kv_b4, avail_kv_budget, kv_max, &auto_reason, hints);
+        SI_LOG_INFO("qs_auto: selected %s (kv_max=%u, qs8=%.1f MiB, qs6=%.1f MiB, qs4=%.1f MiB, kv_budget=%.1f MiB, sens=%d, mode=%s, reason=%s)",
                     kv_dtype_name(chosen), kv_max,
                     static_cast<double>(kv_b8) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b6) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b4) / (1024.0 * 1024.0),
                     static_cast<double>(avail_kv_budget) / (1024.0 * 1024.0),
+                    hints.high_sensitivity ? 1 : 0,
                     post_weights ? "post_weights" : "pre_weights",
                     auto_reason);
         return chosen;
