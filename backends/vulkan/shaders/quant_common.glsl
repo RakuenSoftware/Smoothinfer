@@ -501,7 +501,7 @@ float load_v_elem(uint base_w, uint d, float sc) {
         uint n1   = (V[base_w + 1u + sc_w + lo_w + (d >> 3u)] >> sh) & 0x0Fu;
         int q0    = ((n0 & 8u) != 0u) ? -int(n0 & 7u) : int(n0 & 7u);
         int q1    = ((n1 & 8u) != 0u) ? -int(n1 & 7u) : int(n1 & 7u);
-        return float(q0 * 14 + q1) * (sc * fp8_e4m3_pos_to_f32(fp8) * (1.0 / 14.0));
+        return float(q0 * 15 + q1) * (sc * fp8_e4m3_pos_to_f32(fp8) * (1.0 / 15.0));
     }
     if (vdt == 13u) {
         uint blk  = d >> 4u;
@@ -657,7 +657,7 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             for (uint w = tid; w < tot_w; w += 32u) write_dst(is_v, dst_base + w, 0u);
             return true;
         }
-        float g = amax / (448.0 * 7.5);
+        float g = amax / (448.0 * (112.0 / 15.0));
         float inv_g = 1.0 / g;
         if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(g));
         if (tid < n_blks) {
@@ -674,7 +674,7 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             uint best_sc = 0u;
             uint bp0_lo = 0u, bp0_hi = 0u, bp1_lo = 0u, bp1_hi = 0u;
             if (bmax > 0.0) {
-                int base = int(f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.5));
+                int base = int(f32_to_fp8_e4m3_pos((bmax * inv_g) / (112.0 / 15.0)));
                 float best_err = 3.402823466e+38;
                 best_sc = uint(clamp(base, 1, 0x7E));
                 for (int dd = 0; dd <= 3; ++dd) {
@@ -688,12 +688,12 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
                             float x = bx[i];
                             float u = x * inv;
                             int q0 = vk_f32_to_e0m3_s32(u);
-                            int q1 = vk_f32_to_e0m3_s32((u - float(q0)) * 14.0);
+                            int q1 = vk_f32_to_e0m3_s32((u - float(q0)) * 15.0);
                             uint n0 = vk_s32_to_e0m3_nib(q0);
                             uint n1 = vk_s32_to_e0m3_nib(q1);
                             if (i < 8u) { p0_lo |= (n0 << (i * 4u)); p1_lo |= (n1 << (i * 4u)); }
                             else        { p0_hi |= (n0 << ((i - 8u) * 4u)); p1_hi |= (n1 << ((i - 8u) * 4u)); }
-                            float qt = float(q0) + (1.0 / 14.0) * float(q1);
+                            float qt = float(q0) + (1.0 / 15.0) * float(q1);
                             float e = x - sc * qt;
                             loss = fma(e, e, loss);
                             num  = fma(x, qt, num);

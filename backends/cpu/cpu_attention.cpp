@@ -1474,7 +1474,7 @@ static inline void attention_accum_v_nvint4_avx512(float* __restrict o_vec,
     const uint32_t dat_b  = (((hd + 1u) >> 1u) + 3u) & ~3u;
     const __m128i lut_e0m3 = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 0, -1, -2, -3, -4, -5, -6, -7);
     const __m128i m_lo     = _mm_set1_epi8(0x0F);
-    const __m512i v14      = _mm512_set1_epi32(14);
+    const __m512i v15      = _mm512_set1_epi32(15);
     __m512 o_acc[32];
     for (uint32_t b = 0u; b < n16; ++b) o_acc[b] = _mm512_setzero_ps();
 
@@ -1497,8 +1497,8 @@ static inline void attention_accum_v_nvint4_avx512(float* __restrict o_vec,
             const __m128i nb1 = _mm_unpacklo_epi8(_mm_and_si128(r1, m_lo), _mm_and_si128(_mm_srli_epi16(r1, 4), m_lo));
             const __m512i i1 = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut_e0m3, nb1));
             if constexpr (!IS_J2P) {
-                const __m512i comb = _mm512_add_epi32(_mm512_mullo_epi32(i0, v14), i1);
-                const float eff = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]) * (1.0f / 14.0f);
+                const __m512i comb = _mm512_add_epi32(_mm512_mullo_epi32(i0, v15), i1);
+                const float eff = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]) * (1.0f / 15.0f);
                 o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(comb), _mm512_set1_ps(eff), o_acc[b]);
             } else {
                 const float e0 = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]);
@@ -1611,7 +1611,7 @@ static inline void attention_accum_v_fp_direct_int(float* __restrict o_vec,
                 const uint8_t* p0_p = vp + 4u + sc_b16;
                 const uint8_t* p1_p = p0_p + dat_b;
                 for (uint32_t b = 0u; b < n_blks16; ++b) {
-                    const float eff = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(sc_p[b]) * (1.0f / 14.0f);
+                    const float eff = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(sc_p[b]) * (1.0f / 15.0f);
                     float* dst = o_vec + b * 16u;
                     const uint8_t* q0p = p0_p + b * 8u;
                     const uint8_t* q1p = p1_p + b * 8u;
@@ -1622,8 +1622,8 @@ static inline void attention_accum_v_fp_direct_int(float* __restrict o_vec,
                         const int32_t v0_1 = (a1 & 8u) ? -int32_t(a1 & 7u) : int32_t(a1 & 7u);
                         const int32_t v1_0 = (b0 & 8u) ? -int32_t(b0 & 7u) : int32_t(b0 & 7u);
                         const int32_t v1_1 = (b1 & 8u) ? -int32_t(b1 & 7u) : int32_t(b1 & 7u);
-                        dst[i * 2 + 0] += eff * static_cast<float>(v0_0 * 14 + v1_0);
-                        dst[i * 2 + 1] += eff * static_cast<float>(v0_1 * 14 + v1_1);
+                        dst[i * 2 + 0] += eff * static_cast<float>(v0_0 * 15 + v1_0);
+                        dst[i * 2 + 1] += eff * static_cast<float>(v0_1 * 15 + v1_1);
                     }
                 }
             } else {

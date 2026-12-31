@@ -3,7 +3,9 @@
 
 #include <cuda.h>
 #include <dlfcn.h>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 #if defined(SI_HAS_SM120_E0M3_CUBIN)
@@ -24,6 +26,7 @@ constexpr std::size_t sm120_fp4_dyn_smem() {
 
 struct CuDriverApi {
     using FnModuleLoadData  = CUresult (*)(CUmodule*, const void*);
+    using FnModuleUnload    = CUresult (*)(CUmodule);
     using FnModuleGetFunc   = CUresult (*)(CUfunction*, CUmodule, const char*);
     using FnFuncSetAttr     = CUresult (*)(CUfunction, CUfunction_attribute, int);
     using FnLaunchKernel    = CUresult (*)(CUfunction,
@@ -31,6 +34,7 @@ struct CuDriverApi {
                                            unsigned int, unsigned int, unsigned int,
                                            unsigned int, CUstream, void**, void**);
     FnModuleLoadData  module_load_data = nullptr;
+    FnModuleUnload    module_unload    = nullptr;
     FnModuleGetFunc   module_get_func  = nullptr;
     FnFuncSetAttr     func_set_attr    = nullptr;
     FnLaunchKernel    launch_kernel    = nullptr;
@@ -43,6 +47,7 @@ struct CuDriverApi {
             if (!lib) lib = ::dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
             if (!lib) return a;
             a.module_load_data = reinterpret_cast<FnModuleLoadData>(::dlsym(lib, "cuModuleLoadData"));
+            a.module_unload    = reinterpret_cast<FnModuleUnload>(::dlsym(lib, "cuModuleUnload"));
             a.module_get_func  = reinterpret_cast<FnModuleGetFunc>(::dlsym(lib, "cuModuleGetFunction"));
             a.func_set_attr    = reinterpret_cast<FnFuncSetAttr>(::dlsym(lib, "cuFuncSetAttribute"));
             a.launch_kernel    = reinterpret_cast<FnLaunchKernel>(::dlsym(lib, "cuLaunchKernel"));
@@ -52,6 +57,168 @@ struct CuDriverApi {
         return api;
     }
 };
+
+inline bool e0m3_sass_disabled_by_env() noexcept {
+    const char* v = std::getenv("SI_CUDA_DISABLE_E0M3_SASS");
+    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
+
+inline float host_ue4m3_to_f32(uint8_t b) noexcept {
+    b &= 0x7Fu;
+    const uint32_t e = (b >> 3u) & 0xFu;
+    const uint32_t m = b & 0x7u;
+    if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
+    if (e == 15u && m == 7u) return 448.0f;
+    return std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+}
+
+// Hardware instruction-level verification of patched SM120/SM121 OMMA.SF (E2M1 x E0M3).
+// Verifies all 16 E0M3 nibbles (0..15, including -0 and +/-7) and 4 varied UE4M3 block scales
+// against exact CPU E2M1 x E0M3, and explicitly rejects unpatched E2M1 x E2M1 execution.
+bool verify_sm120_e0m3_selftest(const CuDriverApi& api, CUmodule mod, int dev_id) {
+    CUfunction fn = nullptr;
+    if (api.module_get_func(&fn, mod, "si_e0m3_selftest") != CUDA_SUCCESS || !fn) {
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test: missing si_e0m3_selftest symbol on cuda:%d; falling back to non-SASS path\n", dev_id);
+        return false;
+    }
+    static constexpr float kE2M1[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    static constexpr float kE0M3[16] = {
+         0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
+        -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -5.0f, -6.0f, -7.0f,
+    };
+    static constexpr uint8_t kSfA[4] = { 0x30u, 0x38u, 0x3Cu, 0x40u }; // 0.5, 1.0, 1.5, 2.0
+    static constexpr uint8_t kSfB[4] = { 0x28u, 0x34u, 0x38u, 0x42u }; // 0.25, 0.75, 1.0, 2.5
+
+    uint8_t matA[16][64], matB[64][8];
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        for (uint32_t k = 0u; k < 64u; ++k) {
+            matA[r][k] = static_cast<uint8_t>((r * 5u + k * 3u + 1u) & 0x0Fu);
+        }
+    }
+    for (uint32_t k = 0u; k < 64u; ++k) {
+        for (uint32_t n = 0u; n < 8u; ++n) {
+            matB[k][n] = static_cast<uint8_t>((k * 7u + n * 5u + 3u) & 0x0Fu);
+        }
+    }
+
+    uint32_t hA[32 * 4] = {}, hB[32 * 2] = {}, hSfa[32] = {}, hSfb[32] = {};
+    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+        const uint32_t grp = lane >> 2u;
+        const uint32_t tig = lane & 3u;
+        const uint32_t r0 = grp, r1 = grp + 8u;
+        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, b0 = 0u, b1 = 0u;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t k0 = tig * 8u + j;
+            const uint32_t k1 = 32u + tig * 8u + j;
+            w0 |= static_cast<uint32_t>(matA[r0][k0]) << (j * 4u);
+            w1 |= static_cast<uint32_t>(matA[r1][k0]) << (j * 4u);
+            w2 |= static_cast<uint32_t>(matA[r0][k1]) << (j * 4u);
+            w3 |= static_cast<uint32_t>(matA[r1][k1]) << (j * 4u);
+            b0 |= static_cast<uint32_t>(matB[k0][grp]) << (j * 4u);
+            b1 |= static_cast<uint32_t>(matB[k1][grp]) << (j * 4u);
+        }
+        hA[lane * 4u + 0u] = w0; hA[lane * 4u + 1u] = w1;
+        hA[lane * 4u + 2u] = w2; hA[lane * 4u + 3u] = w3;
+        hB[lane * 2u + 0u] = b0; hB[lane * 2u + 1u] = b1;
+        const uint32_t r_sf = grp + ((tig & 1u) << 3u);
+        uint32_t sa = 0u, sb = 0u;
+        for (uint32_t kb = 0u; kb < 4u; ++kb) {
+            sa |= static_cast<uint32_t>(kSfA[(kb + r_sf) & 3u]) << (kb * 8u);
+            sb |= static_cast<uint32_t>(kSfB[(kb + grp)  & 3u]) << (kb * 8u);
+        }
+        hSfa[lane] = sa;
+        hSfb[lane] = sb;
+    }
+
+    uint32_t *dA = nullptr, *dB = nullptr, *dSfa = nullptr, *dSfb = nullptr;
+    float* dD = nullptr;
+    auto cleanup = [&]() {
+        if (dA)   cudaFree(dA);
+        if (dB)   cudaFree(dB);
+        if (dSfa) cudaFree(dSfa);
+        if (dSfb) cudaFree(dSfb);
+        if (dD)   cudaFree(dD);
+    };
+    if (cudaMalloc(&dA,   sizeof(hA))   != cudaSuccess ||
+        cudaMalloc(&dB,   sizeof(hB))   != cudaSuccess ||
+        cudaMalloc(&dSfa, sizeof(hSfa)) != cudaSuccess ||
+        cudaMalloc(&dSfb, sizeof(hSfb)) != cudaSuccess ||
+        cudaMalloc(&dD,   128u * sizeof(float)) != cudaSuccess) {
+        cleanup();
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test: cudaMalloc failed on cuda:%d; falling back to non-SASS path\n", dev_id);
+        return false;
+    }
+    if (cudaMemcpy(dA,   hA,   sizeof(hA),   cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dB,   hB,   sizeof(hB),   cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dSfa, hSfa, sizeof(hSfa), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dSfb, hSfb, sizeof(hSfb), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(dD,   0,    128u * sizeof(float))                 != cudaSuccess) {
+        cleanup();
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test: cudaMemcpy failed on cuda:%d; falling back to non-SASS path\n", dev_id);
+        return false;
+    }
+
+    void* args[5] = { &dA, &dB, &dSfa, &dSfb, &dD };
+    if (api.launch_kernel(fn, 1u, 1u, 1u, 32u, 1u, 1u, 0u, nullptr, args, nullptr) != CUDA_SUCCESS ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        cleanup();
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test: kernel execution failed on cuda:%d; falling back to non-SASS path\n", dev_id);
+        return false;
+    }
+
+    float hD[128] = {};
+    const bool cp_ok = (cudaMemcpy(hD, dD, sizeof(hD), cudaMemcpyDeviceToHost) == cudaSuccess);
+    cleanup();
+    if (!cp_ok) {
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test: D2H copy failed on cuda:%d; falling back to non-SASS path\n", dev_id);
+        return false;
+    }
+
+    float max_err_e0m3 = 0.0f;
+    float max_ref_e0m3 = 0.0f;
+    float max_diff_e2m1 = 0.0f;
+    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+        const uint32_t grp = lane >> 2u;
+        const uint32_t tig = lane & 3u;
+        const uint32_t rows[4] = { grp, grp, grp + 8u, grp + 8u };
+        const uint32_t cols[4] = { tig * 2u, tig * 2u + 1u, tig * 2u, tig * 2u + 1u };
+        for (uint32_t idx = 0u; idx < 4u; ++idx) {
+            const uint32_t r = rows[idx];
+            const uint32_t n = cols[idx];
+            double ref_e0m3 = 0.0, ref_e2m1 = 0.0;
+            for (uint32_t kb = 0u; kb < 4u; ++kb) {
+                const double s = static_cast<double>(host_ue4m3_to_f32(kSfA[(kb + r) & 3u])) *
+                                 static_cast<double>(host_ue4m3_to_f32(kSfB[(kb + n) & 3u]));
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint32_t k = kb * 16u + j;
+                    const double a = static_cast<double>(kE2M1[matA[r][k]]);
+                    ref_e0m3 += s * a * static_cast<double>(kE0M3[matB[k][n]]);
+                    ref_e2m1 += s * a * static_cast<double>(kE2M1[matB[k][n]]);
+                }
+            }
+            const float got = hD[lane * 4u + idx];
+            if (!std::isfinite(got)) {
+                std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test: non-finite output on cuda:%d (r=%u n=%u); falling back to non-SASS path\n", dev_id, r, n);
+                return false;
+            }
+            max_err_e0m3  = std::fmax(max_err_e0m3,  std::fabs(got - static_cast<float>(ref_e0m3)));
+            max_ref_e0m3  = std::fmax(max_ref_e0m3,  std::fabs(static_cast<float>(ref_e0m3)));
+            max_diff_e2m1 = std::fmax(max_diff_e2m1, std::fabs(got - static_cast<float>(ref_e2m1)));
+        }
+    }
+    const float rel_err = (max_ref_e0m3 > 0.0f) ? (max_err_e0m3 / max_ref_e0m3) : max_err_e0m3;
+    if (!(rel_err < 1.0e-5f && max_diff_e2m1 > 1.0f)) {
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 self-test FAILED on cuda:%d (max_err=%.6e rel=%.6e diff_vs_e2m1=%.4f); falling back to non-SASS path\n",
+                    dev_id, max_err_e0m3, rel_err, max_diff_e2m1);
+        return false;
+    }
+    std::fprintf(stderr, "[INFO ] SM120 E0M3 OMMA.SF hardware self-test PASSED on cuda:%d (rel_err=%.2e, diff_vs_e2m1=%.2f)\n",
+                dev_id, rel_err, max_diff_e2m1);
+    return true;
+}
 
 struct Sm120E0m3DeviceState {
     bool attempted = false;
@@ -155,6 +322,11 @@ bool prewarm_sm120_e0m3(int dev_id, int cc_major, int cc_minor) {
     if (st.attempted) return st.loaded;
     st.attempted = true;
 
+    if (e0m3_sass_disabled_by_env()) {
+        std::fprintf(stderr, "[INFO ] SM120 E0M3 SASS disabled via SI_CUDA_DISABLE_E0M3_SASS on cuda:%d; using supported non-SASS fallback\n", dev_id);
+        return false;
+    }
+
     const auto& api = CuDriverApi::get();
     if (!api.ready) return false;
 
@@ -163,6 +335,11 @@ bool prewarm_sm120_e0m3(int dev_id, int cc_major, int cc_minor) {
 
     CUmodule mod = nullptr;
     if (api.module_load_data(&mod, cubin) != CUDA_SUCCESS || !mod) {
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 cuModuleLoadData failed on cuda:%d; falling back to non-SASS path\n", dev_id);
+        return false;
+    }
+    if (!verify_sm120_e0m3_selftest(api, mod, dev_id)) {
+        if (api.module_unload) (void)api.module_unload(mod);
         return false;
     }
     st.mod = mod;
@@ -171,6 +348,9 @@ bool prewarm_sm120_e0m3(int dev_id, int cc_major, int cc_minor) {
         !init_e0m3_hd<128u>(api, st, 1) ||
         !init_e0m3_hd<256u>(api, st, 2) ||
         !init_e0m3_hd<512u>(api, st, 3)) {
+        std::fprintf(stderr, "[WARN ] SM120 E0M3 kernel init failed on cuda:%d; unloading and falling back to non-SASS path\n", dev_id);
+        if (api.module_unload) (void)api.module_unload(mod);
+        st.mod = nullptr;
         return false;
     }
     st.loaded = true;

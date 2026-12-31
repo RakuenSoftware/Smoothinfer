@@ -65,3 +65,24 @@ SI_DEF_E0M3_ALL_FOR_HD(64)
 SI_DEF_E0M3_ALL_FOR_HD(128)
 SI_DEF_E0M3_ALL_FOR_HD(256)
 SI_DEF_E0M3_ALL_FOR_HD(512)
+
+// Instruction-level startup self-test kernel for patched OMMA.SF (E2M1 x E0M3).
+// Patched by tools/patch_sm120_e0m3_cubin.py identically to all production kernels.
+extern "C" __global__ void si_e0m3_selftest(
+    const uint32_t* __restrict__ A,
+    const uint32_t* __restrict__ B,
+    const uint32_t* __restrict__ sfa,
+    const uint32_t* __restrict__ sfb,
+    float* __restrict__ D) {
+    const uint32_t lane = threadIdx.x & 31u;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    si::gpu::fa2_mma_m16n8k64_e2m1(
+        d0, d1, d2, d3,
+        A[lane * 4u + 0u], A[lane * 4u + 1u], A[lane * 4u + 2u], A[lane * 4u + 3u],
+        B[lane * 2u + 0u], B[lane * 2u + 1u],
+        sfa[lane], sfb[lane]);
+    D[lane * 4u + 0u] = d0;
+    D[lane * 4u + 1u] = d1;
+    D[lane * 4u + 2u] = d2;
+    D[lane * 4u + 3u] = d3;
+}

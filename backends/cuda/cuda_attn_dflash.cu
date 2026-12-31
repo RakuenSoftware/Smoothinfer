@@ -41,7 +41,7 @@ inline uint32_t sm120_fp4_br(uint32_t hd, uint32_t dt, bool hq) {
     (void)hq;
     const uint32_t bdt = sm120_base_kv_dt(dt);
     if (hd == 64u)  return 128u;               // kDWarps=1
-    if (hd == 128u) return (bdt == 9u || dt >= 11u) ? 64u : 128u; // dt=9 & E0M3: kBr=64 (zero spills, 2-plane VT!)
+    if (hd == 128u) return (bdt == 9u) ? 64u : 128u; // dt=9: kBr=64 (2 CTAs/SM); dt=10/5: kBr=128 (2x Q-rows!)
     if (hd == 512u && bdt == 10u) return 16u;  // kDWarps=8 (91.7 KB SMEM <= 99 KB, native OMMA.SF!)
     return 32u;                                // kDWarps=4 for HD=256 and HD=512(dt=5/9)
 }
@@ -66,7 +66,7 @@ inline std::size_t sm120_fp4_total_smem(uint32_t hd, uint32_t dt, bool hq) {
     const std::size_t k_reg_b = (d_warps > 1u && k_b < 16384u) ? std::size_t{16384u} : k_b;
     const std::size_t vt_planes = (dt >= 11u && dt <= 14u && hd <= 256u) ? 2u : 1u;
     const std::size_t vt_b = vt_planes * static_cast<std::size_t>(hd) * 9u * sizeof(uint32_t);
-    const bool alias_kv = (hd == 512u) || (hd == 256u && bdt == 10u);
+    const bool alias_kv = (hd == 512u) || (hd == 256u && bdt == 10u) || (hd == 128u && bdt == 10u && dt >= 11u && dt <= 14u);
     const std::size_t dyn_b = alias_kv
         ? (((q_b + 15u) & ~std::size_t{15u}) + std::max(k_reg_b, vt_b))
         : (((q_b + k_reg_b + 15u) & ~std::size_t{15u}) + vt_b);

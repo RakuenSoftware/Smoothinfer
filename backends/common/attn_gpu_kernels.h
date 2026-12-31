@@ -503,7 +503,7 @@ __device__ __forceinline__ float kv_load_elem(const uint32_t* buf, uint32_t base
         const uint32_t n1   = (buf[base_w + 1u + sc_w + lo_w + (d >> 3u)] >> sh) & 0x0Fu;
         const int32_t q0    = (n0 & 8u) ? -static_cast<int32_t>(n0 & 7u) : static_cast<int32_t>(n0 & 7u);
         const int32_t q1    = (n1 & 8u) ? -static_cast<int32_t>(n1 & 7u) : static_cast<int32_t>(n1 & 7u);
-        return static_cast<float>(q0 * 14 + q1) * (sc * kv_fp8_e4m3_pos_to_f32(fp8) * (1.0f / 14.0f));
+        return static_cast<float>(q0 * 15 + q1) * (sc * kv_fp8_e4m3_pos_to_f32(fp8) * (1.0f / 15.0f));
     }
     if (kv_dtype == 13u || kv_dtype == 14u) {
         const uint32_t blk  = d >> 4u;
@@ -3728,14 +3728,14 @@ __device__ __forceinline__ uint32_t kv_s32_to_e0m3_nib(int32_t q) {
     return (q < 0) ? (8u | static_cast<uint32_t>(-q)) : (static_cast<uint32_t>(q) & 7u);
 }
 
-// Bit-identical to CPU Option A: Shared-2P Rescaled E0M3 INT4 V (radix 14, max_q=7.5)
+// Bit-identical to CPU Option A: Shared-2P Rescaled E0M3 INT4 V (bijective radix 15, 225 levels, max_q=112/15)
 __device__ __forceinline__ void kv_nvint4_2p_cta_dev(
     const float* __restrict__ s_head, uint32_t* __restrict__ dst,
     uint32_t head_dim, uint32_t tid, float* __restrict__ s_red)
 {
-    constexpr float kRadix = 14.0f;
-    constexpr float kInvRadix = 1.0f / 14.0f;
-    constexpr float kMaxQ = 7.5f;
+    constexpr float kRadix = 15.0f;
+    constexpr float kInvRadix = 1.0f / 15.0f;
+    constexpr float kMaxQ = 112.0f / 15.0f;
     const uint32_t n_blks = (head_dim + 15u) >> 4u;
     const uint32_t sc_w   = (n_blks + 3u) >> 2u;
     const uint32_t dat_w  = (((head_dim + 1u) >> 1u) + 3u) >> 2u;

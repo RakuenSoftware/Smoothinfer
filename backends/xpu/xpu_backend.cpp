@@ -356,7 +356,7 @@ inline float kv_load_elem_xpu(const uint32_t* buf, uint32_t base_w, uint32_t d,
         const uint32_t n1   = (buf[base_w + 1u + sc_w + lo_w + (d >> 3u)] >> sh) & 0x0Fu;
         const int32_t q0    = (n0 & 8u) ? -static_cast<int32_t>(n0 & 7u) : static_cast<int32_t>(n0 & 7u);
         const int32_t q1    = (n1 & 8u) ? -static_cast<int32_t>(n1 & 7u) : static_cast<int32_t>(n1 & 7u);
-        return static_cast<float>(q0 * 14 + q1) * (sc * xpu_fp8_e4m3_pos_to_f32(fp8) * (1.0f / 14.0f));
+        return static_cast<float>(q0 * 15 + q1) * (sc * xpu_fp8_e4m3_pos_to_f32(fp8) * (1.0f / 15.0f));
     }
     if (kv_dt == 13u || kv_dt == 14u) {
         const uint32_t blk  = d >> 4u;
@@ -878,7 +878,7 @@ public:
                     for (uint32_t w = 0u; w < tot_w; ++w) dst[w] = 0u;
                     return;
                 }
-                const float g = amax / (448.0f * 7.5f);
+                const float g = amax / (448.0f * (112.0f / 15.0f));
                 const float inv_g = 1.0f / g;
                 uint32_t gu = 0u;
                 std::memcpy(&gu, &g, sizeof(gu));
@@ -892,7 +892,7 @@ public:
                     for (uint32_t i = 0u; i < blen; ++i) bmax = sycl::fmax(bmax, sycl::fabs(buf[d0 + i]));
                     uint32_t best_sc = 0u, bp0_lo = 0u, bp0_hi = 0u, bp1_lo = 0u, bp1_hi = 0u;
                     if (bmax > 0.0f) {
-                        const int base = static_cast<int>(xpu_f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.5f));
+                        const int base = static_cast<int>(xpu_f32_to_fp8_e4m3_pos((bmax * inv_g) / (112.0f / 15.0f)));
                         float best_err = 3.402823466e+38f;
                         best_sc = static_cast<uint32_t>(base < 1 ? 1 : (base > 0x7E ? 0x7E : base));
                         for (int dd = 0; dd <= 3; ++dd) {
@@ -908,14 +908,14 @@ public:
                                 float r0 = sycl::rint(u);
                                 if (r0 > 7.0f) r0 = 7.0f; else if (r0 < -7.0f) r0 = -7.0f;
                                 const int32_t q0 = static_cast<int32_t>(r0);
-                                float r1 = sycl::rint((u - static_cast<float>(q0)) * 14.0f);
+                                float r1 = sycl::rint((u - static_cast<float>(q0)) * 15.0f);
                                 if (r1 > 7.0f) r1 = 7.0f; else if (r1 < -7.0f) r1 = -7.0f;
                                 const int32_t q1 = static_cast<int32_t>(r1);
                                 const uint32_t n0 = (q0 < 0) ? (8u | static_cast<uint32_t>(-q0)) : (static_cast<uint32_t>(q0) & 7u);
                                 const uint32_t n1 = (q1 < 0) ? (8u | static_cast<uint32_t>(-q1)) : (static_cast<uint32_t>(q1) & 7u);
                                 if (i < 8u) { p0_lo |= (n0 << (i * 4u)); p1_lo |= (n1 << (i * 4u)); }
                                 else        { p0_hi |= (n0 << ((i - 8u) * 4u)); p1_hi |= (n1 << ((i - 8u) * 4u)); }
-                                const float qt = static_cast<float>(q0) + (1.0f / 14.0f) * static_cast<float>(q1);
+                                const float qt = static_cast<float>(q0) + (1.0f / 15.0f) * static_cast<float>(q1);
                                 const float e = x - sc * qt;
                                 loss += e * e; num += x * qt; den += qt * qt;
                             }

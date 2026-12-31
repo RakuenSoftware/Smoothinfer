@@ -153,11 +153,11 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                      uint32_t n_heads, uint32_t head_dim) noexcept {
     const std::size_t stride = kv_head_stride_bytes(dt, head_dim);
     if (dt == KVDType::Q8_NVINT4_2P || dt == KVDType::F16_NVINT4_2P) {
-        // Option A: Shared-2P Rescaled E0M3 INT4 V (radix 14, max_q = 7.5):
-        //   V[d] = g * ue4m3(s[b]) * (q0[d] + (1/14) * q1[d]), q0,q1 in [-7, +7]
-        constexpr float kRadix = 14.0f;
-        constexpr float kInvRadix = 1.0f / 14.0f;
-        constexpr float kMaxQ = 7.5f;
+        // Option A: Shared-2P Rescaled E0M3 INT4 V (bijective radix 15, 225 levels [-112..+112], max_q = 112/15):
+        //   V[d] = g * ue4m3(s[b]) * (q0[d] + (1/15) * q1[d]), q0,q1 in [-7, +7]
+        constexpr float kRadix = 15.0f;
+        constexpr float kInvRadix = 1.0f / 15.0f;
+        constexpr float kMaxQ = 112.0f / 15.0f;
         const uint32_t n_blks = (head_dim + 15u) >> 4u;
         const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
         const std::size_t dat_bytes = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
@@ -587,7 +587,7 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
         const uint8_t* p0_p = src + 4u + sc_bytes;
         const uint8_t* p1_p = p0_p + dat_bytes;
         for (uint32_t b = 0u; b < n_blks; ++b) {
-            const float eff = g * fp8_e4m3_pos_to_f32(sc_p[b]) * (1.0f / 14.0f);
+            const float eff = g * fp8_e4m3_pos_to_f32(sc_p[b]) * (1.0f / 15.0f);
             const uint32_t d0 = b << 4u;
             const uint32_t d1 = std::min(d0 + 16u, head_dim);
             for (uint32_t d = d0; d < d1; ++d) {
@@ -596,7 +596,7 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
                 const uint32_t n1 = (p1_p[d >> 1u] >> sh) & 0x0Fu;
                 const int32_t q0 = (n0 & 8u) ? -static_cast<int32_t>(n0 & 7u) : static_cast<int32_t>(n0 & 7u);
                 const int32_t q1 = (n1 & 8u) ? -static_cast<int32_t>(n1 & 7u) : static_cast<int32_t>(n1 & 7u);
-                dst[d] = static_cast<float>(q0 * 14 + q1) * eff;
+                dst[d] = static_cast<float>(q0 * 15 + q1) * eff;
             }
         }
         return;
