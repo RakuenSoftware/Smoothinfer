@@ -1026,8 +1026,14 @@ int main() {
                     dst_dev8->info().id.c_str(), static_cast<unsigned long long>(xfer8));
     }
 
-    // M9: Native E0M3 Signed-Magnitude INT4 2-Plane KV (Q8/F16 x NVINT4_2P / NVINT4_J2P) 5-Backend Parity
+    // M9: Canonical Cross-Backend Signed-Magnitude INT4 2-Plane KV (Q8/F16 x INT4_2P / INT4_J2P) 5-Backend Parity
     {
+        // Verify legacy/NVIDIA aliases map to canonical INT4 enums
+        si::KVDType alias_dt = si::KVDType::F32;
+        check(si::parse_kv_dtype("q8-nvint4", alias_dt) && alias_dt == si::KVDType::Q8_INT4_2P, "M9 alias q8-nvint4");
+        check(si::parse_kv_dtype("f16-int4-2p", alias_dt) && alias_dt == si::KVDType::F16_INT4_2P, "M9 alias f16-int4-2p");
+        check(si::parse_kv_dtype("q8-nvint4-j2p", alias_dt) && alias_dt == si::KVDType::Q8_INT4_J2P, "M9 alias q8-nvint4-j2p");
+        check(si::parse_kv_dtype("f16-nvint4-j2p", alias_dt) && alias_dt == si::KVDType::F16_INT4_J2P, "M9 alias f16-nvint4-j2p");
         struct M9Cfg {
             si::KVDType dt;
             const char* parse_s;
@@ -1035,10 +1041,10 @@ int main() {
             std::size_t v128;
         };
         const M9Cfg cfgs[4] = {
-            {si::KVDType::Q8_NVINT4_2P,   "q8-nvint4",      136u, 140u},
-            {si::KVDType::F16_NVINT4_2P,  "f16-nvint4",     256u, 140u},
-            {si::KVDType::Q8_NVINT4_J2P,  "q8-nvint4-j2p",  136u, 148u},
-            {si::KVDType::F16_NVINT4_J2P, "f16-nvint4-j2p", 256u, 148u},
+            {si::KVDType::Q8_INT4_2P,   "q8-int4",      136u, 140u},
+            {si::KVDType::F16_INT4_2P,  "f16-int4",     256u, 140u},
+            {si::KVDType::Q8_INT4_J2P,  "q8-int4-j2p",  136u, 148u},
+            {si::KVDType::F16_INT4_J2P, "f16-int4-j2p", 256u, 148u},
         };
         for (const auto& mc : cfgs) {
             si::KVDType pdt = si::KVDType::F32;
@@ -1163,7 +1169,7 @@ int main() {
                 }
             }
         }
-        std::printf("  [M9] NVINT4 2P/J2P (276/396/284/404 B/hd @ HD=128) parity across HD=64..512 PASS\n");
+        std::printf("  [M9] INT4 2P/J2P (276/396/284/404 B/hd @ HD=128) parity across HD=64..512 PASS\n");
     }
 
     if (g_fail == 0) {

@@ -179,10 +179,10 @@ enum class KVDType : uint32_t {
     MXFP4          = 8,
     Q8_NVFP4       = 9,
     F16_NVFP4      = 10,
-    Q8_NVINT4_2P   = 11, // Option A: Q8_0 K (136B) + Shared-2P Rescaled E0M3 INT4 V (140B, radix 14) = 276 B/hd
-    F16_NVINT4_2P  = 12, // Option A: F16  K (256B) + Shared-2P Rescaled E0M3 INT4 V (140B, radix 14) = 396 B/hd
-    Q8_NVINT4_J2P  = 13, // Option B: Q8_0 K (136B) + Joint-2P  Rescaled E0M3 INT4 V (148B, indep s0/s1) = 284 B/hd
-    F16_NVINT4_J2P = 14, // Option B: F16  K (256B) + Joint-2P  Rescaled E0M3 INT4 V (148B, indep s0/s1) = 404 B/hd
+    Q8_INT4_2P     = 11, // Option A: Q8_0 K (136B) + Shared-2P Signed-Mag INT4 V (140B, bijective R=15) = 276 B/hd
+    F16_INT4_2P    = 12, // Option A: F16  K (256B) + Shared-2P Signed-Mag INT4 V (140B, bijective R=15) = 396 B/hd
+    Q8_INT4_J2P    = 13, // Option B: Q8_0 K (136B) + Joint-2P  Signed-Mag INT4 V (148B, indep s0/s1) = 284 B/hd
+    F16_INT4_J2P   = 14, // Option B: F16  K (256B) + Joint-2P  Signed-Mag INT4 V (148B, indep s0/s1) = 404 B/hd
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -198,10 +198,10 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::MXFP4:          return "mxfp4";
         case KVDType::Q8_NVFP4:       return "q8-nvfp4";
         case KVDType::F16_NVFP4:      return "f16-nvfp4";
-        case KVDType::Q8_NVINT4_2P:   return "q8-nvint4";
-        case KVDType::F16_NVINT4_2P:  return "f16-nvint4";
-        case KVDType::Q8_NVINT4_J2P:  return "q8-nvint4-j2p";
-        case KVDType::F16_NVINT4_J2P: return "f16-nvint4-j2p";
+        case KVDType::Q8_INT4_2P:     return "q8-int4";
+        case KVDType::F16_INT4_2P:    return "f16-int4";
+        case KVDType::Q8_INT4_J2P:    return "q8-int4-j2p";
+        case KVDType::F16_INT4_J2P:   return "f16-int4-j2p";
     }
     return "unknown";
 }
@@ -223,38 +223,38 @@ inline uint32_t w8a8_scale_policy_id(W8A8ActMode mode, float static_scale) noexc
     return (h <= 1u) ? (h + 2u) : h;
 }
 
-inline constexpr bool kv_dtype_is_nvint4(KVDType dt) noexcept {
-    return dt == KVDType::Q8_NVINT4_2P || dt == KVDType::F16_NVINT4_2P ||
-           dt == KVDType::Q8_NVINT4_J2P || dt == KVDType::F16_NVINT4_J2P;
+inline constexpr bool kv_dtype_is_int4_2p(KVDType dt) noexcept {
+    return dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P ||
+           dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P;
 }
 
-inline constexpr bool kv_dtype_is_nvint4_j2p(KVDType dt) noexcept {
-    return dt == KVDType::Q8_NVINT4_J2P || dt == KVDType::F16_NVINT4_J2P;
+inline constexpr bool kv_dtype_is_int4_j2p(KVDType dt) noexcept {
+    return dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P;
 }
 
 inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
     return dt == KVDType::NVFP4 || dt == KVDType::FP8 || dt == KVDType::MXFP8 ||
            dt == KVDType::MXFP4 || dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4 ||
-           kv_dtype_is_nvint4(dt);
+           kv_dtype_is_int4_2p(dt);
 }
 
 inline constexpr KVDType kv_k_dtype(KVDType dt) noexcept {
-    if (dt == KVDType::F16_NVFP4 || dt == KVDType::F16_NVINT4_2P || dt == KVDType::F16_NVINT4_J2P)
+    if (dt == KVDType::F16_NVFP4 || dt == KVDType::F16_INT4_2P || dt == KVDType::F16_INT4_J2P)
         return KVDType::F16;
-    if (dt == KVDType::Q8_NVINT4_2P || dt == KVDType::Q8_NVINT4_J2P)
+    if (dt == KVDType::Q8_INT4_2P || dt == KVDType::Q8_INT4_J2P)
         return KVDType::Q8_NVFP4;
     return dt;
 }
 
 inline constexpr KVDType kv_v_dtype(KVDType dt) noexcept {
     if (dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4) return KVDType::NVFP4;
-    if (dt == KVDType::Q8_NVINT4_2P || dt == KVDType::F16_NVINT4_2P) return KVDType::Q8_NVINT4_2P;
-    if (dt == KVDType::Q8_NVINT4_J2P || dt == KVDType::F16_NVINT4_J2P) return KVDType::Q8_NVINT4_J2P;
+    if (dt == KVDType::Q8_INT4_2P || dt == KVDType::F16_INT4_2P) return KVDType::Q8_INT4_2P;
+    if (dt == KVDType::Q8_INT4_J2P || dt == KVDType::F16_INT4_J2P) return KVDType::Q8_INT4_J2P;
     return dt;
 }
 
 inline constexpr bool kv_dtype_is_mixed(KVDType dt) noexcept {
-    return dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4 || kv_dtype_is_nvint4(dt);
+    return dt == KVDType::Q8_NVFP4 || dt == KVDType::F16_NVFP4 || kv_dtype_is_int4_2p(dt);
 }
 
 inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
@@ -294,17 +294,17 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
             const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
             return sc_b + dat_b;
         }
-        case KVDType::Q8_NVINT4_2P:
-        case KVDType::F16_NVINT4_2P: {
-            // Canonical Shared-2P Rescaled E0M3 INT4 V: 4B f32 g + align4(ceil(hd/16)) UE4M3 s + 2 * align4(ceil(hd/2)) E0M3 planes
+        case KVDType::Q8_INT4_2P:
+        case KVDType::F16_INT4_2P: {
+            // Canonical Shared-2P Signed-Magnitude INT4 V: 4B f32 g + align4(ceil(hd/16)) UE4M3 s + 2 * align4(ceil(hd/2)) signed-mag INT4 planes
             const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 15u) / 16u;
             const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
             const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
             return 4u + sc_b + 2u * dat_b;
         }
-        case KVDType::Q8_NVINT4_J2P:
-        case KVDType::F16_NVINT4_J2P: {
-            // Canonical Joint-2P Rescaled E0M3 INT4 V: 4B f32 g + 2 * align4(ceil(hd/16)) UE4M3 s0,s1 + 2 * align4(ceil(hd/2)) E0M3 planes
+        case KVDType::Q8_INT4_J2P:
+        case KVDType::F16_INT4_J2P: {
+            // Canonical Joint-2P Signed-Magnitude INT4 V: 4B f32 g + 2 * align4(ceil(hd/16)) UE4M3 s0,s1 + 2 * align4(ceil(hd/2)) signed-mag INT4 planes
             const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 15u) / 16u;
             const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
             const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
