@@ -2252,7 +2252,9 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
             max_prefill_chunk = 2048u;
         } else if (fv >= (960ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 1536u;
-        } else if (fv >= (512ULL * 1024ULL * 1024ULL)) {
+        } else if (fv >= (512ULL * 1024ULL * 1024ULL) ||
+                   (cfg_.is_moe() && cfg_.hidden_size <= 2048u && cfg_.moe_intermediate_size <= 512u &&
+                    fv >= (320ULL * 1024ULL * 1024ULL))) {
             max_prefill_chunk = 1024u;
         } else if (fv >= (320ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 512u;

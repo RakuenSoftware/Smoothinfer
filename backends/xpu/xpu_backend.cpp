@@ -1013,7 +1013,7 @@ public:
                     float zf = 0.5f * (vmin + vmax);
                     if (vmax > vmin) {
                         sc = (vmax - vmin) * inv_l;
-                        for (int it = 0; it < 2; ++it) {
+                        for (int it = 0; it < 4; ++it) {
                             float inv = (sc > 1.0e-30f) ? (1.0f / sc) : 0.0f; if (inv > 0.0f) inv = sycl::fma(sycl::fma(-sc, inv, 1.0f), inv, inv);
                             float q_sum = 0.0f, qq_sum = 0.0f, xq_sum = 0.0f;
                             for (uint32_t i = 0u; i < blen; ++i) {
@@ -1059,14 +1059,27 @@ public:
                     int32_t su_i = (gs_f > 0.0f) ? static_cast<int32_t>(sycl::rint(sc_f[b] * inv_gs)) : 0;
                     if (su_i < 0) su_i = 0;
                     if (su_i > 255) su_i = 255;
-                    int32_t zi_i = (gz_f > 0.0f) ? static_cast<int32_t>(sycl::rint(zf_f[b] * inv_gz)) : 0;
+                    const float sc_q = gs_f * (static_cast<float>(su_i) * (1.0f / 255.0f));
+                    float inv_q = (sc_q > 1.0e-30f) ? (1.0f / sc_q) : 0.0f; if (inv_q > 0.0f) inv_q = sycl::fma(sycl::fma(-sc_q, inv_q, 1.0f), inv_q, inv_q);
+                    float zf_adj = zf_f[b];
+                    if (sc_q > 1.0e-30f && gz_f > 0.0f) {
+                        float x_sum_r = 0.0f, q_sum_r = 0.0f;
+                        for (uint32_t i = 0u; i < blen; ++i) {
+                            const float xv = buf[d0 + i];
+                            int32_t qi = static_cast<int32_t>(sycl::floor((xv - zf_adj) * inv_q));
+                            if (qi < -kHalf) qi = -kHalf;
+                            if (qi > kHalf - 1) qi = kHalf - 1;
+                            x_sum_r += xv;
+                            q_sum_r += static_cast<float>(qi) + 0.5f;
+                        }
+                        zf_adj = (x_sum_r - sc_q * q_sum_r) / static_cast<float>(blen);
+                    }
+                    int32_t zi_i = (gz_f > 0.0f) ? static_cast<int32_t>(sycl::rint(zf_adj * inv_gz)) : 0;
                     if (zi_i < -127) zi_i = -127;
                     if (zi_i > 127) zi_i = 127;
                     su_a[b] = static_cast<uint8_t>(su_i);
                     zi_a[b] = static_cast<int8_t>(zi_i);
-                    const float sc_q = gs_f * (static_cast<float>(su_i) * (1.0f / 255.0f));
                     const float zf_q = gz_f * (static_cast<float>(zi_i) * (1.0f / 127.0f));
-                    float inv_q = (sc_q > 1.0e-30f) ? (1.0f / sc_q) : 0.0f; if (inv_q > 0.0f) inv_q = sycl::fma(sycl::fma(-sc_q, inv_q, 1.0f), inv_q, inv_q);
                     uint32_t lo_a = 0u, lo_b = 0u, hi_v = 0u;
                     for (uint32_t i = 0u; i < 16u; ++i) {
                         uint32_t u = 0u;
@@ -1153,7 +1166,7 @@ public:
                             for (uint32_t i = 0u; i < blen; ++i) bmax = sycl::fmax(bmax, sycl::fabs(buf[d0 + i] - zf0));
                             if (!(bmax > 0.0f)) continue;
                             const int base = static_cast<int>(xpu_f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.0f));
-                            for (int dd = -1; dd <= 2; ++dd) {
+                            for (int dd = -2; dd <= 2; ++dd) {
                                 const int c_raw = base + dd;
                                 const uint32_t ci = static_cast<uint32_t>(c_raw < 1 ? 1 : (c_raw > 0x7E ? 0x7E : c_raw));
                                 const float sc = g * xpu_fp8_e4m3_pos_to_f32(ci);
@@ -1201,6 +1214,79 @@ public:
                                         if (err_ls < best_err) {
                                             best_err = err_ls; best_sc = ls_sc; best_zc = ls_zc;
                                             bp_lo = p_lo; bp_hi = p_hi;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Post-winner coordinate-descent + 3x3 FP8 (sc, zc) neighbor polish
+                        const uint32_t w_sc = best_sc;
+                        const uint32_t w_zc = best_zc;
+                        const uint32_t zs = w_zc & 0x80u;
+                        const int zm0 = static_cast<int>(w_zc & 0x7Fu);
+                        const float inv_blen = 1.0f / static_cast<float>(blen);
+                        const int kDs[8] = {-1, -1, -1,  0,  0,  1,  1,  1};
+                        const int kDz[8] = {-1,  0,  1, -1,  1, -1,  0,  1};
+                        for (uint32_t nb = 0u; nb < 9u; ++nb) {
+                            uint32_t ci = w_sc;
+                            uint32_t zc = w_zc;
+                            if (nb > 0u) {
+                                const int c_raw = static_cast<int>(w_sc) + kDs[nb - 1u];
+                                ci = static_cast<uint32_t>(c_raw < 1 ? 1 : (c_raw > 0x7E ? 0x7E : c_raw));
+                                const int zm = zm0 + kDz[nb - 1u];
+                                if (zm < 0 || zm > 0x7E) continue;
+                                zc = zs | static_cast<uint32_t>(zm);
+                            }
+                            const float sc = g * xpu_fp8_e4m3_pos_to_f32(ci);
+                            const float zf = g * 7.0f * xpu_fp8_e4m3_signed_to_f32(zc);
+                            const float inv = 1.0f / sc;
+                            uint32_t p_lo = 0u, p_hi = 0u;
+                            float q_sum = 0.0f, qq_sum = 0.0f, xq_sum = 0.0f, err = 0.0f;
+                            for (uint32_t i = 0u; i < blen; ++i) {
+                                const float x = buf[d0 + i];
+                                float r = sycl::rint((x - zf) * inv);
+                                if (r > 7.0f) r = 7.0f; else if (r < -7.0f) r = -7.0f;
+                                const int32_t q = static_cast<int32_t>(r);
+                                const uint32_t nib = (q < 0) ? (8u | static_cast<uint32_t>(-q)) : (static_cast<uint32_t>(q) & 7u);
+                                if (i < 8u) p_lo |= (nib << (i * 4u));
+                                else        p_hi |= (nib << ((i - 8u) * 4u));
+                                const float fq = static_cast<float>(q);
+                                q_sum += fq; qq_sum = sycl::fma(fq, fq, qq_sum); xq_sum = sycl::fma(x, fq, xq_sum);
+                                const float e = x - sycl::fma(sc, fq, zf);
+                                err = sycl::fma(e, e, err);
+                            }
+                            if (err < best_err) {
+                                best_err = err; best_sc = ci; best_zc = zc;
+                                bp_lo = p_lo; bp_hi = p_hi;
+                            }
+                            if (nb == 0u) {
+                                const float q_mean = q_sum * inv_blen;
+                                const float var_q = qq_sum - q_sum * q_mean;
+                                if (var_q > 1.0e-6f) {
+                                    const float sc_star = (xq_sum - x_sum * q_mean) / var_q;
+                                    if (sc_star > 0.0f) {
+                                        const int ls_raw = static_cast<int>(xpu_f32_to_fp8_e4m3_pos(sc_star * inv_g));
+                                        const uint32_t ls_sc = static_cast<uint32_t>(ls_raw < 1 ? 1 : (ls_raw > 0x7E ? 0x7E : ls_raw));
+                                        const float lsc = g * xpu_fp8_e4m3_pos_to_f32(ls_sc);
+                                        const uint32_t ls_zc = xpu_f32_to_fp8_e4m3_signed((x_mean - lsc * q_mean) * inv_7g);
+                                        const float lzf = g * 7.0f * xpu_fp8_e4m3_signed_to_f32(ls_zc);
+                                        const float linv = 1.0f / lsc;
+                                        uint32_t q2_lo = 0u, q2_hi = 0u;
+                                        float err2 = 0.0f;
+                                        for (uint32_t i = 0u; i < blen; ++i) {
+                                            const float x = buf[d0 + i];
+                                            float r = sycl::rint((x - lzf) * linv);
+                                            if (r > 7.0f) r = 7.0f; else if (r < -7.0f) r = -7.0f;
+                                            const int32_t q = static_cast<int32_t>(r);
+                                            const uint32_t nib = (q < 0) ? (8u | static_cast<uint32_t>(-q)) : (static_cast<uint32_t>(q) & 7u);
+                                            if (i < 8u) q2_lo |= (nib << (i * 4u));
+                                            else        q2_hi |= (nib << ((i - 8u) * 4u));
+                                            const float e = x - sycl::fma(lsc, static_cast<float>(q), lzf);
+                                            err2 = sycl::fma(e, e, err2);
+                                        }
+                                        if (err2 < best_err) {
+                                            best_err = err2; best_sc = ls_sc; best_zc = ls_zc;
+                                            bp_lo = q2_lo; bp_hi = q2_hi;
                                         }
                                     }
                                 }
@@ -1431,7 +1517,32 @@ public:
                     const uint32_t d1 = (d0 + 32u < cap) ? (d0 + 32u) : cap;
                     float bam = 0.0f;
                     for (uint32_t d = d0; d < d1; ++d) bam = sycl::fmax(bam, sycl::fabs(buf[d]));
-                    f16_s[b] = f32_to_f16_bits(bam / 127.0f);
+                    uint16_t sc_h = f32_to_f16_bits(bam / 127.0f);
+                    if (kv_dt >= 15u && kv_dt <= 20u) {
+                        const float sc0 = f16_bits_to_f32(sc_h);
+                        if (sc0 > 0.0f) {
+                            const float inv0 = 1.0f / sc0;
+                            float qq = 0.0f, xq = 0.0f;
+                            for (uint32_t d = d0; d < d1; ++d) {
+                                const float xv = buf[d];
+                                int32_t qv = static_cast<int32_t>(sycl::rint(xv * inv0));
+                                if (qv < -127) qv = -127;
+                                if (qv > 127) qv = 127;
+                                const float fq = static_cast<float>(qv);
+                                qq = sycl::fma(fq, fq, qq);
+                                xq = sycl::fma(xv, fq, xq);
+                            }
+                            if (qq > 0.0f && xq > 0.0f) {
+                                const uint16_t ls_h = f32_to_f16_bits(xq / qq);
+                                const float sc_ls = f16_bits_to_f32(ls_h);
+                                if (sc_ls > 0.0f && ls_h != sc_h) {
+                                    const float ds = sc_ls - sc0;
+                                    if (ds * (ds * qq + 2.0f * (sc0 * qq - xq)) < 0.0f) sc_h = ls_h;
+                                }
+                            }
+                        }
+                    }
+                    f16_s[b] = sc_h;
                 }
                 for (uint32_t w = 0u; w < sc_w; ++w) {
                     const uint32_t b0 = w << 1u;

@@ -186,6 +186,18 @@ void test_tier_parsing_and_policy() {
     hybrid_hints.is_moe = true;
     CHECK(qs_select_auto_kv_dtype(280 * MiB, 258 * MiB, 224 * MiB, 1024 * MiB, 32768u, &rsn, hybrid_hints) == KVDType::Q8_INT8,
           "hybrid recurrent MoE with small <=384 MiB KV stays on qs8 at 32K ctx");
+        // Pass 5 SWA low-effective-read refinement (e.g. Muse-30B-NVFP4 16K SWA: qs8=442 MiB / 789 MiB, eff_read6=141 MiB)
+        {
+            const char* reason = "";
+            QsAutoHints swa{};
+            swa.has_fast_int4_decode = true;
+            swa.eff_read_bytes_qs6 = 141ULL * 1024ULL * 1024ULL;
+            CHECK(qs_select_auto_kv_dtype(442ULL << 20, 410ULL << 20, 358ULL << 20, 789ULL << 20, 16384u, &reason, swa) == KVDType::Q8_INT8 &&
+                  std::string_view(reason) == "swa_low_read_qs8", "auto swa_low_read_qs8 Muse-30B 16K");
+            // At 32K SWA when budget is exceeded, must still fall back to Q8_INT4
+            CHECK(qs_select_auto_kv_dtype(884ULL << 20, 819ULL << 20, 715ULL << 20, 789ULL << 20, 32768u, &reason, swa) == KVDType::Q8_INT4,
+                  "auto swa 32K tight budget -> qs4");
+        }
 }
 
 void test_level_resolution_and_env_override() {

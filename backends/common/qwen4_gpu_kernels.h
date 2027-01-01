@@ -13388,49 +13388,52 @@ k_moe_grouped_int8_mma_gate_up_mixed(const RadGgmlQ8_1* __restrict__ XQ8,
         ? (UpExps + static_cast<std::size_t>(eid) * u_eb + static_cast<std::size_t>(gn_ld) * u_rb)
         : nullptr;
 
+    // BM=64 x BN=64 x BK=128 fused Gate+Up INT8 Tensor Core tile (28.0 KB smem -> 3 CTAs/SM):
+    // halves Gate+Up weight DRAM reads & IQ3_XXS/IQ4_XS unpacks whenever expert receives >32 tokens!
     union alignas(16) SmemMoeGU64 {
         struct {
-            int32_t sA[32][33];
+            int32_t sA[64][33];
             int32_t sBg[64][33];
             int32_t sBu[64][33];
-            float   sDa[32][4];
+            float   sDa[64][4];
             float   sDg[64][4];
             float   sDu[64][4];
         } ab;
-        float sOut[32][65];
+        float sOut[64][65];
     };
     __shared__ SmemMoeGU64 smem;
-    __shared__ int32_t s_pairs[32];
+    __shared__ int32_t  s_pairs[64];
+    __shared__ uint32_t s_tokm[64];
 
-    for (uint32_t pb = p_beg; pb < p_end; pb += 32u) {
-        const uint32_t cnt = (p_end - pb < 32u) ? (p_end - pb) : 32u;
-        const bool has_m1 = (cnt > 16u);
-        if (tid < cnt) s_pairs[tid] = SortedPair[pb + tid];
+    for (uint32_t pb = p_beg; pb < p_end; pb += 64u) {
+        const uint32_t cnt   = (p_end - pb < 64u) ? (p_end - pb) : 64u;
+        const uint32_t m_lim = (cnt + 15u) >> 4u;
+        if (tid < cnt) {
+            const int32_t pr = SortedPair[pb + tid];
+            s_pairs[tid] = pr;
+            s_tokm[tid]  = static_cast<uint32_t>(pr) / top_k;
+        }
         __syncthreads();
 
-        float ga[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        float ua[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float ga[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                          {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float ua[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                          {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 
         for (uint32_t kt = 0u; kt < n_kt; ++kt) {
             const uint32_t u_abs = (kt << 2) + u_ld;
             const uint32_t col8  = u_ld << 3;
 
-            // 1. Load 32x128 activation tile (first 128 threads = 1 Q8_1 slab each!)
-            if (tid < 128u) {
-                const uint32_t tr = tid >> 2;
-                const uint32_t tu = tid & 3u;
-                const uint32_t tc = tu << 3;
-                if (tr < cnt) {
-                    const uint32_t tok_m = static_cast<uint32_t>(s_pairs[tr]) / top_k;
-                    const RadGgmlQ8_1& aq = XQ8[static_cast<std::size_t>(tok_m) * n_units + (kt << 2) + tu];
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[tr][tc + j] = aq.q[j];
-                    smem.ab.sDa[tr][tu] = aq.d;
-                } else {
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[tr][tc + j] = 0;
-                    smem.ab.sDa[tr][tu] = 0.0f;
-                }
+            // 1. Load 64x128 activation tile (all 256 threads = 1 Q8_1 slab each, 0 idle threads!)
+            if (r_ld < cnt) {
+                const RadGgmlQ8_1& aq = XQ8[static_cast<std::size_t>(s_tokm[r_ld]) * n_units + u_abs];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[r_ld][col8 + j] = aq.q[j];
+                smem.ab.sDa[r_ld][u_ld] = aq.d;
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[r_ld][col8 + j] = 0;
+                smem.ab.sDa[r_ld][u_ld] = 0.0f;
             }
 
             // 2. Unpack BOTH Gate and Up 64x128 tiles in the SAME wave before 1 single barrier!
@@ -13456,7 +13459,7 @@ k_moe_grouped_int8_mma_gate_up_mixed(const RadGgmlQ8_1* __restrict__ XQ8,
             }
             __syncthreads();
 
-            // 3. Fused Gate + Up INT8 Tensor Core MMA reusing a0..a3 in registers!
+            // 3. Fused Gate + Up INT8 Tensor Core MMA reusing a0..a3 and bg/bu across up to 4 M-tiles!
             #pragma unroll
             for (uint32_t kb = 0u; kb < 4u; ++kb) {
                 const uint32_t kbase = kb << 3;
@@ -13469,7 +13472,6 @@ k_moe_grouped_int8_mma_gate_up_mixed(const RadGgmlQ8_1* __restrict__ XQ8,
                 const float du0 = smem.ab.sDu[nbase + tig * 2u + 0u][kb];
                 const float du1 = smem.ab.sDu[nbase + tig * 2u + 1u][kb];
 
-                const uint32_t m_lim = has_m1 ? 2u : 1u;
                 for (uint32_t mt = 0u; mt < m_lim; ++mt) {
                     const uint32_t r0 = mt * 16u + grp;
                     const uint32_t r1 = r0 + 8u;
@@ -13518,7 +13520,6 @@ k_moe_grouped_int8_mma_gate_up_mixed(const RadGgmlQ8_1* __restrict__ XQ8,
             return (g / (1.0f + __expf(-g))) * u;
         };
         const uint32_t c0 = nbase + tig * 2u;
-        const uint32_t m_lim = has_m1 ? 2u : 1u;
         for (uint32_t mt = 0u; mt < m_lim; ++mt) {
             const uint32_t r0 = mt * 16u + grp;
             const uint32_t r1 = r0 + 8u;
@@ -13569,28 +13570,37 @@ k_moe_grouped_int8_mma_down_ff512(const RadGgmlQ8_1* __restrict__ ActQ8,
     const uint32_t n0    = blockIdx.x * 64u;
     const uint32_t nbase = warp * 8u;
 
-    const uint32_t grp   = lane >> 2;
-    const uint32_t tig   = lane & 3u;
+    // BM=64 x BN=64 x BK=128 Down INT8 Tensor Core tile (19.25 KB smem -> up to 5 CTAs/SM):
+    // halves Down weight DRAM reads & unpacks for cnt > 32 AND cuts smem -31% vs BM=32/BK=256!
+    const uint32_t grp     = lane >> 2;
+    const uint32_t tig     = lane & 3u;
+    const uint32_t r_ld    = tid >> 2;  // 0..63
+    const uint32_t u_ld    = tid & 3u;  // 0..3 -> BK=128
     const uint32_t n_units = FF >> 5;
-    const uint32_t n_sblk  = (n_units + 7u) >> 3;
+    const uint32_t n_kt    = (n_units + 3u) >> 2;
+
+    const uint32_t gn_ld = n0 + r_ld;
+    const uint8_t* d_row = (gn_ld < H)
+        ? (DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(gn_ld) * row_bytes)
+        : nullptr;
 
     union alignas(16) SmemMoeDn64 {
         struct {
-            int32_t sB[64][65];
-            int32_t sA[32][65];
-            float   sDb[64][8];
-            float   sDa[32][8];
+            int32_t sB[64][33];
+            int32_t sA[64][33];
+            float   sDb[64][4];
+            float   sDa[64][4];
         } ab;
-        float sOut[32][65];
+        float sOut[64][65];
     };
     __shared__ SmemMoeDn64 smem;
-    __shared__ int32_t  s_pairs[32];
-    __shared__ uint32_t s_tokm[32];
-    __shared__ float    s_tw[32];
+    __shared__ int32_t  s_pairs[64];
+    __shared__ uint32_t s_tokm[64];
+    __shared__ float    s_tw[64];
 
-    for (uint32_t pb = p_beg; pb < p_end; pb += 32u) {
-        const uint32_t cnt = (p_end - pb < 32u) ? (p_end - pb) : 32u;
-        const bool has_m1 = (cnt > 16u);
+    for (uint32_t pb = p_beg; pb < p_end; pb += 64u) {
+        const uint32_t cnt   = (p_end - pb < 64u) ? (p_end - pb) : 64u;
+        const uint32_t m_lim = (cnt + 15u) >> 4u;
         if (tid < cnt) {
             const int32_t pr = SortedPair[pb + tid];
             s_pairs[tid] = pr;
@@ -13599,52 +13609,38 @@ k_moe_grouped_int8_mma_down_ff512(const RadGgmlQ8_1* __restrict__ ActQ8,
         }
         __syncthreads();
 
-        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                           {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 
-        for (uint32_t sb = 0u; sb < n_sblk; ++sb) {
-            // 1. Load 32x256 ActQ8 tile (1 slab per thread!)
-            {
-                const uint32_t tr = tid >> 3;
-                const uint32_t tu = tid & 7u;
-                const uint32_t u_abs = (sb << 3) + tu;
-                const uint32_t col8  = tu << 3;
-                if (tr < cnt && u_abs < n_units) {
-                    const RadGgmlQ8_1& aq = ActQ8[static_cast<std::size_t>(s_pairs[tr]) * n_units + u_abs];
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[tr][col8 + j] = aq.q[j];
-                    smem.ab.sDa[tr][tu] = aq.d;
-                } else {
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[tr][col8 + j] = 0;
-                    smem.ab.sDa[tr][tu] = 0.0f;
-                }
+        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+            const uint32_t u_abs = (kt << 2) + u_ld;
+            const uint32_t col8  = u_ld << 3;
+            // 1. Load 64x128 ActQ8 tile (all 256 threads = 1 slab each)
+            if (r_ld < cnt && u_abs < n_units) {
+                const RadGgmlQ8_1& aq = ActQ8[static_cast<std::size_t>(s_pairs[r_ld]) * n_units + u_abs];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[r_ld][col8 + j] = aq.q[j];
+                smem.ab.sDa[r_ld][u_ld] = aq.d;
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[r_ld][col8 + j] = 0;
+                smem.ab.sDa[r_ld][u_ld] = 0.0f;
             }
-            // 2. Unpack 64x256 Down superblock (2 passes of 32 rows x 8 lanes = 100% superblock coalesced!)
-            #pragma unroll
-            for (uint32_t p = 0u; p < 2u; ++p) {
-                const uint32_t r_ld  = p * 32u + (tid >> 3);
-                const uint32_t u_sub = tid & 7u;
-                const uint32_t u_abs = (sb << 3) + u_sub;
-                const uint32_t col8  = u_sub << 3;
-                const uint32_t gn    = n0 + r_ld;
-                if (gn < H && u_abs < n_units) {
-                    const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes +
-                                           static_cast<std::size_t>(gn) * row_bytes;
-                    RadGgmlW32Q8 w;
-                    rad_ggml_unpack_w32_q8<TD>(d_row, static_cast<int>(u_abs), &w);
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sB[r_ld][col8 + j] = w.q[j];
-                    smem.ab.sDb[r_ld][u_sub] = w.d0;
-                } else {
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sB[r_ld][col8 + j] = 0;
-                    smem.ab.sDb[r_ld][u_sub] = 0.0f;
-                }
+            // 2. Unpack 64x128 Down tile in 1 single pass (all 256 threads!)
+            if (d_row && u_abs < n_units) {
+                RadGgmlW32Q8 w;
+                rad_ggml_unpack_w32_q8<TD>(d_row, static_cast<int>(u_abs), &w);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sB[r_ld][col8 + j] = w.q[j];
+                smem.ab.sDb[r_ld][u_ld] = w.d0;
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sB[r_ld][col8 + j] = 0;
+                smem.ab.sDb[r_ld][u_ld] = 0.0f;
             }
             __syncthreads();
 
-            const uint32_t kb_lim = (n_units - (sb << 3) < 8u) ? (n_units - (sb << 3)) : 8u;
-            const uint32_t m_lim  = has_m1 ? 2u : 1u;
+            const uint32_t kb_lim = (n_units - (kt << 2) < 4u) ? (n_units - (kt << 2)) : 4u;
             for (uint32_t kb = 0u; kb < kb_lim; ++kb) {
                 const uint32_t kbase = kb << 3;
                 const uint32_t b0 = static_cast<uint32_t>(smem.ab.sB[nbase + grp][kbase + tig]);
@@ -13678,7 +13674,6 @@ k_moe_grouped_int8_mma_down_ff512(const RadGgmlQ8_1* __restrict__ ActQ8,
         }
 
         const uint32_t c0 = nbase + tig * 2u;
-        const uint32_t m_lim = has_m1 ? 2u : 1u;
         for (uint32_t mt = 0u; mt < m_lim; ++mt) {
             const uint32_t r0 = mt * 16u + grp;
             const uint32_t r1 = r0 + 8u;
