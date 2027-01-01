@@ -6595,6 +6595,24 @@ __device__ __forceinline__ void fa2_mma_m16n8k16(float& d0, float& d1, float& d2
     (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
 }
+
+__device__ __forceinline__ void fa2_mma_m16n8k16_f16(uint32_t& d0, uint32_t& d1,
+                                                     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                     uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, "
+        "{%2, %3, %4, %5}, "
+        "{%6, %7}, "
+        "{%0, %1};\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
 #endif
 
 template <uint32_t HD, uint32_t KV_DT_SPEC = 255u>
@@ -10219,14 +10237,18 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                 __syncthreads();
             }
             // Zero-shuffle FP16 Tensor Core PV: MMA-C layout of pr0/pr1 matches MMA-A layout of m16n8k16 1:1!
-            const uint32_t pa0 = fa2_pack_f2_to_h2(pr0[0][0], pr0[0][1]);
-            const uint32_t pa1 = fa2_pack_f2_to_h2(pr1[0][0], pr1[0][1]);
-            const uint32_t pa2 = fa2_pack_f2_to_h2(pr0[1][0], pr0[1][1]);
-            const uint32_t pa3 = fa2_pack_f2_to_h2(pr1[1][0], pr1[1][1]);
-            const uint32_t pb0 = fa2_pack_f2_to_h2(pr0[2][0], pr0[2][1]);
-            const uint32_t pb1 = fa2_pack_f2_to_h2(pr1[2][0], pr1[2][1]);
-            const uint32_t pb2 = fa2_pack_f2_to_h2(pr0[3][0], pr0[3][1]);
-            const uint32_t pb3 = fa2_pack_f2_to_h2(pr1[3][0], pr1[3][1]);
+            // On GeForce SM89/SM120, m16n8k16.f16 runs at 2x TC throughput vs .f32; accumulate one 32-tok tile in
+            // FP16 (with exact 0.5x/2.0x power-of-2 headroom) then fold into FP32 o_acc for qs4..qs8 (keep FP32 for qs16).
+            constexpr bool kTileF16Acc = (KV_DT == 18u || KV_DT == 19u);
+            constexpr float kPScale = kTileF16Acc ? 0.5f : 1.0f;
+            const uint32_t pa0 = fa2_pack_f2_to_h2(pr0[0][0] * kPScale, pr0[0][1] * kPScale);
+            const uint32_t pa1 = fa2_pack_f2_to_h2(pr1[0][0] * kPScale, pr1[0][1] * kPScale);
+            const uint32_t pa2 = fa2_pack_f2_to_h2(pr0[1][0] * kPScale, pr0[1][1] * kPScale);
+            const uint32_t pa3 = fa2_pack_f2_to_h2(pr1[1][0] * kPScale, pr1[1][1] * kPScale);
+            const uint32_t pb0 = fa2_pack_f2_to_h2(pr0[2][0] * kPScale, pr0[2][1] * kPScale);
+            const uint32_t pb1 = fa2_pack_f2_to_h2(pr1[2][0] * kPScale, pr1[2][1] * kPScale);
+            const uint32_t pb2 = fa2_pack_f2_to_h2(pr0[3][0] * kPScale, pr0[3][1] * kPScale);
+            const uint32_t pb3 = fa2_pack_f2_to_h2(pr1[3][0] * kPScale, pr1[3][1] * kPScale);
             #pragma unroll
             for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
                 const uint32_t d_col = (d_tile_base + nt) * 8u + grp;
@@ -10235,10 +10257,22 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                 const uint32_t b1 = s_VT_f16[d_col][(4u + tig) ^ swz];
                 const uint32_t b2 = s_VT_f16[d_col][(8u + tig) ^ swz];
                 const uint32_t b3 = s_VT_f16[d_col][(12u + tig) ^ swz];
-                fa2_mma_m16n8k16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
-                                 pa0, pa1, pa2, pa3, b0, b1);
-                fa2_mma_m16n8k16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
-                                 pb0, pb1, pb2, pb3, b2, b3);
+                if constexpr (kTileF16Acc) {
+                    uint32_t h01 = 0u, h23 = 0u;
+                    fa2_mma_m16n8k16_f16(h01, h23, pa0, pa1, pa2, pa3, b0, b1);
+                    fa2_mma_m16n8k16_f16(h01, h23, pb0, pb1, pb2, pb3, b2, b3);
+                    const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&h01));
+                    const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&h23));
+                    o_acc[nt][0] = fmaf(f01.x, 2.0f, o_acc[nt][0]);
+                    o_acc[nt][1] = fmaf(f01.y, 2.0f, o_acc[nt][1]);
+                    o_acc[nt][2] = fmaf(f23.x, 2.0f, o_acc[nt][2]);
+                    o_acc[nt][3] = fmaf(f23.y, 2.0f, o_acc[nt][3]);
+                } else {
+                    fa2_mma_m16n8k16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                                     pa0, pa1, pa2, pa3, b0, b1);
+                    fa2_mma_m16n8k16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                                     pb0, pb1, pb2, pb3, b2, b3);
+                }
             }
         } else if constexpr (kPer16VSc) {
             constexpr uint32_t kDatW = HD >> 3u;

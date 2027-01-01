@@ -178,8 +178,10 @@ void test_tier_parsing_and_policy() {
     lowbw_hints.is_low_bw_backend = true;
     CHECK(qs_select_auto_kv_dtype(500 * MiB, 460 * MiB, 400 * MiB, 1000 * MiB, 4096u, &rsn, lowbw_hints) == KVDType::Q8_INT8,
           "low-BW backend at short ctx prefers qs8 up to 55pct budget");
-    CHECK(qs_select_auto_kv_dtype(600 * MiB, 550 * MiB, 480 * MiB, 4096 * MiB, 16384u, &rsn, lowbw_hints) == KVDType::Q8_INT4,
-          "low-BW backend at >=16K ctx >256 MiB downshifts to qs4 for DRAM bandwidth");
+    CHECK(qs_select_auto_kv_dtype(600 * MiB, 550 * MiB, 480 * MiB, 4096 * MiB, 16384u, &rsn, lowbw_hints) == KVDType::Q8_INT6,
+          "low-BW backend at 16K ctx ample headroom prefers qs6 over qs4");
+    CHECK(qs_select_auto_kv_dtype(900 * MiB, 825 * MiB, 720 * MiB, 4096 * MiB, 24576u, &rsn, lowbw_hints) == KVDType::Q8_INT4,
+          "low-BW backend at >=24K ctx >256 MiB downshifts to qs4 for DRAM bandwidth");
     // (d) Hybrid recurrent (Mamba-2 / GDN + sparse attn) small KV stays on qs8 up to 32K
     QsAutoHints hybrid_hints{};
     hybrid_hints.is_hybrid_recurrent = true;
@@ -209,6 +211,18 @@ void test_tier_parsing_and_policy() {
             hs_hybrid.is_moe = true;
             CHECK(qs_select_auto_kv_dtype(272 * MiB, 250 * MiB, 218 * MiB, 10613 * MiB, 65536u, &reason, hs_hybrid) == KVDType::Q8_INT8 &&
                   std::string_view(reason) == "high_sens_qs8", "auto high_sens hybrid 64K NemoChonk -> qs8");
+            // Pass 10: 3-tier low-BW progression on CPU/iGPU without fast INT4 HW (8K qs8 -> 16K qs6 -> 32K qs4)
+            QsAutoHints low_bw{};
+            low_bw.is_low_bw_backend = true;
+            low_bw.has_fast_int4_decode = false;
+            CHECK(qs_select_auto_kv_dtype(306 * MiB, 284 * MiB, 248 * MiB, 7200 * MiB, 4096u, &reason, low_bw) == KVDType::Q8_INT8 &&
+                  std::string_view(reason) == "low_bw_short_ctx_qs8", "auto low_bw 4K -> qs8");
+            CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 7200 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT6 &&
+                  std::string_view(reason) == "low_bw_med_ctx_qs6", "auto low_bw 16K ample -> qs6");
+            CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 2000 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT4 &&
+                  std::string_view(reason) == "low_bw_long_ctx_qs4", "auto low_bw 16K tight -> qs4");
+            CHECK(qs_select_auto_kv_dtype(2448 * MiB, 2268 * MiB, 1980 * MiB, 7200 * MiB, 32768u, &reason, low_bw) == KVDType::Q8_INT4 &&
+                  std::string_view(reason) == "low_bw_long_ctx_qs4", "auto low_bw 32K -> qs4");
         }
 }
 

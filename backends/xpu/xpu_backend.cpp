@@ -1877,7 +1877,7 @@ public:
             // Gen12/Xe SLM-tiled SIMD8 DP4A GGML GEMM:
             // - 8 SIMD8 subgroups (64 threads/WG), kTileU = 8 slabs (256 K-elems) in SLM
             // - Lane lx owns slab u = u0 + lx; unpacks weight slab ONCE into registers and reuses across kBM rows!
-            constexpr bool kFastReg = (T == RAD_GG_Q8_0 || T == RAD_GG_Q4_0 || T == RAD_GG_Q4_K);
+            constexpr bool kFastReg = (T == RAD_GG_Q8_0 || T == RAD_GG_Q4_0 || T == RAD_GG_Q4_K || T == RAD_GG_Q6_K);
             constexpr uint32_t kBM = kFastReg ? 16u : 8u;
             constexpr uint32_t kBN = 2u;
             constexpr uint32_t kWgX = 8u;
@@ -2033,6 +2033,61 @@ public:
                                             #pragma unroll
                                             for (int g = 0; g < 8; ++g) dp0 = rad_ggml_sdot4(wq0[g], xv.q[g], dp0);
                                             acc0[m] += sc0 * (xv.d * static_cast<float>(dp0)) - mn0 * (xv.s0 + xv.s1);
+                                        }
+                                    }
+                                } else if constexpr (T == RAD_GG_Q6_K) {
+                                    const int blk = static_cast<int>(u >> 3u);
+                                    const int sub = static_cast<int>(u & 7u);
+                                    const int n = sub >> 2, t = sub & 3;
+                                    const int qh_sh = 2 * t;
+                                    auto load_q6k_swar = [&](const uint8_t* wr, float& d0, float& d1, int32_t wq[8]) {
+                                        const uint8_t* b = wr + static_cast<std::size_t>(blk) * 210u;
+                                        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 208u));
+                                        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192u);
+                                        d0 = d * static_cast<float>(sc[8 * n + 2 * t + 0]);
+                                        d1 = d * static_cast<float>(sc[8 * n + 2 * t + 1]);
+                                        const uint8_t* ql_p = b + 64 * n + 32 * (t & 1);
+                                        const uint8_t* qh_p = b + 128 + 32 * n;
+                                        #pragma unroll
+                                        for (int g = 0; g < 8; ++g) {
+                                            const uint32_t lo = (t < 2)
+                                                ? (rad_ggml_ld_u32(ql_p + 4 * g) & 0x0F0F0F0Fu)
+                                                : ((rad_ggml_ld_u32(ql_p + 4 * g) >> 4u) & 0x0F0F0F0Fu);
+                                            const uint32_t hi = ((rad_ggml_ld_u32(qh_p + 4 * g) >> qh_sh) & 0x03030303u) << 4u;
+                                            const uint32_t q6 = lo | hi;
+                                            wq[g] = static_cast<int32_t>(((~q6 & 0x20202020u) * 7u) | (q6 & 0x1F1F1F1Fu));
+                                        }
+                                    };
+                                    float d0a, d1a, d0b = 0.0f, d1b = 0.0f;
+                                    int32_t wq0[8], wq1[8];
+                                    load_q6k_swar(w0, d0a, d1a, wq0);
+                                    if (ok1) {
+                                        load_q6k_swar(w1, d0b, d1b, wq1);
+                                        #pragma unroll
+                                        for (uint32_t m = 0u; m < kBM; ++m) {
+                                            const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                            int32_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+                                            #pragma unroll
+                                            for (int g = 0; g < 4; ++g) {
+                                                lo0 = rad_ggml_sdot4(wq0[g],     xv.q[g],     lo0);
+                                                hi0 = rad_ggml_sdot4(wq0[g + 4], xv.q[g + 4], hi0);
+                                                lo1 = rad_ggml_sdot4(wq1[g],     xv.q[g],     lo1);
+                                                hi1 = rad_ggml_sdot4(wq1[g + 4], xv.q[g + 4], hi1);
+                                            }
+                                            acc0[m] += xv.d * (d0a * static_cast<float>(lo0) + d1a * static_cast<float>(hi0));
+                                            acc1[m] += xv.d * (d0b * static_cast<float>(lo1) + d1b * static_cast<float>(hi1));
+                                        }
+                                    } else {
+                                        #pragma unroll
+                                        for (uint32_t m = 0u; m < kBM; ++m) {
+                                            const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                            int32_t lo0 = 0, hi0 = 0;
+                                            #pragma unroll
+                                            for (int g = 0; g < 4; ++g) {
+                                                lo0 = rad_ggml_sdot4(wq0[g],     xv.q[g],     lo0);
+                                                hi0 = rad_ggml_sdot4(wq0[g + 4], xv.q[g + 4], hi0);
+                                            }
+                                            acc0[m] += xv.d * (d0a * static_cast<float>(lo0) + d1a * static_cast<float>(hi0));
                                         }
                                     }
                                 } else {
