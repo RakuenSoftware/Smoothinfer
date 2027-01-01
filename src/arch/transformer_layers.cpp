@@ -991,6 +991,7 @@ struct StandardAttnRunner {
     uint32_t pos_offset;
     const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans;
     TransformerModel::TrunkProfile& prof;
+    const Buffer* h_in_buf = nullptr;
 
     uint32_t H = 0u;
     uint32_t layer_hd = 0u;
@@ -1010,11 +1011,12 @@ struct StandardAttnRunner {
                        TransformerModel::DeviceScratch& scratch,
                        Buffer& norm, Buffer& out, uint32_t sq, uint32_t pos,
                        const std::vector<std::pair<uint32_t, uint32_t>>& bidir,
-                       TransformerModel::TrunkProfile& profile)
+                       TransformerModel::TrunkProfile& profile,
+                       const Buffer* h_in = nullptr)
         : self(s), cfg(s.cfg_), l(layer_idx), kv_slot(kv_s), lw(weights),
           adev(dev), as(dev.default_stream()), asc(scratch),
           norm_buf(norm), proj_out(out), seq_q(sq), pos_offset(pos),
-          mm_bidir_spans(bidir), prof(profile),
+          mm_bidir_spans(bidir), prof(profile), h_in_buf(h_in),
           H(cfg.hidden_size),
           layer_hd((lw.layer_head_dim > 0u) ? lw.layer_head_dim : cfg.head_dim),
           Q_dim(cfg.num_heads * layer_hd),
@@ -1376,86 +1378,224 @@ struct StandardAttnRunner {
                                                  .rope_proportional = layer_rope_prop}))) return st;
             }
         } else {
-            // Live data-driven QS-Auto: on fresh prefill, sample actual live V activations for this layer
-            // and measure true pure-INT4 (Q8_INT4) reconstruction error + block-16 crest factor to promote/demote
-            // this layer among qs4 / qs6 / qs8 according to the actual sensitivity of the incoming data.
+            // Live data-driven QS-Auto: on fresh prefill, measure interior live V activations + dimensionless
+            // residual-stream injection ratio R_l = ||V_l||_rms * gate_l * ||W_o||_rms * sqrt(Q_dim) / ||h_in||_rms
+            // to promote high-injection / post-RHT outlier layers and demote low-injection unprotected layers.
+            // Models where every active layer is locked on qs8 (e.g. sparse hybrid GDN) skip probing with 0.0 ms sync.
             const KVDType init_layer_dt = self.kv_cache_.layer_kv_dtype(kv_slot);
-            if (self.qs_policy_.tier == QsTier::Auto && pos_offset == 0u && self.kv_cache_.seq_len() == 0u &&
+            const bool trace_auto = (std::getenv("SI_QS_AUTO_TRACE") && std::getenv("SI_QS_AUTO_TRACE")[0] == '1');
+            if (self.qs_policy_.tier == QsTier::Auto && (self.qs_auto_any_adaptable_ || trace_auto) &&
+                pos_offset == 0u && self.kv_cache_.seq_len() == 0u &&
                 seq_q >= 8u && !cfg.has_v_norm && !lw.attn_k_eq_v &&
                 (init_layer_dt == KVDType::Q8_INT4 || init_layer_dt == KVDType::Q8_INT6 || init_layer_dt == KVDType::Q8_INT8) &&
                 layer_hd >= 32u && (layer_hd & 15u) == 0u && kv_slot < self.qs_auto_layer_live_probed_.size()) {
                 const bool is_cpu_v = (adev.info().kind == DeviceKind::Cpu && v_buf->host_ptr() != nullptr);
                 if (is_cpu_v || self.qs_auto_layer_live_probed_[kv_slot] == 0u) {
-                    const uint32_t sample_toks = std::min<uint32_t>(seq_q, 8u);
-                    const uint32_t n_heads_s = sample_toks * layer_kvh;
-                    const std::size_t n_elems_s = static_cast<std::size_t>(n_heads_s) * layer_hd;
-                    std::vector<float> v_sample;
-                    const float* vp = nullptr;
-                    if (is_cpu_v) {
-                        vp = static_cast<const float*>(v_buf->host_ptr());
-                    } else {
-                        v_sample.resize(n_elems_s);
-                        if (adev.copy_from_device(v_sample.data(), *v_buf, 0u, n_elems_s * sizeof(float)).is_ok()) {
-                            vp = v_sample.data();
+                    const uint32_t n_slots = static_cast<uint32_t>(self.qs_auto_layer_live_probed_.size());
+                    const KVDType min_dt = (kv_slot < self.qs_auto_layer_min_dtypes_.size())
+                        ? self.qs_auto_layer_min_dtypes_[kv_slot] : KVDType::Q8_INT4;
+                    const uint64_t kv_now = self.kv_cache_.total_kv_bytes();
+                    const uint64_t cap_b  = self.qs_auto_kv_budget_bytes_;
+                    const uint64_t max_toks = static_cast<uint64_t>((self.kv_cache_.max_seq_len() + PagedKVCache::kBlockSize - 1u) / PagedKVCache::kBlockSize) * PagedKVCache::kBlockSize;
+                    const std::size_t cur_vs = kv_v_head_stride_bytes(init_layer_dt, layer_hd);
+                    const std::size_t v6_s   = kv_v_head_stride_bytes(KVDType::Q8_INT6, layer_hd);
+                    const std::size_t v8_s   = kv_v_head_stride_bytes(KVDType::Q8_INT8, layer_hd);
+                    const uint64_t extra_6 = (v6_s > cur_vs) ? (max_toks * layer_kvh * (v6_s - cur_vs)) : 0u;
+                    const uint64_t extra_8 = (v8_s > cur_vs) ? (max_toks * layer_kvh * (v8_s - cur_vs)) : 0u;
+                    const bool allow_promote_qs6 = (cap_b == 0u) || (kv_now + extra_6 <= cap_b);
+                    const bool allow_promote_qs8 = (cap_b == 0u) || (kv_now + extra_8 <= cap_b);
+                    const bool can_adapt = qs_layer_can_adapt_live(init_layer_dt, min_dt, allow_promote_qs6, allow_promote_qs8);
+                    const uint32_t early_end = std::min<uint32_t>(n_slots, std::max<uint32_t>(5u, n_slots / 6u));
+                    const bool need_early_ref = (kv_slot >= 1u && kv_slot < early_end);
+                    if (trace_auto || can_adapt || need_early_ref) {
+                        const uint32_t sample_toks = std::min<uint32_t>(seq_q, 4u);
+                        const uint32_t t_start = (seq_q >= 16u)
+                            ? std::min<uint32_t>(seq_q - sample_toks, seq_q / 3u)
+                            : ((seq_q >= 6u) ? 1u : 0u);
+                        const uint32_t n_heads_s = sample_toks * layer_kvh;
+                        const std::size_t n_elems_s = static_cast<std::size_t>(n_heads_s) * layer_hd;
+                        const std::size_t elem_off = static_cast<std::size_t>(t_start) * layer_kv_dim;
+                        std::vector<float> v_sample;
+                        const float* vp = nullptr;
+                        if (is_cpu_v) {
+                            vp = static_cast<const float*>(v_buf->host_ptr()) + elem_off;
+                        } else {
+                            v_sample.resize(n_elems_s);
+                            if (adev.copy_from_device(v_sample.data(), *v_buf, elem_off * sizeof(float), n_elems_s * sizeof(float)).is_ok()) {
+                                vp = v_sample.data();
+                            }
+                        }
+                        if (vp != nullptr) {
+                            double sum_sq = 0.0, err_sq = 0.0;
+                            float max_head_rel = 0.0f;
+                            float max_chan_err = 0.0f;
+                            if (can_adapt || trace_auto) {
+                                const std::size_t v4_stride = kv_v_head_stride_bytes(KVDType::Q8_INT4, layer_hd);
+                                std::vector<uint8_t> enc_v(static_cast<std::size_t>(n_heads_s) * v4_stride);
+                                std::vector<float> dec_v(layer_hd);
+                                kv_encode_v_heads(KVDType::Q8_INT4, vp, enc_v.data(), n_heads_s, layer_hd);
+                                for (uint32_t hi = 0u; hi < n_heads_s; ++hi) {
+                                    const float* orig_h = vp + static_cast<std::size_t>(hi) * layer_hd;
+                                    kv_decode_v_head(KVDType::Q8_INT4, enc_v.data() + static_cast<std::size_t>(hi) * v4_stride,
+                                                     dec_v.data(), layer_hd, /*unrotate_i4r=*/true);
+                                    double h_ss = 0.0, h_es = 0.0;
+                                    float h_max_ae = 0.0f;
+                                    for (uint32_t d = 0u; d < layer_hd; ++d) {
+                                        const double xv = orig_h[d];
+                                        const double dv = xv - static_cast<double>(dec_v[d]);
+                                        const float ae = static_cast<float>(std::fabs(dv));
+                                        if (ae > h_max_ae) h_max_ae = ae;
+                                        h_ss += xv * xv;
+                                        h_es += dv * dv;
+                                    }
+                                    sum_sq += h_ss;
+                                    err_sq += h_es;
+                                    if (h_ss > 1e-10) {
+                                        const float hr = static_cast<float>(std::sqrt(h_es / h_ss));
+                                        if (hr > max_head_rel) max_head_rel = hr;
+                                        const float h_rms = static_cast<float>(std::sqrt(h_ss / static_cast<double>(layer_hd)));
+                                        const float ce = (h_rms > 1e-6f) ? (h_max_ae / h_rms) : 0.0f;
+                                        if (ce > max_chan_err) max_chan_err = ce;
+                                    }
+                                }
+                            } else {
+                                for (std::size_t ei = 0u; ei < n_elems_s; ++ei) {
+                                    const double xv = vp[ei];
+                                    sum_sq += xv * xv;
+                                }
+                            }
+                            const float rel_err_4 = (sum_sq > 1e-12 && err_sq > 0.0)
+                                ? static_cast<float>(std::sqrt(err_sq / sum_sq)) : 0.0f;
+                            const float v_rms_live = (n_elems_s > 0u)
+                                ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n_elems_s))) : 0.0f;
+
+                            // Compute dimensionless residual-stream injection ratio R_l over the same sample_toks interior tokens.
+                            float gate_open = 1.0f;
+                            if (q_gate_buf) {
+                                const std::size_t g_elems = static_cast<std::size_t>(sample_toks) * Q_dim;
+                                const std::size_t g_off = static_cast<std::size_t>(t_start) * Q_dim;
+                                if ((g_off + g_elems) * sizeof(float) <= q_gate_buf->size_bytes()) {
+                                    std::vector<float> g_samp;
+                                    const float* gp = nullptr;
+                                    if (adev.info().kind == DeviceKind::Cpu && q_gate_buf->host_ptr()) {
+                                        gp = static_cast<const float*>(q_gate_buf->host_ptr()) + g_off;
+                                    } else {
+                                        g_samp.resize(g_elems);
+                                        if (adev.copy_from_device(g_samp.data(), *q_gate_buf, g_off * sizeof(float), g_elems * sizeof(float)).is_ok()) {
+                                            gp = g_samp.data();
+                                        }
+                                    }
+                                    if (gp) {
+                                        double g_sq = 0.0;
+                                        for (std::size_t gi = 0u; gi < g_elems; ++gi) {
+                                            const double sg = 1.0 / (1.0 + std::exp(-static_cast<double>(gp[gi])));
+                                            g_sq += sg * sg;
+                                        }
+                                        gate_open = static_cast<float>(std::sqrt(g_sq / static_cast<double>(g_elems)));
+                                    }
+                                }
+                            }
+                            float h_rms_live = 0.0f;
+                            if (h_in_buf) {
+                                const uint32_t hc_n = (cfg.is_hc() || cfg.is_mhc()) ? std::max<uint32_t>(1u, cfg.hc_count) : 1u;
+                                const std::size_t h_tok_elems = static_cast<std::size_t>(hc_n) * H;
+                                const std::size_t h_elems = static_cast<std::size_t>(sample_toks) * h_tok_elems;
+                                const std::size_t h_off = static_cast<std::size_t>(t_start) * h_tok_elems;
+                                if ((h_off + h_elems) * sizeof(float) <= h_in_buf->size_bytes()) {
+                                    std::vector<float> h_samp;
+                                    const float* hp = nullptr;
+                                    if (h_in_buf->device().info().kind == DeviceKind::Cpu && h_in_buf->host_ptr()) {
+                                        hp = static_cast<const float*>(h_in_buf->host_ptr()) + h_off;
+                                    } else {
+                                        h_samp.resize(h_elems);
+                                        if (h_in_buf->device().copy_from_device(h_samp.data(), *h_in_buf, h_off * sizeof(float), h_elems * sizeof(float)).is_ok()) {
+                                            hp = h_samp.data();
+                                        }
+                                    }
+                                    if (hp) {
+                                        double hsq = 0.0;
+                                        for (std::size_t hi2 = 0u; hi2 < h_elems; ++hi2) {
+                                            hsq += static_cast<double>(hp[hi2]) * static_cast<double>(hp[hi2]);
+                                        }
+                                        h_rms_live = static_cast<float>(std::sqrt(hsq / static_cast<double>(h_elems)));
+                                    }
+                                }
+                            }
+                            const float wo_r = (kv_slot < self.qs_auto_layer_wo_rms_.size()) ? self.qs_auto_layer_wo_rms_[kv_slot] : 0.0f;
+                            const float res_ratio = (h_rms_live > 1e-6f && wo_r > 0.0f)
+                                ? (v_rms_live * gate_open * wo_r * std::sqrt(static_cast<float>(Q_dim)) / h_rms_live) : 0.0f;
+                            if (kv_slot < self.qs_auto_live_res_ratios_.size() && res_ratio > 0.0f) {
+                                self.qs_auto_live_res_ratios_[kv_slot] = res_ratio;
+                            }
+
+                            float rel_r = 0.0f, loc_r = 0.0f;
+                            if (res_ratio > 0.0f && kv_slot >= 1u) {
+                                auto med_vec = [](std::vector<float>& v) -> float {
+                                    if (v.empty()) return 0.0f;
+                                    std::sort(v.begin(), v.end());
+                                    const std::size_t m = v.size() / 2u;
+                                    return (v.size() & 1u) ? v[m] : 0.5f * (v[m - 1u] + v[m]);
+                                };
+                                std::vector<float> early_v, local_v;
+                                const uint32_t e_lim = std::min<uint32_t>(kv_slot + 1u, early_end);
+                                for (uint32_t k = 1u; k < e_lim && k < self.qs_auto_live_res_ratios_.size(); ++k) {
+                                    if (self.qs_auto_live_res_ratios_[k] > 0.0f) early_v.push_back(self.qs_auto_live_res_ratios_[k]);
+                                }
+                                const uint32_t w_start = (kv_slot > 6u) ? (kv_slot - 6u) : 1u;
+                                for (uint32_t k = w_start; k < kv_slot && k < self.qs_auto_live_res_ratios_.size(); ++k) {
+                                    if (self.qs_auto_live_res_ratios_[k] > 0.0f) local_v.push_back(self.qs_auto_live_res_ratios_[k]);
+                                }
+                                const float r_early = med_vec(early_v);
+                                const float r_local = !local_v.empty() ? med_vec(local_v) : r_early;
+                                if (r_early > 1e-6f) rel_r = res_ratio / r_early;
+                                if (r_local > 1e-6f) loc_r = res_ratio / r_local;
+                            }
+
+                            const float lfrac = (n_slots > 1u)
+                                ? (static_cast<float>(kv_slot) / static_cast<float>(n_slots - 1u)) : 0.5f;
+                            const KVDType target_dt = can_adapt
+                                ? qs_adapt_layer_kv_dtype_from_live_v(
+                                      init_layer_dt, min_dt, rel_err_4, max_head_rel, max_chan_err,
+                                      allow_promote_qs6, allow_promote_qs8, rel_r, loc_r, lfrac)
+                                : init_layer_dt;
+                            if (trace_auto) {
+                                SI_LOG_INFO("qs_auto_live_trace L=%02u %s->%s R=%.4f relR=%.2f locR=%.2f gate=%.3f rel4=%.4f max_h4=%.4f",
+                                            l, kv_dtype_name(init_layer_dt), kv_dtype_name(target_dt),
+                                            res_ratio, rel_r, loc_r, gate_open, rel_err_4, max_head_rel);
+                            }
+                            if (target_dt != init_layer_dt) {
+                                if (self.kv_cache_.reallocate_layer(kv_slot, target_dt).is_ok()) {
+                                    self.invalidate_decode_graph();
+                                    self.kv_cache_.update_representative_kv_dtype();
+                                    ++self.qs_auto_live_adapted_count_;
+                                    if (trace_auto) {
+                                        SI_LOG_INFO("qs_auto_live: layer %u adapted %s -> %s (R=%.4f, relR=%.2f, locR=%.2f, rel4=%.4f)",
+                                                    l, kv_dtype_name(init_layer_dt), kv_dtype_name(target_dt),
+                                                    res_ratio, rel_r, loc_r, rel_err_4);
+                                    }
+                                }
+                            }
                         }
                     }
-                    if (vp != nullptr) {
-                        const std::size_t v4_stride = kv_v_head_stride_bytes(KVDType::Q8_INT4, layer_hd);
-                        std::vector<uint8_t> enc_v(static_cast<std::size_t>(n_heads_s) * v4_stride);
-                        std::vector<float> dec_v(layer_hd);
-                        kv_encode_v_heads(KVDType::Q8_INT4, vp, enc_v.data(), n_heads_s, layer_hd);
-                        double sum_sq = 0.0, err_sq = 0.0, sum_crest = 0.0;
-                        uint32_t n_crest = 0u;
-                        float max_head_rel = 0.0f;
-                        for (uint32_t hi = 0u; hi < n_heads_s; ++hi) {
-                            const float* orig_h = vp + static_cast<std::size_t>(hi) * layer_hd;
-                            kv_decode_v_head(KVDType::Q8_INT4, enc_v.data() + static_cast<std::size_t>(hi) * v4_stride,
-                                             dec_v.data(), layer_hd, /*unrotate_i4r=*/true);
-                            double h_ss = 0.0, h_es = 0.0;
-                            for (uint32_t d = 0u; d < layer_hd; ++d) {
-                                const double xv = orig_h[d];
-                                const double dv = xv - static_cast<double>(dec_v[d]);
-                                h_ss += xv * xv;
-                                h_es += dv * dv;
-                            }
-                            sum_sq += h_ss;
-                            err_sq += h_es;
-                            if (h_ss > 1e-10) {
-                                const float hr = static_cast<float>(std::sqrt(h_es / h_ss));
-                                if (hr > max_head_rel) max_head_rel = hr;
-                            }
-                            for (uint32_t d0 = 0u; d0 < layer_hd; d0 += 16u) {
-                                float am = 0.0f, bss = 0.0f;
-                                for (uint32_t d = d0; d < d0 + 16u; ++d) {
-                                    const float av = std::fabs(orig_h[d]);
-                                    if (av > am) am = av;
-                                    bss += av * av;
-                                }
-                                if (bss > 1e-10f) {
-                                    sum_crest += static_cast<double>(am / std::sqrt(bss * (1.0f / 16.0f)));
-                                    ++n_crest;
-                                }
-                            }
+                    self.qs_auto_layer_live_probed_[kv_slot] = 1u;
+                    if (kv_slot == self.qs_auto_last_active_slot_ && self.qs_auto_live_adapted_count_ > 0u) {
+                        uint32_t c8 = 0u, c6 = 0u, c4 = 0u;
+                        const auto dts = self.kv_cache_.layer_kv_dtypes();
+                        for (uint32_t k = 0u; k < dts.size(); ++k) {
+                            const uint32_t phys_k = cfg.has_loop() ? cfg.app_to_phys_layer(k) : k;
+                            const uint32_t src_k = cfg.has_loop() ? k : cfg.layer_kv_src(k);
+                            if (cfg.is_hy4_flash() || cfg.is_gdn_layer(phys_k) || cfg.layer_num_kv_heads(phys_k) == 0u || src_k != k) continue;
+                            if (dts[k] == KVDType::Q8_INT8) ++c8;
+                            else if (dts[k] == KVDType::Q8_INT6) ++c6;
+                            else if (dts[k] == KVDType::Q8_INT4) ++c4;
                         }
-                        const float rel_err_4 = (sum_sq > 1e-12) ? static_cast<float>(std::sqrt(err_sq / sum_sq)) : 0.0f;
-                        const float mean_crest = (n_crest > 0u) ? static_cast<float>(sum_crest / static_cast<double>(n_crest)) : 0.0f;
-                        const KVDType min_dt = (kv_slot < self.qs_auto_layer_min_dtypes_.size())
-                            ? self.qs_auto_layer_min_dtypes_[kv_slot] : KVDType::Q8_INT4;
-                        const uint64_t kv_now = self.kv_cache_.total_kv_bytes();
-                        const uint64_t cap_b  = self.qs_auto_kv_budget_bytes_;
-                        const uint64_t max_toks = static_cast<uint64_t>((self.kv_cache_.max_seq_len() + PagedKVCache::kBlockSize - 1u) / PagedKVCache::kBlockSize) * PagedKVCache::kBlockSize;
-                        const uint64_t extra_8 = max_toks * layer_kvh *
-                            (kv_v_head_stride_bytes(KVDType::Q8_INT8, layer_hd) - kv_v_head_stride_bytes(KVDType::Q8_INT4, layer_hd));
-                        const bool allow_promote = (cap_b == 0u) || (kv_now + extra_8 <= cap_b);
-                        const KVDType target_dt = qs_adapt_layer_kv_dtype_from_live_v(
-                            init_layer_dt, min_dt, rel_err_4, max_head_rel, mean_crest, allow_promote);
-                        if (target_dt != init_layer_dt) {
-                            if (self.kv_cache_.reallocate_layer(kv_slot, target_dt).is_ok()) {
-                                SI_LOG_INFO("qs_auto_live: layer %u adapted %s -> %s (rel_err4=%.4f, max_h4=%.4f, mean_crest=%.2f)",
-                                            l, kv_dtype_name(init_layer_dt), kv_dtype_name(target_dt), rel_err_4, max_head_rel, mean_crest);
-                            }
-                        }
-                        self.qs_auto_layer_live_probed_[kv_slot] = 1u;
+                        const uint32_t tot_a = c8 + c6 + c4;
+                        const double avg_b = (tot_a > 0u) ? (c8 * 272.0 + c6 * 252.0 + c4 * 220.0) / static_cast<double>(tot_a) : 252.0;
+                        SI_LOG_INFO("qs_auto_live: adapted %u layer(s) -> final [qs8=%u, qs6=%u, qs4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB)",
+                                    self.qs_auto_live_adapted_count_, c8, c6, c4,
+                                    kv_dtype_name(self.kv_cache_.kv_dtype()), avg_b,
+                                    static_cast<double>(self.kv_cache_.total_kv_bytes()) / (1024.0 * 1024.0));
+                        self.qs_auto_live_adapted_count_ = 0u;
                     }
                 }
             }
@@ -1821,9 +1961,9 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
                                                  Device& adev, DeviceScratch& asc, Buffer& norm_buf,
                                                  Buffer& proj_out, uint32_t seq_q, uint32_t pos_offset,
                                                  const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans,
-                                                 TrunkProfile& prof) {
+                                                 TrunkProfile& prof, const Buffer* h_in_buf) {
     return StandardAttnRunner(*this, l, kv_slot, lw, adev, asc, norm_buf, proj_out,
-                              seq_q, pos_offset, mm_bidir_spans, prof).run();
+                              seq_q, pos_offset, mm_bidir_spans, prof, h_in_buf).run();
 }
 
 } // namespace si

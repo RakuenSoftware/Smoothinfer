@@ -51,6 +51,8 @@ public:
     }
     // Reallocates a single active layer's KV pools to new_kv_dtype on a fresh cache (current_len_ == 0).
     Status reallocate_layer(uint32_t layer, KVDType new_kv_dtype);
+    // Refreshes kv_dtype_ representative to the modal active QS integer tier after live per-layer adaptation.
+    void update_representative_kv_dtype() noexcept;
     uint32_t kv_layout_version() const noexcept { return kv_layout_version_; }
     KVBinaryLayoutDescriptor layout_descriptor() const noexcept {
         return kv_make_layout_descriptor(kv_dtype_, head_dim_, num_layers(), n_kv_heads_, current_len_);

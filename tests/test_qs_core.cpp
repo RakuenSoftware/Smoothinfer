@@ -275,14 +275,39 @@ void test_tier_parsing_and_policy() {
                   "SWA global layers receive qs8");
             CHECK(plan_swa.n_qs4 > 0u, "SWA local smooth layers use qs4");
 
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.090f, 0.130f, 2.80f, true) == KVDType::Q8_INT8,
-                  "live V spike promotes qs4 -> qs8");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.072f, 0.095f, 2.45f, true) == KVDType::Q8_INT6,
-                  "live V moderate sensitivity promotes qs4 -> qs6");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.050f, 0.065f, 2.00f, true) == KVDType::Q8_INT4,
+            CHECK(plan_ample.layer_dtypes[30] == KVDType::Q8_INT6 || plan_ample.layer_dtypes[30] == KVDType::Q8_INT8,
+                  "penultimate readout layer avoids deep-layer qs4 penalty");
+            CHECK(qs_layer_can_adapt_live(KVDType::Q8_INT8, KVDType::Q8_INT8, true, true) == false,
+                  "locked qs8 anchor skips GPU live-probe sync completely");
+            CHECK(qs_layer_can_adapt_live(KVDType::Q8_INT4, KVDType::Q8_INT4, false, false) == false,
+                  "budget-capped qs4 layer skips GPU live-probe sync completely");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.090f, 0.130f, 0.72f, true, true) == KVDType::Q8_INT8,
+                  "live V spike promotes qs4 -> qs8 when budget permits");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.090f, 0.130f, 0.72f, true, false) == KVDType::Q8_INT6,
+                  "live V spike falls back to qs4 -> qs6 when budget only allows qs6");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.072f, 0.096f, 0.52f, true, true) == KVDType::Q8_INT6,
+                  "live V moderate post-RHT sensitivity promotes qs4 -> qs6");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.058f, 0.068f, 0.31f, true, true) == KVDType::Q8_INT4,
+                  "smooth post-RHT Gaussian V stays on qs4 without false promotion");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.050f, 0.064f, 0.28f, true, true) == KVDType::Q8_INT4,
                   "live V ultra-smooth non-protected layer demotes qs6 -> qs4");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::F16, KVDType::Q8_INT4, 0.150f, 0.200f, 3.50f, true) == KVDType::F16,
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT8, KVDType::Q8_INT4, 0.050f, 0.062f, 0.26f, true, true) == KVDType::Q8_INT6,
+                  "live V ultra-smooth non-protected qs8 layer demotes qs8 -> qs6");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT8, KVDType::Q8_INT8, 0.045f, 0.055f, 0.22f, true, true) == KVDType::Q8_INT8,
+                  "live V never demotes protected qs8 anchor");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::F16, KVDType::Q8_INT4, 0.150f, 0.200f, 0.90f, true, true) == KVDType::F16,
                   "live V probe never overrides non-QS reference cache (F16)");
+            // Live residual-injection ratio (R_l / R_early & local spike R_l / R_local) adaptation:
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.062f, 0.070f, 0.28f, true, true, 1.54f, 1.68f, 0.92f) == KVDType::Q8_INT8,
+                  "live residual-injection bottleneck spike promotes qs4 -> qs8 (e.g. Qwen3-8B L33)");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.062f, 0.070f, 0.28f, true, true, 1.25f, 1.24f, 0.60f) == KVDType::Q8_INT6,
+                  "live moderate residual-injection spike promotes qs4 -> qs6 (e.g. Qwen3-1.7B L17)");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.062f, 0.070f, 0.28f, true, true, 0.37f, 1.52f, 0.47f) == KVDType::Q8_INT8,
+                  "live mid-model local residual spike promotes qs6 -> qs8 (e.g. Muse-30B L24)");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.061f, 0.066f, 0.26f, true, true, 0.19f, 0.75f, 0.65f) == KVDType::Q8_INT4,
+                  "live low residual-injection unprotected layer demotes qs6 -> qs4");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT6, 0.061f, 0.066f, 0.26f, true, true, 0.19f, 0.75f, 0.65f) == KVDType::Q8_INT6,
+                  "live low residual-injection never demotes protected qs6 floor");
         }
 }
 

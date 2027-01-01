@@ -841,7 +841,7 @@ struct ModelLoader {
         return total;
     }
 
-    // Fast sampled weight-data statistics (crest = max_abs / rms, and overall RMS) over up to 16 evenly spaced rows.
+    // Fast sampled weight-data statistics (within-row crest = max_abs / rms, and overall RMS) over up to 16 rows.
     static bool sample_weight_stats(const WeightTensor* wt, float& out_crest, float& out_rms) {
         out_crest = 0.0f;
         out_rms   = 0.0f;
@@ -884,10 +884,85 @@ struct ModelLoader {
         return out_rms > 0.0f;
     }
 
+    // Output-axis W_v sensitivity sampler: measures actual 16-channel block output norm skew
+    // (max_{r in blk16} ||W_v[r]||_2 / rms_{r in blk16} ||W_v[r]||_2) and inter-head RMS imbalance
+    // across up to 4 KV heads (<= 64 rows total). Supports both standalone W_v and fused QKV row slices.
+    static bool sample_wv_output_stats(const WeightTensor* wt, uint64_t row_offset, uint64_t v_rows,
+                                       uint32_t n_kv_heads, uint32_t head_dim,
+                                       float& out_rms, float& out_chan_skew, float& out_head_skew) {
+        out_rms = 0.0f;
+        out_chan_skew = 0.0f;
+        out_head_skew = 0.0f;
+        if (!wt || !wt->data || wt->shape.size() < 2u || n_kv_heads == 0u || head_dim < 16u) return false;
+        const uint64_t total_rows = wt->shape[0];
+        const uint64_t cols = wt->shape[1];
+        if (total_rows == 0u || cols == 0u || cols > 65536u || row_offset + v_rows > total_rows) return false;
+        if (v_rows < static_cast<uint64_t>(n_kv_heads) * head_dim) return false;
+        const std::size_t row_b = wt->nbytes / static_cast<std::size_t>(total_rows);
+        if (row_b == 0u || row_b * static_cast<std::size_t>(total_rows) > wt->nbytes) return false;
+        const uint32_t h_samp = std::min<uint32_t>(n_kv_heads, 4u);
+        const uint32_t blk_rows = std::min<uint32_t>(head_dim, 16u);
+        std::vector<float> buf(static_cast<std::size_t>(cols));
+        const auto* base = static_cast<const uint8_t*>(wt->data);
+        double total_sq = 0.0;
+        uint64_t total_ok = 0u;
+        double sum_cskew = 0.0;
+        uint32_t n_cskew = 0u;
+        double sum_hrms = 0.0;
+        float max_hrms = 0.0f;
+        uint32_t n_hrms = 0u;
+        for (uint32_t hi = 0u; hi < h_samp; ++hi) {
+            const uint32_t h = (h_samp > 1u) ? ((hi * (n_kv_heads - 1u)) / (h_samp - 1u)) : 0u;
+            // Sample a contiguous 16-channel block inside head h (staggered across heads for coverage).
+            const uint32_t blk_off = (head_dim >= 32u) ? (((hi * 16u) % (head_dim - blk_rows + 1u)) & ~15u) : 0u;
+            const uint64_t r0 = row_offset + static_cast<uint64_t>(h) * head_dim + blk_off;
+            double h_sq = 0.0;
+            double blk_norm_sq = 0.0;
+            float blk_max_norm = 0.0f;
+            for (uint32_t bi = 0u; bi < blk_rows; ++bi) {
+                const uint64_t r = r0 + bi;
+                if (!dequantize_row(wt->dtype, base + static_cast<std::size_t>(r) * row_b,
+                                    buf.data(), static_cast<uint32_t>(cols))) {
+                    return false;
+                }
+                double rss = 0.0;
+                for (uint64_t c = 0u; c < cols; ++c) {
+                    const double v = static_cast<double>(buf[c]);
+                    rss += v * v;
+                }
+                h_sq += rss;
+                const float r_rms = std::sqrt(static_cast<float>(rss / static_cast<double>(cols)));
+                if (r_rms > blk_max_norm) blk_max_norm = r_rms;
+                blk_norm_sq += static_cast<double>(r_rms) * static_cast<double>(r_rms);
+                ++total_ok;
+            }
+            total_sq += h_sq;
+            const float h_rms = std::sqrt(static_cast<float>(h_sq / (static_cast<double>(blk_rows) * static_cast<double>(cols))));
+            if (h_rms > 1e-8f) {
+                sum_hrms += static_cast<double>(h_rms);
+                if (h_rms > max_hrms) max_hrms = h_rms;
+                ++n_hrms;
+            }
+            if (blk_norm_sq > 1e-16) {
+                const float b_rms = std::sqrt(static_cast<float>(blk_norm_sq / static_cast<double>(blk_rows)));
+                sum_cskew += static_cast<double>(blk_max_norm / b_rms);
+                ++n_cskew;
+            }
+        }
+        if (total_ok == 0u) return false;
+        out_rms = std::sqrt(static_cast<float>(total_sq / (static_cast<double>(total_ok) * static_cast<double>(cols))));
+        out_chan_skew = (n_cskew > 0u) ? static_cast<float>(sum_cskew / static_cast<double>(n_cskew)) : 1.0f;
+        out_head_skew = (n_hrms > 1u && sum_hrms > 1e-10)
+            ? static_cast<float>(max_hrms / (sum_hrms / static_cast<double>(n_hrms))) : 1.0f;
+        return out_rms > 0.0f;
+    }
+
     struct AutoKvSelection {
         KVDType representative = KVDType::Q8_INT6;
         std::vector<KVDType> layer_dtypes;
         std::vector<KVDType> min_dtypes;
+        std::vector<float>   wo_rms;
+        std::vector<float>   layer_scores;
         uint64_t avail_kv_budget = 0u;
     };
 
@@ -976,7 +1051,8 @@ struct ModelLoader {
                                    PagedKVCache::kBlockSize;
         const uint64_t kv_toks = static_cast<uint64_t>(kv_blocks) * PagedKVCache::kBlockSize;
         bool has_any_swa = false;
-        uint32_t first_active = n_slots, last_active = 0u;
+        uint32_t first_active = n_slots, last_active = 0u, penult_active = n_slots;
+        uint32_t n_active_seen = 0u;
         for (uint32_t l = 0u; l < n_slots; ++l) {
             const uint32_t phys = model->cfg_.has_loop() ? model->cfg_.app_to_phys_layer(l) : l;
             const uint32_t src_l = model->cfg_.has_loop() ? l : model->cfg_.layer_kv_src(l);
@@ -984,7 +1060,9 @@ struct ModelLoader {
                 model->cfg_.layer_num_kv_heads(phys) == 0u || src_l != l) continue;
             if (model->cfg_.layer_window(phys) > 0u) has_any_swa = true;
             if (first_active == n_slots) first_active = l;
+            if (n_active_seen >= 1u) penult_active = last_active;
             last_active = l;
+            ++n_active_seen;
         }
         std::vector<QsLayerAutoInput> lin(n_slots);
         uint32_t sampled_layers = 0u;
@@ -1001,6 +1079,7 @@ struct ModelLoader {
             const uint32_t lwin = model->cfg_.layer_window(phys);
             lin[l].active           = true;
             lin[l].is_boundary      = (l == first_active || l == last_active);
+            lin[l].is_penultimate   = (n_active_seen >= 4u && l == penult_active);
             lin[l].is_swa_local     = (lwin > 0u);
             lin[l].is_global_in_swa = (has_any_swa && lwin == 0u);
             lin[l].is_sparse_hybrid = hints.is_hybrid_recurrent;
@@ -1017,15 +1096,37 @@ struct ModelLoader {
                 g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight", lm_pre + "self_attn.v_proj.weight"});
             const WeightTensor* two = find_any(archive, {
                 g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight", lm_pre + "self_attn.o_proj.weight"});
-            float vc = 0.0f, vr = 0.0f, oc = 0.0f, orm = 0.0f;
-            const bool ok_v = sample_weight_stats(twv, vc, vr);
+            float vr = 0.0f, vcs = 0.0f, vhs = 0.0f, oc = 0.0f, orm = 0.0f;
+            bool ok_v = false;
+            const uint64_t kv_rows = static_cast<uint64_t>(lkvh) * lhd;
+            if (twv) {
+                ok_v = sample_wv_output_stats(twv, 0u, kv_rows, lkvh, lhd, vr, vcs, vhs);
+            } else {
+                const WeightTensor* tqkv = find_any(archive, {
+                    g_pre + "attn_qkv.weight", h_pre + "self_attn.qkv_proj.weight", lm_pre + "self_attn.qkv_proj.weight"});
+                const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * lhd;
+                if (tqkv && tqkv->shape.size() >= 2u && static_cast<uint64_t>(tqkv->shape[0]) >= q_rows + 2u * kv_rows) {
+                    ok_v = sample_wv_output_stats(tqkv, q_rows + kv_rows, kv_rows, lkvh, lhd, vr, vcs, vhs);
+                }
+            }
             const bool ok_o = sample_weight_stats(two, oc, orm);
-            if (ok_v) { lin[l].wv_crest = vc; lin[l].wv_rms = vr; }
-            if (ok_o) lin[l].wo_rms   = orm;
+            if (ok_v) { lin[l].wv_rms = vr; lin[l].wv_chan_skew = vcs; lin[l].wv_head_skew = vhs; }
+            if (ok_o) { lin[l].wo_rms = orm; lin[l].wo_crest = oc; }
             if (ok_v || ok_o) ++sampled_layers;
         }
 
         const QsLayerAutoPlan lplan = qs_plan_auto_layer_kv_dtypes(lin, avail_kv_budget, kv_max, hints);
+        if (const char* tr = std::getenv("SI_QS_AUTO_TRACE"); tr && tr[0] == '1') {
+            for (uint32_t l = 0u; l < n_slots; ++l) {
+                if (!lin[l].active) continue;
+                SI_LOG_INFO("qs_auto_trace L=%02u dt=%-7s min=%-7s score=%.3f wv_rms=%.4f wo_rms=%.4f cskew=%.2f hskew=%.2f oc=%.2f gqa=%u swa=%d glob=%d bnd=%d pen=%d",
+                            l, kv_dtype_name(lplan.layer_dtypes[l]), kv_dtype_name(lplan.min_dtypes[l]),
+                            lplan.layer_scores[l], lin[l].wv_rms, lin[l].wo_rms,
+                            lin[l].wv_chan_skew, lin[l].wv_head_skew, lin[l].wo_crest,
+                            lin[l].gqa_fanout, lin[l].is_swa_local ? 1 : 0, lin[l].is_global_in_swa ? 1 : 0,
+                            lin[l].is_boundary ? 1 : 0, lin[l].is_penultimate ? 1 : 0);
+            }
+        }
         const uint32_t n_act = lplan.n_qs8 + lplan.n_qs6 + lplan.n_qs4;
         const double avg_b_hd = (n_act > 0u)
             ? (static_cast<double>(lplan.n_qs8) * 272.0 + static_cast<double>(lplan.n_qs6) * 252.0 + static_cast<double>(lplan.n_qs4) * 220.0) / static_cast<double>(n_act)
@@ -1046,6 +1147,9 @@ struct ModelLoader {
         sel.representative  = lplan.representative;
         sel.layer_dtypes    = std::move(lplan.layer_dtypes);
         sel.min_dtypes      = std::move(lplan.min_dtypes);
+        sel.layer_scores    = std::move(lplan.layer_scores);
+        sel.wo_rms.resize(n_slots, 0.0f);
+        for (uint32_t l = 0u; l < n_slots; ++l) sel.wo_rms[l] = lin[l].wo_rms;
         sel.avail_kv_budget = avail_kv_budget;
         return sel;
     }
@@ -1053,14 +1157,33 @@ struct ModelLoader {
     Status apply_qs_and_init_kv(uint32_t kv_max, KVDType eff_kv_dtype,
                                 const std::vector<KVDType>& layer_kv_dtypes = {},
                                 const std::vector<KVDType>& min_kv_dtypes = {},
-                                uint64_t auto_budget = 0u) {
+                                uint64_t auto_budget = 0u,
+                                const std::vector<float>& layer_wo_rms = {},
+                                const std::vector<float>& layer_scores = {}) {
         QsPolicy eff_qs = qs_policy;
         eff_qs.kv_dtype = eff_kv_dtype;
         eff_qs.policy_id = qs_compute_policy_id(eff_qs);
         model->qs_policy_ = eff_qs;
         model->qs_auto_kv_budget_bytes_ = auto_budget;
         model->qs_auto_layer_min_dtypes_ = min_kv_dtypes;
+        model->qs_auto_layer_wo_rms_ = layer_wo_rms;
+        model->qs_auto_layer_scores_ = layer_scores;
+        model->qs_auto_live_res_ratios_.assign(layer_kv_dtypes.size(), 0.0f);
         model->qs_auto_layer_live_probed_.assign(layer_kv_dtypes.size(), 0u);
+        model->qs_auto_live_adapted_count_ = 0u;
+        model->qs_auto_last_active_slot_ = 0u;
+        model->qs_auto_any_adaptable_ = false;
+        for (std::size_t i = 0u; i < layer_kv_dtypes.size(); ++i) {
+            const uint32_t phys = model->cfg_.has_loop() ? model->cfg_.app_to_phys_layer(static_cast<uint32_t>(i)) : static_cast<uint32_t>(i);
+            const uint32_t src_l = model->cfg_.has_loop() ? static_cast<uint32_t>(i) : model->cfg_.layer_kv_src(static_cast<uint32_t>(i));
+            if (model->cfg_.is_hy4_flash() || model->cfg_.is_gdn_layer(phys) ||
+                model->cfg_.layer_num_kv_heads(phys) == 0u || src_l != i) continue;
+            model->qs_auto_last_active_slot_ = static_cast<uint32_t>(i);
+            const KVDType mdt = (i < min_kv_dtypes.size()) ? min_kv_dtypes[i] : KVDType::Q8_INT4;
+            if (qs_layer_can_adapt_live(layer_kv_dtypes[i], mdt, true, true)) {
+                model->qs_auto_any_adaptable_ = true;
+            }
+        }
         model->apply_qs_policy_to_devices();
         if (eff_qs.tier != QsTier::Off || qs_kv_codec_for_dtype(eff_kv_dtype) != QsKvCodec::None || eff_qs.strict_packed) {
             std::unordered_set<Device*> seen_qs_devs;
@@ -1127,7 +1250,7 @@ struct ModelLoader {
         } else {
             if (qs_policy.tier == QsTier::Auto && !qs_policy.kv_explicit) {
                 const auto sel = select_auto_kv_plan_for_budget(kv_max, /*post_weights=*/false);
-                if (Status st = apply_qs_and_init_kv(kv_max, sel.representative, sel.layer_dtypes, sel.min_dtypes, sel.avail_kv_budget); !st) return st;
+                if (Status st = apply_qs_and_init_kv(kv_max, sel.representative, sel.layer_dtypes, sel.min_dtypes, sel.avail_kv_budget, sel.wo_rms, sel.layer_scores); !st) return st;
             } else {
                 if (Status st = apply_qs_and_init_kv(kv_max, kv_dtype); !st) return st;
             }
@@ -2809,7 +2932,7 @@ struct ModelLoader {
         if (Status st = load_dense_trunk(); !st) return st;
         if (defer_auto_kv_init) {
             const auto sel = select_auto_kv_plan_for_budget(kv_max_cached, /*post_weights=*/true);
-            if (Status st = apply_qs_and_init_kv(kv_max_cached, sel.representative, sel.layer_dtypes, sel.min_dtypes, sel.avail_kv_budget); !st) return st;
+            if (Status st = apply_qs_and_init_kv(kv_max_cached, sel.representative, sel.layer_dtypes, sel.min_dtypes, sel.avail_kv_budget, sel.wo_rms, sel.layer_scores); !st) return st;
         }
         if (Status st = load_moe_experts_3regime(); !st) return st;
         finalize_runtime_flags_and_streaming();

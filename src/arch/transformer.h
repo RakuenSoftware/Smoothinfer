@@ -739,7 +739,7 @@ private:
                                    Device& adev, DeviceScratch& asc, Buffer& norm_buf,
                                    Buffer& proj_out, uint32_t seq_q, uint32_t pos_offset,
                                    const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans,
-                                   TrunkProfile& prof);
+                                   TrunkProfile& prof, const Buffer* h_in_buf = nullptr);
     struct HoistedMoeState {
         bool active = false;
         uint32_t pin_slot = 0u;
@@ -986,7 +986,13 @@ private:
     QsPolicy qs_policy_{};
     uint64_t qs_auto_kv_budget_bytes_ = 0u;
     std::vector<KVDType> qs_auto_layer_min_dtypes_;
+    std::vector<float>   qs_auto_layer_wo_rms_;
+    std::vector<float>   qs_auto_layer_scores_;
+    std::vector<float>   qs_auto_live_res_ratios_;
     std::vector<uint8_t> qs_auto_layer_live_probed_;
+    uint32_t             qs_auto_last_active_slot_ = 0u;
+    uint32_t             qs_auto_live_adapted_count_ = 0u;
+    bool                 qs_auto_any_adaptable_ = false;
     ExecStats stats_{};
     MoeHeatTracker moe_heat_{};
     std::vector<int32_t> cached_prefix_tokens_;
