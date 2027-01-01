@@ -2075,7 +2075,8 @@ public:
                                     Buffer& k_dst, Buffer& v_dst,
                                     const QkNormRopeParams& p, KVDType kv_dtype) override {
         const uint32_t kv_dt = static_cast<uint32_t>(kv_dtype);
-        if (kv_dt == 3u || kv_dt == 4u || kv_dt >= 21u || p.head_dim > 512u) {
+        const bool is_kpc_m1 = (kv_dt >= 21u && kv_dt <= 23u && p.tokens == 1u);
+        if (kv_dt == 3u || kv_dt == 4u || (kv_dt >= 21u && !is_kpc_m1) || p.head_dim > 512u) {
             return Status::unimplemented("hip op_qk_norm_rope_kv_store: unsupported kv_dtype/head_dim");
         }
         if (p.tokens == 0u || p.head_dim == 0u || (p.n_q_heads + p.n_kv_heads) == 0u) return Status::ok();
@@ -2109,6 +2110,9 @@ public:
             case 18u: launch_qk_kv_hip.template operator()<18>(); break;
             case 19u: launch_qk_kv_hip.template operator()<19>(); break;
             case 20u: launch_qk_kv_hip.template operator()<20>(); break;
+            case 21u: launch_qk_kv_hip.template operator()<21>(); break;
+            case 22u: launch_qk_kv_hip.template operator()<22>(); break;
+            case 23u: launch_qk_kv_hip.template operator()<23>(); break;
             default:
                 hipLaunchKernelGGL(si::gpu::k_qk_norm_rope_kv_store,
                                    dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
@@ -2136,23 +2140,23 @@ public:
         if (kv_dtype_is_kpc(p.kv_dtype)) {
             const uint32_t* pos_ptr = capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr;
             const uint32_t num_pages = pos_ptr
-                ? ((p.seq_q == 1u) ? 1u : ((p.seq_q + 30u) / 32u + 1u))
-                : (((p.dst_pos_offset + p.seq_q - 1u) >> 5u) - (p.dst_pos_offset >> 5u) + 1u);
-            auto launch_kpc = [&]<uint32_t BITS>() {
-                hipLaunchKernelGGL((si::gpu::k_kv_store_kpc_k<BITS>),
-                                   dim3(num_pages, p.n_kv_heads), dim3(128u), 0, stream_->handle(),
-                                   static_cast<const float*>(k_src.native_handle()),
-                                   static_cast<uint8_t*>(k_dst.native_handle()),
-                                   p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
-                hipLaunchKernelGGL((si::gpu::k_kv_store_kpc_v<BITS>),
+                ? ((p.seq_q == 1u) ? 1u : (kv_kpc_num_pages(p.seq_q) + 1u))
+                : (kv_kpc_tok_page(p.dst_pos_offset + p.seq_q - 1u) - kv_kpc_tok_page(p.dst_pos_offset) + 1u);
+            hipLaunchKernelGGL(si::gpu::k_kv_store_kpc_k,
+                               dim3(num_pages, p.n_kv_heads), dim3(128u), 0, stream_->handle(),
+                               static_cast<const float*>(k_src.native_handle()),
+                               static_cast<uint8_t*>(k_dst.native_handle()),
+                               p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
+            auto launch_v = [&]<uint32_t VBITS>() {
+                hipLaunchKernelGGL((si::gpu::k_kv_store_kpc_v<VBITS>),
                                    dim3(p.seq_q * p.n_kv_heads), dim3(64u), 0, stream_->handle(),
                                    static_cast<const float*>(v_src.native_handle()),
                                    static_cast<uint32_t*>(v_dst.native_handle()),
                                    p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
             };
-            if      (p.kv_dtype == KVDType::K4_INT4) launch_kpc.template operator()<4u>();
-            else if (p.kv_dtype == KVDType::K5_INT5) launch_kpc.template operator()<5u>();
-            else                                     launch_kpc.template operator()<6u>();
+            if      (p.kv_dtype == KVDType::K4_INT4) launch_v.template operator()<4u>();
+            else if (p.kv_dtype == KVDType::K5_INT5) launch_v.template operator()<5u>();
+            else                                     launch_v.template operator()<6u>();
             return check_launch();
         }
         hipLaunchKernelGGL(si::gpu::k_kv_store,
@@ -2252,26 +2256,26 @@ public:
                 const uint32_t span_max = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
                 const uint32_t span = (span_max > min_kv) ? (span_max - min_kv) : 0u;
                 const uint32_t max_sp = (p.n_kv_heads > 4u) ? 8u : 16u;
-                const uint32_t n_pages_est = std::max<uint32_t>(1u, (span + 31u) >> 5u);
+                const uint32_t n_pages_est = std::max<uint32_t>(1u, kv_kpc_num_pages(span));
                 const uint32_t num_splits = capturing_graph_
                     ? max_sp
                     : std::max<uint32_t>(1u, std::min<uint32_t>(max_sp, (n_pages_est + 7u) >> 3u));
-                const uint32_t kpc_bits = kv_kpc_bits(p.kv_dtype);
+                const uint32_t kpc_vbits = kv_kpc_v_bits(p.kv_dtype);
                 auto launch_dec = [&]<uint32_t HD_V>() {
-                    auto go = [&]<bool GT8>() {
-                        hipLaunchKernelGGL((si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8>),
-                                           dim3(p.n_kv_heads, num_splits, p.seq_q), dim3(256u), 0, stream_->handle(),
+                    auto go = [&]<bool GT8, uint32_t NW>() {
+                        hipLaunchKernelGGL((si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8, NW>),
+                                           dim3(p.n_kv_heads, num_splits, p.seq_q), dim3(NW * 32u), 0, stream_->handle(),
                                            static_cast<const float*>(q.native_handle()),
                                            static_cast<const uint8_t*>(k.native_handle()),
                                            static_cast<const uint32_t*>(v.native_handle()),
                                            static_cast<float*>(splitk_po_->native_handle()),
                                            static_cast<float*>(splitk_ml_->native_handle()),
                                            min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
-                                           scale, p.logit_softcap, p.sliding_window, kpc_bits,
+                                           scale, p.logit_softcap, p.sliding_window, kpc_vbits,
                                            capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
                     };
-                    if (gqa > 8u) go.template operator()<true>();
-                    else          go.template operator()<false>();
+                    if (gqa > 8u) go.template operator()<true, 8u>();
+                    else          go.template operator()<false, 8u>();
                 };
                 if      (p.head_dim == 64u)  launch_dec.template operator()<64u>();
                 else if (p.head_dim == 128u) launch_dec.template operator()<128u>();

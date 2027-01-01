@@ -241,8 +241,8 @@ void test_tier_parsing_and_policy() {
                 dense32[l].wo_rms      = (l == 14u) ? 0.08f : 0.04f;
                 dense32[l].bytes_qs8   = 272u * 16u * 1024u;
                 dense32[l].bytes_qs6   = 216u * 16u * 1024u;
-                dense32[l].bytes_qs5   = 184u * 16u * 1024u;
-                dense32[l].bytes_qs4   = 152u * 16u * 1024u;
+                dense32[l].bytes_qs5   = 200u * 16u * 1024u;
+                dense32[l].bytes_qs4   = 184u * 16u * 1024u;
             }
             const auto plan_ample = qs_plan_auto_layer_kv_dtypes(dense32, 4096u * MiB, 4096u);
             CHECK(plan_ample.n_qs8 > 0u && plan_ample.n_qs6 > 0u && plan_ample.n_qs5 == 0u && plan_ample.n_qs4 == 0u,
@@ -255,11 +255,11 @@ void test_tier_parsing_and_policy() {
                   "smooth low-sensitivity deep layer uses sk6 under ample VRAM");
             CHECK(plan_ample.layer_dtypes[29] == KVDType::Q8_INT8 && plan_ample.layer_dtypes[30] == KVDType::Q8_INT8,
                   "readout-zone layers (frac >= 0.90) stay protected at qs8 under ample VRAM");
-            const auto plan_mod = qs_plan_auto_layer_kv_dtypes(dense32, 102u * MiB, 4096u);
-            CHECK(plan_mod.budget_capped && plan_mod.total_bytes <= 102u * MiB && plan_mod.n_qs5 > 0u && plan_mod.n_qs4 == 0u,
+            const auto plan_mod = qs_plan_auto_layer_kv_dtypes(dense32, 104u * MiB, 4096u);
+            CHECK(plan_mod.budget_capped && plan_mod.total_bytes <= 104u * MiB && plan_mod.n_qs5 > 0u && plan_mod.n_qs4 == 0u,
                   "moderate budget cap water-fills lowest-sensitivity layers into sk5 without touching sk4");
-            const auto plan_tight = qs_plan_auto_layer_kv_dtypes(dense32, 86u * MiB, 4096u);
-            CHECK(plan_tight.budget_capped && plan_tight.total_bytes <= 86u * MiB && plan_tight.n_qs4 > 0u,
+            const auto plan_tight = qs_plan_auto_layer_kv_dtypes(dense32, 96u * MiB, 4096u);
+            CHECK(plan_tight.budget_capped && plan_tight.total_bytes <= 96u * MiB && plan_tight.n_qs4 > 0u,
                   "per-layer QS-Auto steps down qs8->k6->k5->k4 under tight memory budget cap");
             CHECK(plan_tight.layer_dtypes[0] == KVDType::Q8_INT8 || plan_tight.layer_dtypes[0] == KVDType::K6_INT6,
                   "boundary layer retains higher precision under budget cap");
@@ -277,8 +277,8 @@ void test_tier_parsing_and_policy() {
                 swa16[l].wo_rms           = 0.04f;
                 swa16[l].bytes_qs8        = 272u * 16u * 1024u;
                 swa16[l].bytes_qs6        = 216u * 16u * 1024u;
-                swa16[l].bytes_qs5        = 184u * 16u * 1024u;
-                swa16[l].bytes_qs4        = 152u * 16u * 1024u;
+                swa16[l].bytes_qs5        = 200u * 16u * 1024u;
+                swa16[l].bytes_qs4        = 184u * 16u * 1024u;
             }
             const auto plan_swa = qs_plan_auto_layer_kv_dtypes(swa16, 4096u * MiB, 16384u);
             CHECK(plan_swa.layer_dtypes[7] == KVDType::Q8_INT8 && plan_swa.layer_dtypes[11] == KVDType::Q8_INT8,
@@ -332,6 +332,11 @@ void test_tier_parsing_and_policy() {
                   "live near-silent closed-gate qs5 layer demotes qs5 -> qs4");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT6, 0.061f, 0.066f, 0.26f, true, false, 0.19f, 0.65f, 0.65f) == KVDType::Q8_INT6,
                   "live low residual-injection never demotes protected qs6 floor");
+            // Live K-probe: extreme intra-page K spike on sk6/sk4 promotes to qs8; normal K stays on sk6
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::K6_INT6, KVDType::K4_INT4, 0.058f, 0.068f, 0.30f, true, true, 0.0f, 0.0f, 0.5f, true, 0.030f) == KVDType::Q8_INT8,
+                  "live K-probe promotes spiky sk6 layer -> qs8 when budget permits");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::K6_INT6, KVDType::K4_INT4, 0.058f, 0.068f, 0.30f, true, true, 0.0f, 0.0f, 0.5f, true, 0.008f) == KVDType::K6_INT6,
+                  "live K-probe leaves normal smooth sk6 layer untouched");
         }
 }
 

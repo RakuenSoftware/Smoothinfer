@@ -189,8 +189,8 @@ enum class KVDType : uint32_t {
     Q8_INT6        = 18, // Canonical qs6:  Q8_0 K (136B) + TightAff lo4+hi2 INT6 V (116B, beats I8 KLD) = 252 B/hd
     Q8_INT8        = 19, // Canonical qs8:  Q8_0 K (136B) + Planar block-32 Q8_0 INT8 V (136B) = 272 B/hd
     F16_INT8       = 20, // Canonical qs16: F16  K (256B) + Planar block-32 Q8_0 INT8 V (136B) = 392 B/hd
-    K4_INT4        = 21, // Canonical sk4: Paged-32 per-channel INT4 K (80B/hd)  + RHT-32 sym block-32 INT4 V (72B/hd)  = 152 B/hd
-    K5_INT5        = 22, // Canonical sk5: Paged-32 per-channel INT5 K (96B/hd)  + RHT-32 sym block-32 INT5 V (88B/hd)  = 184 B/hd
+    K4_INT4        = 21, // Canonical sk4: Paged-32 per-channel INT6 K (112B/hd) + RHT-32 sym block-32 INT4 V (72B/hd)  = 184 B/hd
+    K5_INT5        = 22, // Canonical sk5: Paged-32 per-channel INT6 K (112B/hd) + RHT-32 sym block-32 INT5 V (88B/hd)  = 200 B/hd
     K6_INT6        = 23, // Canonical sk6: Paged-32 per-channel INT6 K (112B/hd) + RHT-32 sym block-32 INT6 V (104B/hd) = 216 B/hd
 };
 
@@ -272,11 +272,40 @@ inline constexpr bool kv_dtype_is_kpc(KVDType dt) noexcept {
     return dt == KVDType::K4_INT4 || dt == KVDType::K5_INT5 || dt == KVDType::K6_INT6;
 }
 
-inline constexpr uint32_t kv_kpc_bits(KVDType dt) noexcept {
+// All sk tiers (sk4/sk5/sk6) use 6-bit per-channel paged-32 K (112 B/hd) with Page-0 BOS sink isolation
+// (token 0 occupies Page 0 alone -> exact FP16 zp with sc=0; tokens 1..32 occupy Page 1, etc.),
+// while V varies across 4/5/6-bit RHT-32 symmetric block-32 (72/88/104 B/hd -> 184/200/216 B/hd total).
+inline constexpr uint32_t kv_kpc_k_bits(KVDType dt) noexcept {
+    return kv_dtype_is_kpc(dt) ? 6u : 0u;
+}
+
+inline constexpr uint32_t kv_kpc_v_bits(KVDType dt) noexcept {
     if (dt == KVDType::K4_INT4) return 4u;
     if (dt == KVDType::K5_INT5) return 5u;
     if (dt == KVDType::K6_INT6) return 6u;
     return 0u;
+}
+
+inline constexpr uint32_t kv_kpc_bits(KVDType dt) noexcept { return kv_kpc_v_bits(dt); }
+
+inline constexpr uint32_t kv_kpc_tok_page(uint32_t tok) noexcept {
+    return (tok == 0u) ? 0u : (((tok - 1u) >> 5u) + 1u);
+}
+
+inline constexpr uint32_t kv_kpc_tok_slot(uint32_t tok) noexcept {
+    return (tok == 0u) ? 0u : ((tok - 1u) & 31u);
+}
+
+inline constexpr uint32_t kv_kpc_page_t0(uint32_t pg) noexcept {
+    return (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+}
+
+inline constexpr uint32_t kv_kpc_page_len(uint32_t pg) noexcept {
+    return (pg == 0u) ? 1u : 32u;
+}
+
+inline constexpr uint32_t kv_kpc_num_pages(uint32_t seq_len) noexcept {
+    return (seq_len == 0u) ? 0u : (((seq_len + 30u) >> 5u) + 1u);
 }
 
 inline constexpr bool kv_dtype_is_qs_int(KVDType dt) noexcept {
@@ -460,12 +489,10 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
 }
 
 inline constexpr std::size_t kv_k_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
-    // Paged-32 per-channel affine K amortized bytes per head-token:
-    //   page_k_bytes(32 tokens) = hd * (2B zp + 2B sc + 16B lo4 + {0, 4B hi1, 8B hi2})
-    //   => k_head_stride = page_k_bytes / 32 = {5/8, 6/8, 7/8} * hd = {80, 96, 112} B @ d=128
-    if (dt == KVDType::K4_INT4) return (static_cast<std::size_t>(head_dim) * 5u + 7u) / 8u;
-    if (dt == KVDType::K5_INT5) return (static_cast<std::size_t>(head_dim) * 6u + 7u) / 8u;
-    if (dt == KVDType::K6_INT6) return (static_cast<std::size_t>(head_dim) * 7u + 7u) / 8u;
+    // Paged-32 per-channel affine INT6 K amortized bytes per head-token (all sk4/sk5/sk6 use 6-bit K):
+    //   page_k_bytes(32 tokens) = hd * (2B zp + 2B sc + 16B lo4 + 8B hi2) = 28 * hd
+    //   => k_head_stride = page_k_bytes / 32 = (7/8) * hd = 112 B @ d=128
+    if (kv_dtype_is_kpc(dt)) return (static_cast<std::size_t>(head_dim) * 7u + 7u) / 8u;
     return kv_head_stride_bytes(kv_k_dtype(dt), head_dim);
 }
 

@@ -50,7 +50,17 @@ shared float sInvL[4u * 16u];          //            256 B
 shared uint  sNvfp4Pair[256u];         //          1,024 B  -> Total 23,552 B (2 WGs/CU on RDNA3!)
 
 #define SI_VK_FP16_HELPERS
+#define SI_VK_FWHT_HELPERS
 #include "quant_common.glsl"
+
+float rht32_lane_fwd_w(float v, uint d) {
+    if (sign_bit(d)) v = -v;
+    for (uint st = 1u; st < 32u; st <<= 1u) {
+        float o = subgroupShuffleXor(v, st);
+        v = ((d & st) != 0u) ? (o - v) : (v + o);
+    }
+    return v * 0.17677669529663688;
+}
 
 uint load_kv_pair_f16(bool is_v, uint base_w, uint pair_idx) {
     if (pc.kv_dtype == 1u) {
@@ -90,7 +100,14 @@ void main() {
     if (q_wg >= pc.seq_q || h >= pc.n_heads) return;
 
     uint kv_h    = h / (pc.n_heads / pc.n_kv_heads);
-    uint h_words = (pc.kv_dtype == 0u) ? HD : ((pc.kv_dtype == 1u) ? HD_U32 : ((pc.kv_dtype == 2u) ? (1u + (HD >> 2u)) : (1u + ((((HD + 15u) >> 4u) + 3u) >> 2u) + ((((HD + 1u) >> 1u) + 3u) >> 2u))));
+    bool is_kpc  = (pc.kv_dtype >= 21u && pc.kv_dtype <= 23u);
+    bool is_qs8  = (pc.kv_dtype == 19u);
+    bool do_v_rht32 = (is_kpc || is_qs8);
+    uint h_words = (pc.kv_dtype == 0u) ? HD
+                 : ((pc.kv_dtype == 1u) ? HD_U32
+                 : ((pc.kv_dtype == 2u) ? (1u + (HD >> 2u))
+                 : ((is_kpc || is_qs8) ? kv_head_words(is_qs8 ? 9u : pc.kv_dtype, HD)
+                 : (1u + ((((HD + 15u) >> 4u) + 3u) >> 2u) + ((((HD + 1u) >> 1u) + 3u) >> 2u)))));
 
     if (pc.kv_dtype == 5u) {
         uint b0 = tid;
@@ -102,16 +119,28 @@ void main() {
     // 1. Stage Q[q_wg..q_wg+63] into subgroup registers mQ[HD_TILES] in two 32-row halves via sKV!
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQ[HD_TILES];
     uint half_q_pairs = 32u * HD_U32;
-    for (uint idx = tid; idx < half_q_pairs; idx += 128u) {
-        uint r = idx / HD_U32;
-        uint p = idx % HD_U32;
-        uint gq = q_wg + r;
-        uint val = 0u;
-        if (gq < pc.seq_q) {
-            uint q_base = (gq * pc.n_heads + h) * HD + (p << 1u);
-            val = pack_f16_rte(vec2(Q[q_base], Q[q_base + 1u]));
+    if (is_qs8) {
+        for (uint r = sg; r < 32u; r += 4u) {
+            uint gq = q_wg + r;
+            for (uint b32 = 0u; b32 < (HD >> 5u); ++b32) {
+                uint d = (b32 << 5u) + lane;
+                float v = (gq < pc.seq_q) ? rht32_lane_fwd_w(Q[(gq * pc.n_heads + h) * HD + d], d) : 0.0;
+                float v1 = subgroupShuffleXor(v, 1u);
+                if ((lane & 1u) == 0u) sKV[r * QKV_STRIDE + (d >> 1u)] = pack_f16_rte(vec2(v, v1));
+            }
         }
-        sKV[r * QKV_STRIDE + p] = val;
+    } else {
+        for (uint idx = tid; idx < half_q_pairs; idx += 128u) {
+            uint r = idx / HD_U32;
+            uint p = idx % HD_U32;
+            uint gq = q_wg + r;
+            uint val = 0u;
+            if (gq < pc.seq_q) {
+                uint q_base = (gq * pc.n_heads + h) * HD + (p << 1u);
+                val = pack_f16_rte(vec2(Q[q_base], Q[q_base + 1u]));
+            }
+            sKV[r * QKV_STRIDE + p] = val;
+        }
     }
     barrier();
     if (sg < 2u) {
@@ -121,16 +150,28 @@ void main() {
         }
     }
     barrier();
-    for (uint idx = tid; idx < half_q_pairs; idx += 128u) {
-        uint r = idx / HD_U32;
-        uint p = idx % HD_U32;
-        uint gq = q_wg + 32u + r;
-        uint val = 0u;
-        if (gq < pc.seq_q) {
-            uint q_base = (gq * pc.n_heads + h) * HD + (p << 1u);
-            val = pack_f16_rte(vec2(Q[q_base], Q[q_base + 1u]));
+    if (is_qs8) {
+        for (uint r = sg; r < 32u; r += 4u) {
+            uint gq = q_wg + 32u + r;
+            for (uint b32 = 0u; b32 < (HD >> 5u); ++b32) {
+                uint d = (b32 << 5u) + lane;
+                float v = (gq < pc.seq_q) ? rht32_lane_fwd_w(Q[(gq * pc.n_heads + h) * HD + d], d) : 0.0;
+                float v1 = subgroupShuffleXor(v, 1u);
+                if ((lane & 1u) == 0u) sKV[r * QKV_STRIDE + (d >> 1u)] = pack_f16_rte(vec2(v, v1));
+            }
         }
-        sKV[r * QKV_STRIDE + p] = val;
+    } else {
+        for (uint idx = tid; idx < half_q_pairs; idx += 128u) {
+            uint r = idx / HD_U32;
+            uint p = idx % HD_U32;
+            uint gq = q_wg + 32u + r;
+            uint val = 0u;
+            if (gq < pc.seq_q) {
+                uint q_base = (gq * pc.n_heads + h) * HD + (p << 1u);
+                val = pack_f16_rte(vec2(Q[q_base], Q[q_base + 1u]));
+            }
+            sKV[r * QKV_STRIDE + p] = val;
+        }
     }
     barrier();
     if (sg >= 2u) {
@@ -168,11 +209,106 @@ void main() {
     uint sg_p_off = sg * (16u * P_STRIDE);
     uint sg_a_off = sg * 16u;
 
-    for (uint t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
-        uint tile_n = min(32u, wg_max_kv - t0);
+    uint kpc_p_beg = (wg_max_kv > wg_min_kv) ? ((wg_min_kv == 0u) ? 0u : (((wg_min_kv - 1u) >> 5u) + 1u)) : 0u;
+    uint kpc_p_end = (wg_max_kv > wg_min_kv) ? (((wg_max_kv <= 1u) ? 0u : (((wg_max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
+    uint n_kv_tiles = is_kpc ? (kpc_p_end - kpc_p_beg) : ((wg_max_kv > wg_min_kv) ? ((wg_max_kv - wg_min_kv + 31u) >> 5u) : 0u);
+
+    for (uint kv_it = 0u; kv_it < n_kv_tiles; ++kv_it) {
+        uint pg = kpc_p_beg + kv_it;
+        uint t0 = is_kpc ? ((pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u)) : (wg_min_kv + (kv_it << 5u));
+        uint pg_len = is_kpc ? ((pg == 0u) ? 1u : 32u) : 32u;
+        uint tile_n = min(pg_len, wg_max_kv - t0);
 
         // 2a. Cooperatively load K[t0..t0+tile_n-1] -> sKV
-        if (pc.kv_dtype == 5u) {
+        if (is_kpc) {
+            uint pg_base = (pg * pc.n_kv_heads + kv_h) * (HD * 7u);
+            if (pg == 0u) {
+                for (uint p = tid; p < HD_U32; p += 128u) sKV[p] = K[pg_base + p];
+                for (uint idx = tid; idx < 15u * HD_U32; idx += 128u) {
+                    sKV[(1u + idx / HD_U32) * QKV_STRIDE + (idx % HD_U32)] = 0u;
+                }
+            } else {
+                uint lo_base = pg_base + HD;
+                uint hi_base = pg_base + HD * 5u;
+                if (HD <= 128u) {
+                    uint g_per_pair = 128u / HD_U32; // 2 for HD=128, 4 for HD=64
+                    uint p  = tid & (HD_U32 - 1u);
+                    uint g0 = tid / HD_U32;
+                    uint d0 = p << 1u;
+                    uint d1 = d0 + 1u;
+                    vec2 zp2 = unpackHalf2x16(K[pg_base + p]);
+                    vec2 sc2 = unpackHalf2x16(K[pg_base + HD_U32 + p]);
+                    uint hi_a0 = K[hi_base + d0 * 2u + 0u];
+                    uint hi_a1 = K[hi_base + d0 * 2u + 1u];
+                    uint hi_b0 = K[hi_base + d1 * 2u + 0u];
+                    uint hi_b1 = K[hi_base + d1 * 2u + 1u];
+                    for (uint g8 = g0; g8 < 4u; g8 += g_per_pair) {
+                        uint s0 = g8 << 3u;
+                        uint loa = K[lo_base + d0 * 4u + g8];
+                        uint lob = K[lo_base + d1 * 4u + g8];
+                        uint hia = (g8 < 2u) ? hi_a0 : hi_a1;
+                        uint hib = (g8 < 2u) ? hi_b0 : hi_b1;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint sl = s0 + j;
+                            uint val = 0u;
+                            if (sl < tile_n) {
+                                uint sh2 = (sl & 15u) * 2u;
+                                uint u0 = ((loa >> (j * 4u)) & 0xFu) | (((hia >> sh2) & 3u) << 4u);
+                                uint u1 = ((lob >> (j * 4u)) & 0xFu) | (((hib >> sh2) & 3u) << 4u);
+                                val = packHalf2x16(fma(vec2(float(u0), float(u1)), sc2, zp2));
+                            }
+                            sKV[sl * QKV_STRIDE + p] = val;
+                        }
+                    }
+                } else {
+                    uint p = tid;
+                    uint d0 = p << 1u;
+                    uint d1 = d0 + 1u;
+                    vec2 zp2 = unpackHalf2x16(K[pg_base + p]);
+                    vec2 sc2 = unpackHalf2x16(K[pg_base + HD_U32 + p]);
+                    uint hi_a0 = K[hi_base + d0 * 2u + 0u];
+                    uint hi_a1 = K[hi_base + d0 * 2u + 1u];
+                    uint hi_b0 = K[hi_base + d1 * 2u + 0u];
+                    uint hi_b1 = K[hi_base + d1 * 2u + 1u];
+                    for (uint g8 = 0u; g8 < 4u; ++g8) {
+                        uint s0 = g8 << 3u;
+                        uint loa = K[lo_base + d0 * 4u + g8];
+                        uint lob = K[lo_base + d1 * 4u + g8];
+                        uint hia = (g8 < 2u) ? hi_a0 : hi_a1;
+                        uint hib = (g8 < 2u) ? hi_b0 : hi_b1;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint sl = s0 + j;
+                            uint val = 0u;
+                            if (sl < tile_n) {
+                                uint sh2 = (sl & 15u) * 2u;
+                                uint u0 = ((loa >> (j * 4u)) & 0xFu) | (((hia >> sh2) & 3u) << 4u);
+                                uint u1 = ((lob >> (j * 4u)) & 0xFu) | (((hib >> sh2) & 3u) << 4u);
+                                val = packHalf2x16(fma(vec2(float(u0), float(u1)), sc2, zp2));
+                            }
+                            sKV[sl * QKV_STRIDE + p] = val;
+                        }
+                    }
+                }
+            }
+        } else if (is_qs8) {
+            uint nblk32 = HD >> 5u;
+            uint sc_w = ((nblk32 * 2u) + 3u) >> 2u;
+            for (uint idx = tid; idx < 32u * HD_U32; idx += 128u) {
+                uint kt = idx / HD_U32;
+                uint p  = idx % HD_U32;
+                uint val = 0u;
+                if (kt < tile_n) {
+                    uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+                    uint blk = p >> 4u;
+                    float sc = unpackHalf2x16((K[kv_base + (blk >> 1u)] >> ((blk & 1u) * 16u)) & 0xFFFFu).x;
+                    uint w = K[kv_base + sc_w + (p >> 1u)];
+                    int sh = int((p & 1u) * 16u);
+                    val = pack_f16_rte(vec2(float(bitfieldExtract(int(w), sh, 8)),
+                                            float(bitfieldExtract(int(w), sh + 8, 8))) * sc);
+                }
+                sKV[kt * QKV_STRIDE + p] = val;
+            }
+        } else if (pc.kv_dtype == 5u) {
             const uint NW = HD >> 3u;
             const uint SC_W = (((HD + 15u) >> 4u) + 3u) >> 2u;
             const uint TOK_STEP = 128u / NW;
@@ -237,7 +373,57 @@ void main() {
         barrier();
 
         // 2c. Cooperatively load V[t0..t0+tile_n-1] -> sKV
-        if (pc.kv_dtype == 5u) {
+        if (is_kpc) {
+            uint v_bits = (pc.kv_dtype == 21u) ? 4u : ((pc.kv_dtype == 22u) ? 5u : 6u);
+            int kHalf = 1 << int(v_bits - 1u);
+            uint nblk32 = HD >> 5u;
+            uint v_sc_w = ((nblk32 * 2u) + 3u) >> 2u;
+            uint v_lo_w = HD >> 3u;
+            uint v_rows = (pg == 0u) ? 16u : 32u;
+            for (uint idx = tid; idx < v_rows * HD_U32; idx += 128u) {
+                uint kt = idx / HD_U32;
+                uint p  = idx % HD_U32;
+                uint val = 0u;
+                if (kt < tile_n) {
+                    uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+                    uint blk = p >> 4u;
+                    float sc = unpackHalf2x16((V[kv_base + (blk >> 1u)] >> ((blk & 1u) * 16u)) & 0xFFFFu).x;
+                    uint lp = V[kv_base + v_sc_w + (p >> 2u)] >> ((p & 3u) * 8u);
+                    uint u0 = lp & 0xFu;
+                    uint u1 = (lp >> 4u) & 0xFu;
+                    uint d0 = p << 1u;
+                    if (v_bits == 5u) {
+                        uint hw = V[kv_base + v_sc_w + v_lo_w + blk];
+                        u0 |= ((hw >> (d0 & 31u)) & 1u) << 4u;
+                        u1 |= ((hw >> ((d0 + 1u) & 31u)) & 1u) << 4u;
+                    } else if (v_bits == 6u) {
+                        uint hw = V[kv_base + v_sc_w + v_lo_w + (p >> 3u)];
+                        u0 |= ((hw >> ((d0 & 15u) * 2u)) & 3u) << 4u;
+                        u1 |= ((hw >> (((d0 + 1u) & 15u) * 2u)) & 3u) << 4u;
+                    }
+                    val = packHalf2x16(vec2(float(int(u0) - kHalf), float(int(u1) - kHalf)) * sc);
+                }
+                sKV[kt * QKV_STRIDE + p] = val;
+            }
+        } else if (is_qs8) {
+            uint nblk32 = HD >> 5u;
+            uint sc_w = ((nblk32 * 2u) + 3u) >> 2u;
+            for (uint idx = tid; idx < 32u * HD_U32; idx += 128u) {
+                uint kt = idx / HD_U32;
+                uint p  = idx % HD_U32;
+                uint val = 0u;
+                if (kt < tile_n) {
+                    uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+                    uint blk = p >> 4u;
+                    float sc = unpackHalf2x16((V[kv_base + (blk >> 1u)] >> ((blk & 1u) * 16u)) & 0xFFFFu).x;
+                    uint w = V[kv_base + sc_w + (p >> 1u)];
+                    int sh = int((p & 1u) * 16u);
+                    val = pack_f16_rte(vec2(float(bitfieldExtract(int(w), sh, 8)),
+                                            float(bitfieldExtract(int(w), sh + 8, 8))) * sc);
+                }
+                sKV[kt * QKV_STRIDE + p] = val;
+            }
+        } else if (pc.kv_dtype == 5u) {
             const uint NW = HD >> 3u;
             const uint SC_W = (((HD + 15u) >> 4u) + 3u) >> 2u;
             const uint TOK_STEP = 128u / NW;
@@ -384,15 +570,33 @@ void main() {
         subgroupBarrier();
         uint d0 = d << 4u;
         uint d1 = (d + 1u) << 4u;
-        for (uint idx = lane; idx < 256u; idx += 32u) {
-            uint r = idx >> 4u;
-            uint c = idx & 15u;
-            uint gq = q_sg_base + r;
-            if (gq < pc.seq_q) {
-                float inv_l = sInvL[sg_a_off + r];
-                uint row_base = (gq * pc.n_heads + h) * HD;
-                O[row_base + d0 + c] = sS[sg_s_off + idx]        * inv_l;
-                O[row_base + d1 + c] = sS[sg_s_off + 256u + idx] * inv_l;
+        if (do_v_rht32) {
+            uint ch = d0 + lane;
+            float sgn = sign_bit(ch) ? -0.17677669529663688 : 0.17677669529663688;
+            for (uint r = 0u; r < 16u; ++r) {
+                uint gq = q_sg_base + r;
+                if (gq < pc.seq_q) {
+                    float inv_l = sInvL[sg_a_off + r];
+                    float v = ((lane < 16u) ? sS[sg_s_off + r * 16u + lane]
+                                            : sS[sg_s_off + 256u + r * 16u + (lane - 16u)]) * inv_l;
+                    for (uint st = 1u; st < 32u; st <<= 1u) {
+                        float o = subgroupShuffleXor(v, st);
+                        v = ((lane & st) != 0u) ? (o - v) : (v + o);
+                    }
+                    O[(gq * pc.n_heads + h) * HD + ch] = v * sgn;
+                }
+            }
+        } else {
+            for (uint idx = lane; idx < 256u; idx += 32u) {
+                uint r = idx >> 4u;
+                uint c = idx & 15u;
+                uint gq = q_sg_base + r;
+                if (gq < pc.seq_q) {
+                    float inv_l = sInvL[sg_a_off + r];
+                    uint row_base = (gq * pc.n_heads + h) * HD;
+                    O[row_base + d0 + c] = sS[sg_s_off + idx]        * inv_l;
+                    O[row_base + d1 + c] = sS[sg_s_off + 256u + idx] * inv_l;
+                }
             }
         }
         subgroupMemoryBarrierShared();

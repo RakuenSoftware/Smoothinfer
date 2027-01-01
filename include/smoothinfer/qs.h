@@ -33,9 +33,9 @@ enum class QsTier : uint8_t {
     QS6  = 7, // Balanced 8b/6b tier:     Q8_INT6 KV (252 B/hd, -4.5% vs I8, beats I8 KLD) + adaptive L2/L3
     QS8  = 8, // Full-fidelity 8b/8b:     Q8_INT8 KV (272 B/hd, planar Q8_0 K/V) + L3 activations
     QS16 = 9,  // Reference 16b/8b tier:   F16_INT8 KV (392 B/hd, FP16 K + planar Q8_0 V) + L3 activations
-    SK4  = 10, // Ultra-compact 4b/4b:     sk4 (K4_INT4, 152 B/hd, -44.1% vs qs8) + L2 activations
-    SK5  = 11, // Compact 5b/5b tier:      sk5 (K5_INT5, 184 B/hd, -32.4% vs qs8) + adaptive L2/L3
-    SK6  = 12, // Balanced 6b/6b tier:     sk6 (K6_INT6, 216 B/hd, -20.6% vs qs8) + adaptive L2/L3
+    SK4  = 10, // Compact 6bK/4bV tier:    sk4 (K4_INT4, 184 B/hd, -32.4% vs qs8) + L2 activations
+    SK5  = 11, // Balanced 6bK/5bV tier:   sk5 (K5_INT5, 200 B/hd, -26.5% vs qs8) + adaptive L2/L3
+    SK6  = 12, // High-fid 6bK/6bV tier:   sk6 (K6_INT6, 216 B/hd, -20.6% vs qs8) + adaptive L2/L3
 };
 
 enum class QsGemmRole : uint8_t {
@@ -65,9 +65,9 @@ enum class QsKvCodec : uint8_t {
     TightAffInt5    = 5, // Canonical qs5 TightAff lo4+hi1 INT5 (Q8_INT5)
     TightAffInt6    = 6, // Canonical qs6 TightAff lo4+hi2 INT6 (Q8_INT6)
     BlockQ8Int8     = 7, // Canonical qs8/qs16 planar block-32 Q8_0 INT8 (Q8_INT8, F16_INT8)
-    PagedKpcInt4    = 8, // Paged-32 per-channel INT4 K + RHT-32 sym INT4 V (K4_INT4, 152 B/hd)
-    PagedKpcInt5    = 9, // Paged-32 per-channel INT5 K + RHT-32 sym INT5 V (K5_INT5, 184 B/hd)
-    PagedKpcInt6    = 10, // Paged-32 per-channel INT6 K + RHT-32 sym INT6 V (K6_INT6, 216 B/hd)
+    PagedKpcInt4    = 8, // Paged-32 per-channel INT6 K (Page-0 FP16 sink) + RHT-32 sym INT4 V (K4_INT4, 184 B/hd)
+    PagedKpcInt5    = 9, // Paged-32 per-channel INT6 K (Page-0 FP16 sink) + RHT-32 sym INT5 V (K5_INT5, 200 B/hd)
+    PagedKpcInt6    = 10, // Paged-32 per-channel INT6 K (Page-0 FP16 sink) + RHT-32 sym INT6 V (K6_INT6, 216 B/hd)
 };
 
 enum class QsArithmetic : uint8_t {
@@ -783,12 +783,12 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
 
         // 4-tier convex rate-distortion assignment on the KPC paged-32 ladder:
         //   qs8 (Q8_INT8, 272 B/hd) -> sk6 (K6_INT6, 216 B/hd, -20.6%) ->
-        //   sk5 (K5_INT5, 184 B/hd, -32.4%) -> sk4 (K4_INT4, 152 B/hd, -44.1%).
+        //   sk5 (K5_INT5, 200 B/hd, -26.5%) -> sk4 (K4_INT4, 184 B/hd, -32.4%).
         // Under unconstrained memory, allocate across {Q8_INT8, K6_INT6} (~30-40% critical/early/global/readout
         // layers on Q8_INT8, ~60-70% interior/SWA layers on K6_INT6 -> ~233 B/hd, -14% vs qs8 & -54% vs fp16)
         // delivering major real B/hd savings while matching or beating qs6 in KLD.
         // Under tight VRAM or long-context pressure, convex water-filling smoothly compresses the lowest-sensitivity
-        // layers down through K6_INT6 -> K5_INT5 -> K4_INT4 (up to -44% vs qs8 / -70% vs fp16).
+        // layers down through K6_INT6 -> K5_INT5 -> K4_INT4 (all 6-bit K + Page-0 FP16 sink; up to -32.4% vs qs8 / -64% vs fp16).
         KVDType dt = (score >= 1.12f || frac >= 0.90f) ? KVDType::Q8_INT8 : KVDType::K6_INT6;
 
         // Sensitivity floor for live runtime adaptation (prevents demoting critical structural anchors and
@@ -824,7 +824,7 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
 
     // 2. Bandwidth / memory budget safety cap: ONLY tighten if total exceeds avail_kv_budget
     //    (or extreme long-context low-BW decode read pressure). Step down LEAST-sensitive layers first
-    //    along the convex marginal-KL-per-byte ladder: Q8_INT8 (272) -> K6_INT6 (216) -> K5_INT5 (184) -> K4_INT4 (152)!
+    //    along the convex marginal-KL-per-byte ladder: Q8_INT8 (272) -> K6_INT6 (216) -> K5_INT5 (200) -> K4_INT4 (184)!
     const bool bw_pressure = hints.is_low_bw_backend && kv_max_seq_len >= 24576u &&
                              avail_kv_budget > 0u && total * 100u > avail_kv_budget * 55u;
     const uint64_t target_budget = bw_pressure ? ((avail_kv_budget * 55u) / 100u) : avail_kv_budget;
@@ -838,8 +838,8 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
         };
         auto step_cost_mult = [](KVDType dt) -> double {
             if (dt == KVDType::Q8_INT8) return 1.0;  // saves 56 B/hd (-20.6%)
-            if (dt == KVDType::K6_INT6) return 4.0;  // saves 32 B/hd (-14.8%)
-            return 14.0;                             // K5_INT5 -> K4_INT4 (saves 32 B/hd)
+            if (dt == KVDType::K6_INT6) return 4.0;  // K6V6 -> K6V5 (saves 16 B/hd, 6-bit K preserved!)
+            return 18.0;                             // K6V5 -> K6V4 (saves 16 B/hd, ~4.5x steeper V noise/byte)
         };
         while (total > target_budget) {
             std::size_t best_i = active_idx.size();
@@ -919,7 +919,8 @@ inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
     float rel_res_ratio = 0.0f,
     float loc_res_ratio = 0.0f,
     float layer_frac = 0.5f,
-    bool allow_promote_qs5 = true) noexcept {
+    bool allow_promote_qs5 = true,
+    float k_rel_err_6 = 0.0f) noexcept {
     // Only adapt QS-Auto integer KV tiers (supports both KPC {K4/K5/K6/Q8_INT8} and legacy {Q8_INT4/5/6/8}).
     const bool is_kpc_ladder = kv_dtype_is_kpc(current_dt) || kv_dtype_is_kpc(min_dt);
     const KVDType t4 = is_kpc_ladder ? KVDType::K4_INT4 : KVDType::Q8_INT4;
@@ -936,6 +937,11 @@ inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
     const bool min_is_4 = (min_dt == KVDType::K4_INT4 || min_dt == KVDType::Q8_INT4);
     const bool min_is_5 = (min_dt == KVDType::K5_INT5 || min_dt == KVDType::Q8_INT5);
     const bool is_sub6  = (is4 || is5);
+
+    // 0. Live K-probe: extreme intra-page K-channel spikes that stress 6-bit per-channel K -> promote to qs8 (8-bit RHT-32 K).
+    if (is_kpc_ladder && !is8 && k_rel_err_6 >= 0.025f && allow_promote_qs8) {
+        return t8;
+    }
 
     // 1. Genuine post-RHT INT4 outlier spike -> promote to qs8 (else t6, else t5 under tight budget).
     const bool severe_v_spike = (rel_err_int4 >= 0.088f || max_head_rel_err_int4 >= 0.125f || max_chan_err_int4 >= 0.68f);

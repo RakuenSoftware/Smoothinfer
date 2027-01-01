@@ -62,13 +62,12 @@ void main() {
     uint my_max_kv = q_valid ? ((pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + tq + 1u) : pc.seq_kv) : 0u;
     uint my_min_kv = (q_valid && pc.sliding_window > 0u && my_max_kv > pc.sliding_window) ? (my_max_kv - pc.sliding_window) : 0u;
 
-    uint p_start = (wg_max_kv > wg_min_kv) ? (wg_min_kv >> 5u) : 0u;
-    uint p_end   = (wg_max_kv > wg_min_kv) ? ((wg_max_kv + 31u) >> 5u) : 0u;
+    uint p_start = (wg_max_kv > wg_min_kv) ? ((wg_min_kv == 0u) ? 0u : (((wg_min_kv - 1u) >> 5u) + 1u)) : 0u;
+    uint p_end   = (wg_max_kv > wg_min_kv) ? (((wg_max_kv <= 1u) ? 0u : (((wg_max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
 
     uint bits = (pc.kv_dtype == 21u) ? 4u : ((pc.kv_dtype == 22u) ? 5u : 6u);
     int kHalf = 1 << int(bits - 1u);
-    uint words_per_ch = (bits == 4u) ? 5u : ((bits == 5u) ? 6u : 7u);
-    uint pg_words = hd * words_per_ch;
+    uint pg_words = hd * 7u;
     uint hd2 = hd >> 1u;
 
     uint h_words_v = kv_head_words(pc.kv_dtype, hd);
@@ -85,6 +84,8 @@ void main() {
     float l_run = 0.0;
 
     for (uint pg = p_start; pg < p_end; ++pg) {
+        uint pt0     = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+        uint pg_len  = (pg == 0u) ? 1u : 32u;
         uint pg_base = (pg * pc.n_kv_heads + kv_h) * pg_words;
         uint lo_base = pg_base + hd;
         uint hi_base = pg_base + hd * 5u;
@@ -97,11 +98,14 @@ void main() {
                 uint p = dc >> 1u;
                 uint hsh = (dc & 1u) * 16u;
                 float zp_d = unpackHalf2x16((K[pg_base + p] >> hsh) & 0xFFFFu).x;
-                float sc_d = unpackHalf2x16((K[pg_base + hd2 + p] >> hsh) & 0xFFFFu).x;
-                uint u = (K[lo_base + dc * 4u + lo_word_idx] >> lo_shift) & 0x0Fu;
-                if (bits == 5u)      u |= ((K[hi_base + dc] >> lane) & 1u) << 4u;
-                else if (bits == 6u) u |= ((K[hi_base + dc * 2u + hi2_word] >> hi2_shift) & 3u) << 4u;
-                kv_val = fma(float(u), sc_d, zp_d);
+                if (pg == 0u) {
+                    kv_val = zp_d;
+                } else {
+                    float sc_d = unpackHalf2x16((K[pg_base + hd2 + p] >> hsh) & 0xFFFFu).x;
+                    uint u = ((K[lo_base + dc * 4u + lo_word_idx] >> lo_shift) & 0x0Fu) |
+                             (((K[hi_base + dc * 2u + hi2_word] >> hi2_shift) & 3u) << 4u);
+                    kv_val = fma(float(u), sc_d, zp_d);
+                }
             }
             s_Kch[ly][lane] = kv_val;
             barrier();
@@ -112,8 +116,8 @@ void main() {
             barrier();
         }
 
-        uint t_lane = (pg << 5u) + lane;
-        bool valid  = q_valid && (t_lane >= my_min_kv && t_lane < my_max_kv);
+        uint t_lane = pt0 + lane;
+        bool valid  = q_valid && (lane < pg_len) && (t_lane >= my_min_kv && t_lane < my_max_kv);
         float sg = valid ? ((pc.logit_softcap > 0.0) ? pc.logit_softcap * tanh(sc_t / pc.logit_softcap) : sc_t) : -3.402823466e+38;
         s_red[ly][lane] = sg;
         barrier();
@@ -140,11 +144,11 @@ void main() {
         if (has_mp) l_run = fma(l_run, alpha, s_red[ly][0]);
 
         // Cooperatively decode 8 V tokens at a time into s_Vtile[8][hd]
-        uint pg_tok_end = min(32u, wg_max_kv - (pg << 5u));
+        uint pg_tok_end = min(pg_len, wg_max_kv - pt0);
         for (uint s0 = 0u; s0 < pg_tok_end; s0 += 8u) {
             uint slot = s0 + ly;
             if (slot < pg_tok_end) {
-                uint tok = (pg << 5u) + slot;
+                uint tok = pt0 + slot;
                 uint vp_base  = (tok * pc.n_kv_heads + kv_h) * h_words_v;
                 uint vlo_base = vp_base + v_sc_w;
                 uint vhi_base = vlo_base + v_lo_w;

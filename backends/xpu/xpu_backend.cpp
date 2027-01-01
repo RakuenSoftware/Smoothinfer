@@ -948,26 +948,27 @@ public:
         const uint32_t total_heads = seq_q * n_kvh;
 
         if (kv_dtype_is_kpc(p.kv_dtype)) {
-            const uint32_t bits = kv_kpc_bits(p.kv_dtype);
-            const uint32_t first_pg = dst_off >> 5u;
-            const uint32_t last_pg  = (dst_off + seq_q - 1u) >> 5u;
+            const uint32_t bits = kv_kpc_v_bits(p.kv_dtype);
+            const uint32_t first_pg = kv_kpc_tok_page(dst_off);
+            const uint32_t last_pg  = kv_kpc_tok_page(dst_off + seq_q - 1u);
             const uint32_t num_pages = last_pg - first_pg + 1u;
             auto* kd_b = static_cast<uint8_t*>(k_dst.native_handle());
             const std::size_t pg_bytes = kv_kpc_page_head_bytes(p.kv_dtype, hd);
-            const uint32_t levels_u = (1u << bits) - 1u;
-            const float levels_f = static_cast<float>(levels_u);
+            constexpr uint32_t levels_u = 63u;
+            constexpr float levels_f = 63.0f;
 
-            // 1. K paged-32 per-channel affine in-place store
+            // 1. 6-bit K paged-32 per-channel affine in-place store with Page-0 FP16 BOS sink isolation
             q_.parallel_for(sycl::range<3>(num_pages, n_kvh, hd), [=](sycl::id<3> id) {
                 const uint32_t pg = first_pg + static_cast<uint32_t>(id[0]);
                 const uint32_t h  = static_cast<uint32_t>(id[1]);
                 const uint32_t d  = static_cast<uint32_t>(id[2]);
-                const uint32_t pg_start = pg << 5u;
+                const uint32_t pg_start = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+                const uint32_t pg_len   = (pg == 0u) ? 1u : 32u;
                 const uint32_t t_begin  = (pg_start > dst_off) ? pg_start : dst_off;
-                const uint32_t t_end    = ((pg_start + 32u) < (dst_off + seq_q)) ? (pg_start + 32u) : (dst_off + seq_q);
+                const uint32_t t_end    = ((pg_start + pg_len) < (dst_off + seq_q)) ? (pg_start + pg_len) : (dst_off + seq_q);
                 if (t_begin >= t_end) return;
                 const uint32_t ti    = t_begin - dst_off;
-                const uint32_t slot0 = t_begin & 31u;
+                const uint32_t slot0 = t_begin - pg_start;
                 const uint32_t cnt   = t_end - t_begin;
 
                 uint8_t* page_ptr = kd_b + (static_cast<std::size_t>(pg) * n_kvh + h) * pg_bytes;
@@ -976,21 +977,17 @@ public:
                 auto* lo_row = reinterpret_cast<uint32_t*>(page_ptr + static_cast<std::size_t>(hd) * 4u) + static_cast<std::size_t>(d) * 4u;
                 auto* hi_base = reinterpret_cast<uint32_t*>(page_ptr + static_cast<std::size_t>(hd) * 20u);
 
-                auto pack_s = [&](uint32_t lo[4], uint32_t& hi0, uint32_t& hi1, uint32_t slot, uint32_t u) {
+                auto pack6 = [&](uint32_t lo[4], uint32_t& hi0, uint32_t& hi1, uint32_t slot, uint32_t u) {
                     const uint32_t lw = slot >> 3u;
                     const uint32_t ls = (slot & 7u) * 4u;
                     lo[lw] = (lo[lw] & ~(0x0Fu << ls)) | ((u & 0x0Fu) << ls);
-                    if (bits == 5u) hi0 = (hi0 & ~(1u << slot)) | (((u >> 4u) & 1u) << slot);
-                    else if (bits == 6u) {
-                        const uint32_t sh2 = (slot & 15u) * 2u;
-                        if (slot < 16u) hi0 = (hi0 & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
-                        else            hi1 = (hi1 & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
-                    }
+                    const uint32_t sh2 = (slot & 15u) * 2u;
+                    if (slot < 16u) hi0 = (hi0 & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
+                    else            hi1 = (hi1 & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
                 };
-                auto unpack_s = [&](const uint32_t lo[4], uint32_t hi0, uint32_t hi1, uint32_t slot) -> uint32_t {
+                auto unpack6 = [&](const uint32_t lo[4], uint32_t hi0, uint32_t hi1, uint32_t slot) -> uint32_t {
                     uint32_t u = (lo[slot >> 3u] >> ((slot & 7u) * 4u)) & 0x0Fu;
-                    if (bits == 5u) u |= ((hi0 >> slot) & 1u) << 4u;
-                    else if (bits == 6u) u |= ((((slot < 16u) ? hi0 : hi1) >> ((slot & 15u) * 2u)) & 3u) << 4u;
+                    u |= ((((slot < 16u) ? hi0 : hi1) >> ((slot & 15u) * 2u)) & 3u) << 4u;
                     return u;
                 };
 
@@ -1011,13 +1008,13 @@ public:
                     for (uint32_t j = 0u; j < cnt; ++j) {
                         const float x = ks[(static_cast<std::size_t>(ti + j) * n_kvh + h) * hd + d];
                         const int qi = (s > 0.0f) ? sycl::clamp(static_cast<int>(sycl::rint((x - z) * inv)), 0, static_cast<int>(levels_u)) : 0;
-                        pack_s(lo, hi0, hi1, j, static_cast<uint32_t>(qi));
+                        pack6(lo, hi0, hi1, j, static_cast<uint32_t>(qi));
                     }
                     zp_p[d] = z_h; sc_p[d] = s_h;
                 } else {
                     lo[0] = lo_row[0]; lo[1] = lo_row[1]; lo[2] = lo_row[2]; lo[3] = lo_row[3];
-                    if (bits == 5u) hi0 = hi_base[d];
-                    else if (bits == 6u) { hi0 = hi_base[static_cast<std::size_t>(d) * 2u]; hi1 = hi_base[static_cast<std::size_t>(d) * 2u + 1u]; }
+                    hi0 = hi_base[static_cast<std::size_t>(d) * 2u];
+                    hi1 = hi_base[static_cast<std::size_t>(d) * 2u + 1u];
                     const float z_old = f16_bits_to_f32(zp_p[d]);
                     const float s_old = f16_bits_to_f32(sc_p[d]);
                     const float mx_old = z_old + levels_f * s_old;
@@ -1028,7 +1025,7 @@ public:
                         for (uint32_t j = 0u; j < cnt; ++j) {
                             const float x = ks[(static_cast<std::size_t>(ti + j) * n_kvh + h) * hd + d];
                             const int qi = (s_old > 0.0f) ? sycl::clamp(static_cast<int>(sycl::rint((x - z_old) * inv)), 0, static_cast<int>(levels_u)) : 0;
-                            pack_s(lo, hi0, hi1, slot0 + j, static_cast<uint32_t>(qi));
+                            pack6(lo, hi0, hi1, slot0 + j, static_cast<uint32_t>(qi));
                         }
                     } else {
                         const float new_mn = sycl::fmin(z_old, mn);
@@ -1041,14 +1038,14 @@ public:
                         uint32_t nlo[4] = {0u, 0u, 0u, 0u};
                         uint32_t nhi0 = 0u, nhi1 = 0u;
                         for (uint32_t tp = 0u; tp < slot0; ++tp) {
-                            const float xp = sycl::fma(static_cast<float>(unpack_s(lo, hi0, hi1, tp)), s_old, z_old);
+                            const float xp = sycl::fma(static_cast<float>(unpack6(lo, hi0, hi1, tp)), s_old, z_old);
                             const int qi = (s > 0.0f) ? sycl::clamp(static_cast<int>(sycl::rint((xp - z) * inv)), 0, static_cast<int>(levels_u)) : 0;
-                            pack_s(nlo, nhi0, nhi1, tp, static_cast<uint32_t>(qi));
+                            pack6(nlo, nhi0, nhi1, tp, static_cast<uint32_t>(qi));
                         }
                         for (uint32_t j = 0u; j < cnt; ++j) {
                             const float x = ks[(static_cast<std::size_t>(ti + j) * n_kvh + h) * hd + d];
                             const int qi = (s > 0.0f) ? sycl::clamp(static_cast<int>(sycl::rint((x - z) * inv)), 0, static_cast<int>(levels_u)) : 0;
-                            pack_s(nlo, nhi0, nhi1, slot0 + j, static_cast<uint32_t>(qi));
+                            pack6(nlo, nhi0, nhi1, slot0 + j, static_cast<uint32_t>(qi));
                         }
                         lo[0] = nlo[0]; lo[1] = nlo[1]; lo[2] = nlo[2]; lo[3] = nlo[3];
                         hi0 = nhi0; hi1 = nhi1;
@@ -1056,8 +1053,8 @@ public:
                     }
                 }
                 lo_row[0] = lo[0]; lo_row[1] = lo[1]; lo_row[2] = lo[2]; lo_row[3] = lo[3];
-                if (bits == 5u) hi_base[d] = hi0;
-                else if (bits == 6u) { hi_base[static_cast<std::size_t>(d) * 2u] = hi0; hi_base[static_cast<std::size_t>(d) * 2u + 1u] = hi1; }
+                hi_base[static_cast<std::size_t>(d) * 2u] = hi0;
+                hi_base[static_cast<std::size_t>(d) * 2u + 1u] = hi1;
             });
 
             // 2. V per-token RHT-32 + symmetric block-32 FP16 scale (1-step non-clipping LS)
@@ -3477,8 +3474,8 @@ public:
                 const uint32_t max_kv = causal ? std::min<uint32_t>(seq_kv, pos_off + 1u) : seq_kv;
                 const uint32_t min_kv = (swa > 0u && max_kv > swa) ? (max_kv - swa) : 0u;
                 const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
-                const uint32_t p_start = (span > 0u) ? (min_kv >> 5u) : 0u;
-                const uint32_t p_end   = (span > 0u) ? ((max_kv + 31u) >> 5u) : 0u;
+                const uint32_t p_start = (span > 0u) ? kv_kpc_tok_page(min_kv) : 0u;
+                const uint32_t p_end   = (span > 0u) ? (kv_kpc_tok_page(max_kv - 1u) + 1u) : 0u;
                 const uint32_t n_pages = (p_end > p_start) ? (p_end - p_start) : 0u;
                 if (n_pages >= 2u) {
                     const uint32_t num_splits = std::min<uint32_t>(32u, n_pages);
@@ -3515,31 +3512,33 @@ public:
                         for (uint32_t d = 0u; d < hd; ++d) { q_loc[d] = qh[d] * scale; o_loc[d] = 0.0f; }
                         float m_run = -3.402823466e+38f, l_run = 0.0f;
                         for (uint32_t pg = sp_p0; pg < sp_p1; ++pg) {
+                            const uint32_t pt0 = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+                            const uint32_t pg_len = (pg == 0u) ? 1u : 32u;
                             const uint8_t* page_ptr = kp_b + (static_cast<std::size_t>(pg) * n_kvh + kv_h) * pg_bytes;
                             const auto* zp_p = reinterpret_cast<const uint16_t*>(page_ptr);
                             const auto* sc_p = reinterpret_cast<const uint16_t*>(page_ptr + static_cast<std::size_t>(hd) * 2u);
                             const auto* lo_b = reinterpret_cast<const uint32_t*>(page_ptr + static_cast<std::size_t>(hd) * 4u);
                             const auto* hi_b = reinterpret_cast<const uint32_t*>(page_ptr + static_cast<std::size_t>(hd) * 20u);
                             float scores[32];
-                            for (uint32_t s = 0u; s < 32u; ++s) scores[s] = 0.0f;
+                            for (uint32_t s = 0u; s < pg_len; ++s) scores[s] = 0.0f;
                             float base_s = 0.0f;
                             for (uint32_t d = 0u; d < hd; ++d) {
                                 const float qd = q_loc[d];
                                 base_s = sycl::fma(qd, f16_bits_to_f32(zp_p[d]), base_s);
-                                const float qs = qd * f16_bits_to_f32(sc_p[d]);
-                                const uint32_t* lr = lo_b + static_cast<std::size_t>(d) * 4u;
-                                const uint32_t hi1 = (bits == 5u) ? hi_b[d] : 0u;
-                                const uint32_t hi20 = (bits == 6u) ? hi_b[static_cast<std::size_t>(d) * 2u] : 0u;
-                                const uint32_t hi21 = (bits == 6u) ? hi_b[static_cast<std::size_t>(d) * 2u + 1u] : 0u;
-                                for (uint32_t s = 0u; s < 32u; ++s) {
-                                    uint32_t u = (lr[s >> 3u] >> ((s & 7u) * 4u)) & 0x0Fu;
-                                    if (bits == 5u) u |= ((hi1 >> s) & 1u) << 4u;
-                                    else if (bits == 6u) u |= ((((s < 16u) ? hi20 : hi21) >> ((s & 15u) * 2u)) & 3u) << 4u;
-                                    scores[s] = sycl::fma(qs, static_cast<float>(u), scores[s]);
+                                if (pg > 0u) {
+                                    const float qs = qd * f16_bits_to_f32(sc_p[d]);
+                                    const uint32_t* lr = lo_b + static_cast<std::size_t>(d) * 4u;
+                                    const uint32_t hi20 = hi_b[static_cast<std::size_t>(d) * 2u];
+                                    const uint32_t hi21 = hi_b[static_cast<std::size_t>(d) * 2u + 1u];
+                                    for (uint32_t s = 0u; s < 32u; ++s) {
+                                        const uint32_t u = ((lr[s >> 3u] >> ((s & 7u) * 4u)) & 0x0Fu) |
+                                                           (((((s < 16u) ? hi20 : hi21) >> ((s & 15u) * 2u)) & 3u) << 4u);
+                                        scores[s] = sycl::fma(qs, static_cast<float>(u), scores[s]);
+                                    }
                                 }
                             }
-                            const uint32_t s_beg = (min_kv > (pg << 5u)) ? (min_kv - (pg << 5u)) : 0u;
-                            const uint32_t s_end = ((max_kv - (pg << 5u)) < 32u) ? (max_kv - (pg << 5u)) : 32u;
+                            const uint32_t s_beg = (min_kv > pt0) ? (min_kv - pt0) : 0u;
+                            const uint32_t s_end = ((max_kv - pt0) < pg_len) ? (max_kv - pt0) : pg_len;
                             float mp = -3.402823466e+38f;
                             for (uint32_t s = s_beg; s < s_end; ++s) {
                                 float sc = scores[s] + base_s;
@@ -3555,7 +3554,7 @@ public:
                             for (uint32_t s = s_beg; s < s_end; ++s) {
                                 const float w = sycl::exp(scores[s] - m_new);
                                 ls += w;
-                                const uint32_t tok = (pg << 5u) + s;
+                                const uint32_t tok = pt0 + s;
                                 const uint32_t* vptr = vp + (static_cast<std::size_t>(tok) * n_kvh + kv_h) * v_stride_w;
                                 const auto* vsc = reinterpret_cast<const uint16_t*>(vptr);
                                 const uint32_t* vlo = vptr + v_sc_w;
@@ -3619,8 +3618,8 @@ public:
                 const uint32_t kv_h = h / gqa;
                 const uint32_t max_kv = causal ? ((pos_off + tq + 1u < seq_kv) ? (pos_off + tq + 1u) : seq_kv) : seq_kv;
                 const uint32_t min_kv = (swa > 0u && max_kv > swa) ? (max_kv - swa) : 0u;
-                const uint32_t p_start = (max_kv > min_kv) ? (min_kv >> 5u) : 0u;
-                const uint32_t p_end   = (max_kv > min_kv) ? ((max_kv + 31u) >> 5u) : 0u;
+                const uint32_t p_start = (max_kv > min_kv) ? ((min_kv == 0u) ? 0u : (((min_kv - 1u) >> 5u) + 1u)) : 0u;
+                const uint32_t p_end   = (max_kv > min_kv) ? (((max_kv <= 1u) ? 0u : (((max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
 
                 float q_loc[512], o_loc[512];
                 const float* qh = qp + (static_cast<std::size_t>(tq) * n_h + h) * hd;
@@ -3628,31 +3627,33 @@ public:
 
                 float m_run = -3.402823466e+38f, l_run = 0.0f;
                 for (uint32_t pg = p_start; pg < p_end; ++pg) {
+                    const uint32_t pt0 = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+                    const uint32_t pg_len = (pg == 0u) ? 1u : 32u;
                     const uint8_t* page_ptr = kp_b + (static_cast<std::size_t>(pg) * n_kvh + kv_h) * pg_bytes;
                     const auto* zp_p = reinterpret_cast<const uint16_t*>(page_ptr);
                     const auto* sc_p = reinterpret_cast<const uint16_t*>(page_ptr + static_cast<std::size_t>(hd) * 2u);
                     const auto* lo_b = reinterpret_cast<const uint32_t*>(page_ptr + static_cast<std::size_t>(hd) * 4u);
                     const auto* hi_b = reinterpret_cast<const uint32_t*>(page_ptr + static_cast<std::size_t>(hd) * 20u);
                     float scores[32];
-                    for (uint32_t s = 0u; s < 32u; ++s) scores[s] = 0.0f;
+                    for (uint32_t s = 0u; s < pg_len; ++s) scores[s] = 0.0f;
                     float base_s = 0.0f;
                     for (uint32_t d = 0u; d < hd; ++d) {
                         const float qd = q_loc[d];
                         base_s = sycl::fma(qd, f16_bits_to_f32(zp_p[d]), base_s);
-                        const float qs = qd * f16_bits_to_f32(sc_p[d]);
-                        const uint32_t* lr = lo_b + static_cast<std::size_t>(d) * 4u;
-                        const uint32_t hi1 = (bits == 5u) ? hi_b[d] : 0u;
-                        const uint32_t hi20 = (bits == 6u) ? hi_b[static_cast<std::size_t>(d) * 2u] : 0u;
-                        const uint32_t hi21 = (bits == 6u) ? hi_b[static_cast<std::size_t>(d) * 2u + 1u] : 0u;
-                        for (uint32_t s = 0u; s < 32u; ++s) {
-                            uint32_t u = (lr[s >> 3u] >> ((s & 7u) * 4u)) & 0x0Fu;
-                            if (bits == 5u) u |= ((hi1 >> s) & 1u) << 4u;
-                            else if (bits == 6u) u |= ((((s < 16u) ? hi20 : hi21) >> ((s & 15u) * 2u)) & 3u) << 4u;
-                            scores[s] = sycl::fma(qs, static_cast<float>(u), scores[s]);
+                        if (pg > 0u) {
+                            const float qs = qd * f16_bits_to_f32(sc_p[d]);
+                            const uint32_t* lr = lo_b + static_cast<std::size_t>(d) * 4u;
+                            const uint32_t hi20 = hi_b[static_cast<std::size_t>(d) * 2u];
+                            const uint32_t hi21 = hi_b[static_cast<std::size_t>(d) * 2u + 1u];
+                            for (uint32_t s = 0u; s < 32u; ++s) {
+                                const uint32_t u = ((lr[s >> 3u] >> ((s & 7u) * 4u)) & 0x0Fu) |
+                                                   (((((s < 16u) ? hi20 : hi21) >> ((s & 15u) * 2u)) & 3u) << 4u);
+                                scores[s] = sycl::fma(qs, static_cast<float>(u), scores[s]);
+                            }
                         }
                     }
-                    const uint32_t s_beg = (min_kv > (pg << 5u)) ? (min_kv - (pg << 5u)) : 0u;
-                    const uint32_t s_end = ((max_kv - (pg << 5u)) < 32u) ? (max_kv - (pg << 5u)) : 32u;
+                    const uint32_t s_beg = (min_kv > pt0) ? (min_kv - pt0) : 0u;
+                    const uint32_t s_end = ((max_kv - pt0) < pg_len) ? (max_kv - pt0) : pg_len;
                     float mp = -3.402823466e+38f;
                     for (uint32_t s = s_beg; s < s_end; ++s) {
                         float sc = scores[s] + base_s;
@@ -3668,7 +3669,7 @@ public:
                     for (uint32_t s = s_beg; s < s_end; ++s) {
                         const float w = sycl::exp(scores[s] - m_new);
                         ls += w;
-                        const uint32_t tok = (pg << 5u) + s;
+                        const uint32_t tok = pt0 + s;
                         const uint32_t* vptr = vp + (static_cast<std::size_t>(tok) * n_kvh + kv_h) * v_stride_w;
                         const auto* vsc = reinterpret_cast<const uint16_t*>(vptr);
                         const uint32_t* vlo = vptr + v_sc_w;

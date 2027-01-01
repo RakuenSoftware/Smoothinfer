@@ -358,15 +358,17 @@ public:
         auto* vd_p = static_cast<uint8_t*>(v_dst.host_ptr()) + v_dst_off;
         if (kv_dtype_is_kpc(p.kv_dtype)) {
             auto* k_base = static_cast<uint8_t*>(k_dst.host_ptr());
-            const uint32_t pg_beg = p.dst_pos_offset >> 5u;
-            const uint32_t pg_end = (p.dst_pos_offset + p.seq_q + 31u) >> 5u;
+            const uint32_t pg_beg = kv_kpc_tok_page(p.dst_pos_offset);
+            const uint32_t pg_end = kv_kpc_tok_page(p.dst_pos_offset + p.seq_q - 1u) + 1u;
             const uint32_t n_pgs  = pg_end - pg_beg;
             if (n_pgs >= 2u) {
                 pool_.parallel_for(n_pgs, [&](std::size_t pi0, std::size_t pi1) {
                     for (std::size_t pi = pi0; pi < pi1; ++pi) {
                         const uint32_t pg = pg_beg + static_cast<uint32_t>(pi);
-                        const uint32_t t_abs_beg = std::max(p.dst_pos_offset, pg * 32u);
-                        const uint32_t t_abs_end = std::min(p.dst_pos_offset + p.seq_q, (pg + 1u) * 32u);
+                        const uint32_t pt0 = kv_kpc_page_t0(pg);
+                        const uint32_t t_abs_beg = std::max(p.dst_pos_offset, pt0);
+                        const uint32_t t_abs_end = std::min(p.dst_pos_offset + p.seq_q, pt0 + kv_kpc_page_len(pg));
+                        if (t_abs_end <= t_abs_beg) continue;
                         const uint32_t ti = t_abs_beg - p.dst_pos_offset;
                         kv_store_kpc_pages(p.kv_dtype,
                                            ks_p + static_cast<std::size_t>(ti) * p.n_kv_heads * p.head_dim,

@@ -56,8 +56,8 @@ void main() {
     }
 
     uint slot_idx = (qi * pc.n_heads + h) * pc.num_splits + sp;
-    uint p_start = (max_kv > min_kv) ? (min_kv >> 5u) : 0u;
-    uint p_end   = (max_kv > min_kv) ? ((max_kv + 31u) >> 5u) : 0u;
+    uint p_start = (max_kv > min_kv) ? ((min_kv == 0u) ? 0u : (((min_kv - 1u) >> 5u) + 1u)) : 0u;
+    uint p_end   = (max_kv > min_kv) ? (((max_kv <= 1u) ? 0u : (((max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
     uint n_pages = (p_end > p_start) ? (p_end - p_start) : 0u;
     uint pages_per_sp = (n_pages + pc.num_splits - 1u) / pc.num_splits;
     uint sp_p0 = p_start + sp * pages_per_sp;
@@ -83,8 +83,7 @@ void main() {
 
     uint bits = (pc.kv_dtype == 21u) ? 4u : ((pc.kv_dtype == 22u) ? 5u : 6u);
     int kHalf = 1 << int(bits - 1u);
-    uint words_per_ch = (bits == 4u) ? 5u : ((bits == 5u) ? 6u : 7u);
-    uint pg_words = hd * words_per_ch;
+    uint pg_words = hd * 7u;
     uint hd2 = hd >> 1u;
 
     uint h_words_v = kv_head_words(pc.kv_dtype, hd);
@@ -100,6 +99,8 @@ void main() {
     float l_run = 0.0;
 
     for (uint pg = sp_p0; pg < sp_p1; ++pg) {
+        uint pt0     = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+        uint pg_len  = (pg == 0u) ? 1u : 32u;
         uint pg_base = (pg * pc.n_kv_heads + kv_h) * pg_words;
         uint lo_base = pg_base + hd;
         uint hi_base = pg_base + hd * 5u;
@@ -108,25 +109,25 @@ void main() {
         if (h_valid) {
             for (uint p = 0u; p < hd2; ++p) {
                 vec2 zp2 = unpackHalf2x16(K[pg_base + p]);
-                vec2 sc2 = unpackHalf2x16(K[pg_base + hd2 + p]);
                 uint d0 = p << 1u;
                 uint d1 = d0 + 1u;
-                uint u0 = (K[lo_base + d0 * 4u + lo_word_idx] >> lo_shift) & 0x0Fu;
-                uint u1 = (K[lo_base + d1 * 4u + lo_word_idx] >> lo_shift) & 0x0Fu;
-                if (bits == 5u) {
-                    u0 |= ((K[hi_base + d0] >> lane) & 1u) << 4u;
-                    u1 |= ((K[hi_base + d1] >> lane) & 1u) << 4u;
-                } else if (bits == 6u) {
-                    u0 |= ((K[hi_base + d0 * 2u + hi2_word] >> hi2_shift) & 3u) << 4u;
-                    u1 |= ((K[hi_base + d1 * 2u + hi2_word] >> hi2_shift) & 3u) << 4u;
+                if (pg == 0u) {
+                    sc_t = fma(s_q[ly][d0], zp2.x, sc_t);
+                    sc_t = fma(s_q[ly][d1], zp2.y, sc_t);
+                } else {
+                    vec2 sc2 = unpackHalf2x16(K[pg_base + hd2 + p]);
+                    uint u0 = ((K[lo_base + d0 * 4u + lo_word_idx] >> lo_shift) & 0x0Fu) |
+                              (((K[hi_base + d0 * 2u + hi2_word] >> hi2_shift) & 3u) << 4u);
+                    uint u1 = ((K[lo_base + d1 * 4u + lo_word_idx] >> lo_shift) & 0x0Fu) |
+                              (((K[hi_base + d1 * 2u + hi2_word] >> hi2_shift) & 3u) << 4u);
+                    sc_t = fma(s_q[ly][d0], fma(float(u0), sc2.x, zp2.x), sc_t);
+                    sc_t = fma(s_q[ly][d1], fma(float(u1), sc2.y, zp2.y), sc_t);
                 }
-                sc_t = fma(s_q[ly][d0], fma(float(u0), sc2.x, zp2.x), sc_t);
-                sc_t = fma(s_q[ly][d1], fma(float(u1), sc2.y, zp2.y), sc_t);
             }
         }
 
-        uint t_lane = (pg << 5u) + lane;
-        bool valid  = h_valid && (t_lane >= min_kv && t_lane < max_kv);
+        uint t_lane = pt0 + lane;
+        bool valid  = h_valid && (lane < pg_len) && (t_lane >= min_kv && t_lane < max_kv);
         float sg = valid ? ((pc.logit_softcap > 0.0) ? pc.logit_softcap * tanh(sc_t / pc.logit_softcap) : sc_t) : -3.402823466e+38;
         s_red[ly][lane] = sg;
         barrier();
@@ -152,13 +153,13 @@ void main() {
         }
         if (has_mp) l_run = fma(l_run, alpha, s_red[ly][0]);
 
-        uint s_begin = (min_kv > (pg << 5u)) ? (min_kv - (pg << 5u)) : 0u;
-        uint s_end   = min(32u, max_kv - (pg << 5u));
+        uint s_begin = (min_kv > pt0) ? (min_kv - pt0) : 0u;
+        uint s_end   = min(pg_len, max_kv - pt0);
         if (h_valid) {
             for (uint s = s_begin; s < s_end; ++s) {
                 float ws = s_w[ly][s];
                 if (ws == 0.0) continue;
-                uint tok = (pg << 5u) + s;
+                uint tok = pt0 + s;
                 uint vp_base  = (tok * pc.n_kv_heads + kv_h) * h_words_v;
                 uint vlo_base = vp_base + v_sc_w;
                 uint vhi_base = vlo_base + v_lo_w;

@@ -151,7 +151,8 @@ void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
 // partial-page M=1 streaming append with zero separate tail buffer) & single-token decoder.
 void kv_store_kpc_pages(KVDType dt, const float* k_src, uint8_t* k_dst_base,
                         uint32_t dst_pos_offset, uint32_t seq_q,
-                        uint32_t n_kv_heads, uint32_t head_dim) noexcept;
+                        uint32_t n_kv_heads, uint32_t head_dim,
+                        uint32_t base_pg = 0u) noexcept;
 void kv_decode_kpc_head(KVDType dt, const uint8_t* k_base,
                         uint32_t token_pos, uint32_t kv_h,
                         uint32_t n_kv_heads, uint32_t head_dim,

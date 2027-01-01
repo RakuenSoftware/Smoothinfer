@@ -1859,11 +1859,11 @@ void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
 
 void kv_store_kpc_pages(KVDType dt, const float* k_src, uint8_t* k_dst_base,
                         uint32_t dst_pos_offset, uint32_t seq_q,
-                        uint32_t n_kv_heads, uint32_t head_dim) noexcept {
-    const uint32_t bits = kv_kpc_bits(dt);
-    if (bits == 0u || seq_q == 0u || n_kv_heads == 0u || head_dim == 0u) return;
-    const uint32_t levels_u = (1u << bits) - 1u;
-    const float levels_f = static_cast<float>(levels_u);
+                        uint32_t n_kv_heads, uint32_t head_dim,
+                        uint32_t base_pg) noexcept {
+    if (!kv_dtype_is_kpc(dt) || seq_q == 0u || n_kv_heads == 0u || head_dim == 0u) return;
+    constexpr uint32_t levels_u = 63u;
+    constexpr float levels_f = 63.0f;
     const std::size_t pg_bytes = kv_kpc_page_head_bytes(dt, head_dim);
     const std::size_t zp_off  = 0u;
     const std::size_t sc_off  = static_cast<std::size_t>(head_dim) * 2u;
@@ -1872,49 +1872,37 @@ void kv_store_kpc_pages(KVDType dt, const float* k_src, uint8_t* k_dst_base,
 
     auto read_q = [&](const uint8_t* lo_row, const uint8_t* hi_row, uint32_t slot) noexcept -> uint32_t {
         uint32_t u = (lo_row[slot >> 1u] >> ((slot & 1u) * 4u)) & 0x0Fu;
-        if (bits == 5u) {
-            uint32_t w = 0u;
-            std::memcpy(&w, hi_row, 4u);
-            u |= ((w >> slot) & 1u) << 4u;
-        } else if (bits == 6u) {
-            uint32_t w = 0u;
-            std::memcpy(&w, hi_row + ((slot >> 4u) * 4u), 4u);
-            u |= ((w >> ((slot & 15u) * 2u)) & 3u) << 4u;
-        }
+        uint32_t w = 0u;
+        std::memcpy(&w, hi_row + ((slot >> 4u) * 4u), 4u);
+        u |= ((w >> ((slot & 15u) * 2u)) & 3u) << 4u;
         return u;
     };
     auto write_q = [&](uint8_t* lo_row, uint8_t* hi_row, uint32_t slot, uint32_t u) noexcept {
         const uint32_t sh = (slot & 1u) * 4u;
         lo_row[slot >> 1u] = static_cast<uint8_t>((lo_row[slot >> 1u] & ~(0x0Fu << sh)) | ((u & 0x0Fu) << sh));
-        if (bits == 5u) {
-            uint32_t w = 0u;
-            std::memcpy(&w, hi_row, 4u);
-            w = (w & ~(1u << slot)) | (((u >> 4u) & 1u) << slot);
-            std::memcpy(hi_row, &w, 4u);
-        } else if (bits == 6u) {
-            uint32_t w = 0u;
-            const std::size_t wo = (slot >> 4u) * 4u;
-            const uint32_t sh2 = (slot & 15u) * 2u;
-            std::memcpy(&w, hi_row + wo, 4u);
-            w = (w & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
-            std::memcpy(hi_row + wo, &w, 4u);
-        }
+        uint32_t w = 0u;
+        const std::size_t wo = (slot >> 4u) * 4u;
+        const uint32_t sh2 = (slot & 15u) * 2u;
+        std::memcpy(&w, hi_row + wo, 4u);
+        w = (w & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
+        std::memcpy(hi_row + wo, &w, 4u);
     };
 
     uint32_t ti = 0u;
     while (ti < seq_q) {
-        const uint32_t abs_t = dst_pos_offset + ti;
-        const uint32_t pg    = abs_t >> 5u;
-        const uint32_t slot0 = abs_t & 31u;
-        const uint32_t cnt   = std::min<uint32_t>(32u - slot0, seq_q - ti);
+        const uint32_t abs_t  = dst_pos_offset + ti;
+        const uint32_t pg     = kv_kpc_tok_page(abs_t);
+        const uint32_t slot0  = kv_kpc_tok_slot(abs_t);
+        const uint32_t pg_len = kv_kpc_page_len(pg);
+        const uint32_t cnt    = std::min<uint32_t>(pg_len - slot0, seq_q - ti);
         for (uint32_t h = 0u; h < n_kv_heads; ++h) {
-            uint8_t* page_ptr = k_dst_base + (static_cast<std::size_t>(pg) * n_kv_heads + h) * pg_bytes;
+            uint8_t* page_ptr = k_dst_base + (static_cast<std::size_t>(pg - base_pg) * n_kv_heads + h) * pg_bytes;
             if (slot0 == 0u) std::memset(page_ptr, 0, pg_bytes);
             auto* zp_p = reinterpret_cast<uint16_t*>(page_ptr + zp_off);
             auto* sc_p = reinterpret_cast<uint16_t*>(page_ptr + sc_off);
             uint8_t* lo_base = page_ptr + lo4_off;
             uint8_t* hi_base = page_ptr + hi_off;
-            const std::size_t hi_row_b = (bits == 5u) ? 4u : ((bits == 6u) ? 8u : 0u);
+            constexpr std::size_t hi_row_b = 8u;
 
             for (uint32_t d = 0u; d < head_dim; ++d) {
                 float mn = 1e30f, mx = -1e30f;
@@ -1991,29 +1979,21 @@ void kv_decode_kpc_head(KVDType dt, const uint8_t* k_base,
                         uint32_t token_pos, uint32_t kv_h,
                         uint32_t n_kv_heads, uint32_t head_dim,
                         float* dst) noexcept {
-    const uint32_t bits = kv_kpc_bits(dt);
-    if (bits == 0u || head_dim == 0u) return;
-    const uint32_t pg = token_pos >> 5u;
-    const uint32_t slot = token_pos & 31u;
+    if (!kv_dtype_is_kpc(dt) || head_dim == 0u) return;
+    const uint32_t pg = kv_kpc_tok_page(token_pos);
+    const uint32_t slot = kv_kpc_tok_slot(token_pos);
     const std::size_t pg_bytes = kv_kpc_page_head_bytes(dt, head_dim);
     const uint8_t* page_ptr = k_base + (static_cast<std::size_t>(pg) * n_kv_heads + kv_h) * pg_bytes;
     const auto* zp_p = reinterpret_cast<const uint16_t*>(page_ptr);
     const auto* sc_p = reinterpret_cast<const uint16_t*>(page_ptr + static_cast<std::size_t>(head_dim) * 2u);
     const uint8_t* lo_base = page_ptr + static_cast<std::size_t>(head_dim) * 4u;
     const uint8_t* hi_base = page_ptr + static_cast<std::size_t>(head_dim) * 20u;
-    const std::size_t hi_row_b = (bits == 5u) ? 4u : ((bits == 6u) ? 8u : 0u);
     for (uint32_t d = 0u; d < head_dim; ++d) {
         const uint8_t* lo_row = lo_base + static_cast<std::size_t>(d) * 16u;
         uint32_t u = (lo_row[slot >> 1u] >> ((slot & 1u) * 4u)) & 0x0Fu;
-        if (bits == 5u) {
-            uint32_t w = 0u;
-            std::memcpy(&w, hi_base + static_cast<std::size_t>(d) * hi_row_b, 4u);
-            u |= ((w >> slot) & 1u) << 4u;
-        } else if (bits == 6u) {
-            uint32_t w = 0u;
-            std::memcpy(&w, hi_base + static_cast<std::size_t>(d) * hi_row_b + ((slot >> 4u) * 4u), 4u);
-            u |= ((w >> ((slot & 15u) * 2u)) & 3u) << 4u;
-        }
+        uint32_t w = 0u;
+        std::memcpy(&w, hi_base + static_cast<std::size_t>(d) * 8u + ((slot >> 4u) * 4u), 4u);
+        u |= ((w >> ((slot & 15u) * 2u)) & 3u) << 4u;
         dst[d] = f16_to_f32(zp_p[d]) + static_cast<float>(u) * f16_to_f32(sc_p[d]);
     }
 }

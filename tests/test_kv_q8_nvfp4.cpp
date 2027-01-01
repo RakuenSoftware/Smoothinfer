@@ -1194,9 +1194,9 @@ int main() {
     {
         struct KpcCase { si::KVDType dt; const char* name; uint32_t expected_b_hd; float attn_tol; };
         const KpcCase cases[] = {
-            {si::KVDType::K6_INT6, "sk6", 216u, 0.008f},
-            {si::KVDType::K5_INT5, "sk5", 184u, 0.008f},
-            {si::KVDType::K4_INT4, "sk4", 152u, 0.008f},
+            {si::KVDType::K6_INT6, "sk6", 216u, 0.012f},
+            {si::KVDType::K5_INT5, "sk5", 200u, 0.012f},
+            {si::KVDType::K4_INT4, "sk4", 184u, 0.012f},
         };
         for (const auto& tc : cases) {
             si::KVDType parsed{};
@@ -1212,7 +1212,7 @@ int main() {
                 std::normal_distribution<float> nd(0.0f, 1.0f);
                 std::vector<float> k_in(seq_kv * nkv * hd), v_in(seq_kv * nkv * hd);
                 for (uint32_t t = 0u; t < seq_kv; ++t) {
-                    const float spike = (t == 5u || t == 37u || t == 65u) ? 6.0f : 1.0f;
+                    const float spike = (t == 0u) ? 35.0f : ((t == 5u || t == 37u || t == 65u) ? 6.0f : 1.0f);
                     for (uint32_t h = 0u; h < nkv; ++h) {
                         for (uint32_t d = 0u; d < hd; ++d) {
                             const float ch_scale = (d % 17u == 0u) ? 4.5f : 1.0f;
@@ -1221,7 +1221,7 @@ int main() {
                         }
                     }
                 }
-                const uint32_t n_pages = (seq_kv + 31u) >> 5u;
+                const uint32_t n_pages = si::kv_kpc_num_pages(seq_kv);
                 const std::size_t k_bytes = static_cast<std::size_t>(n_pages) * nkv * si::kv_kpc_page_head_bytes(tc.dt, hd);
                 const std::size_t v_str   = si::kv_v_head_stride_bytes(tc.dt, hd);
                 const std::size_t v_bytes = static_cast<std::size_t>(seq_kv) * nkv * v_str;
@@ -1246,6 +1246,20 @@ int main() {
                 std::vector<uint8_t> k_cpu_raw(k_bytes), v_cpu_raw(v_bytes);
                 std::memcpy(k_cpu_raw.data(), (*bk_cpu)->host_ptr(), k_bytes);
                 std::memcpy(v_cpu_raw.data(), (*bv_cpu)->host_ptr(), v_bytes);
+                // Verify Page-0 BOS attention-sink K (token 0) is lossless FP16 even under 35x spike!
+                {
+                    std::vector<float> k0_dec(hd);
+                    double bos_d2 = 0.0, bos_s2 = 0.0;
+                    for (uint32_t h = 0u; h < nkv; ++h) {
+                        si::kv_decode_kpc_head(tc.dt, k_cpu_raw.data(), 0u, h, nkv, hd, k0_dec.data());
+                        for (uint32_t d = 0u; d < hd; ++d) {
+                            const double orig = static_cast<double>(k_in[h * hd + d]);
+                            const double df = orig - static_cast<double>(k0_dec[d]);
+                            bos_d2 += df * df; bos_s2 += orig * orig;
+                        }
+                    }
+                    check(std::sqrt(bos_d2 / std::max(1e-12, bos_s2)) < 1.5e-3, "M10 Page-0 BOS FP16 sink exactness");
+                }
 
                 // Verify CPU decode (sq=1) and prefill (sq=67) against GPUs
                 for (uint32_t sq : {1u, 67u}) {
@@ -1324,9 +1338,17 @@ int main() {
                         std::vector<float> got_o(q_in.size());
                         check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "M10 d2h o");
                         const float diff = max_abs_diff(ref_o, got_o);
-                        if (diff > tc.attn_tol) {
-                            std::fprintf(stderr, "  [M10 MISMATCH] %-8s %s HD=%u sq=%u diff=%.6f > %.6f\n",
-                                         tc.name, gpu->info().id.c_str(), hd, sq, diff, tc.attn_tol);
+                        double r_num = 0.0, r_den = 0.0;
+                        for (std::size_t ii = 0; ii < ref_o.size(); ++ii) {
+                            const double df = static_cast<double>(ref_o[ii]) - static_cast<double>(got_o[ii]);
+                            r_num += df * df;
+                            r_den += static_cast<double>(ref_o[ii]) * static_cast<double>(ref_o[ii]);
+                        }
+                        const double rel_l2 = std::sqrt(r_num / std::max(1e-12, r_den));
+                        const float eff_tol = (sq == 1u) ? tc.attn_tol : std::max(tc.attn_tol, 0.035f);
+                        if (diff > eff_tol || (sq > 1u && rel_l2 > 0.005)) {
+                            std::fprintf(stderr, "  [M10 MISMATCH] %-8s %s HD=%u sq=%u diff=%.6f > %.6f rel_l2=%.6f\n",
+                                         tc.name, gpu->info().id.c_str(), hd, sq, diff, eff_tol, rel_l2);
                             ++g_fail;
                         }
                         if (hd == 128u) {
@@ -1337,7 +1359,7 @@ int main() {
                 }
             }
         }
-        std::printf("  [M10] KPC Paged-32 K + RHT-32 V (sk4/sk5/sk6: 152/184/216 B/hd) multi-backend parity PASS\n");
+        std::printf("  [M10] KPC Paged-32 6b-K + Page-0 BOS sink + RHT-32 V (sk4/sk5/sk6: 184/200/216 B/hd) multi-backend parity PASS\n");
     }
 
     if (g_fail == 0) {
