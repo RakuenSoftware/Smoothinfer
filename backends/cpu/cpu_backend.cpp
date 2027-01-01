@@ -351,13 +351,43 @@ public:
         if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
         const std::size_t k_head_stride = kv_k_head_stride_bytes(p.kv_dtype, p.head_dim);
         const std::size_t v_head_stride = kv_v_head_stride_bytes(p.kv_dtype, p.head_dim);
-        const std::size_t k_dst_off = static_cast<std::size_t>(p.dst_pos_offset) * p.n_kv_heads * k_head_stride;
         const std::size_t v_dst_off = static_cast<std::size_t>(p.dst_pos_offset) * p.n_kv_heads * v_head_stride;
         const uint32_t total_heads = p.seq_q * p.n_kv_heads;
         const auto* ks_p = static_cast<const float*>(k_src.host_ptr());
         const auto* vs_p = static_cast<const float*>(v_src.host_ptr());
-        auto* kd_p = static_cast<uint8_t*>(k_dst.host_ptr()) + k_dst_off;
         auto* vd_p = static_cast<uint8_t*>(v_dst.host_ptr()) + v_dst_off;
+        if (kv_dtype_is_kpc(p.kv_dtype)) {
+            auto* k_base = static_cast<uint8_t*>(k_dst.host_ptr());
+            const uint32_t pg_beg = p.dst_pos_offset >> 5u;
+            const uint32_t pg_end = (p.dst_pos_offset + p.seq_q + 31u) >> 5u;
+            const uint32_t n_pgs  = pg_end - pg_beg;
+            if (n_pgs >= 2u) {
+                pool_.parallel_for(n_pgs, [&](std::size_t pi0, std::size_t pi1) {
+                    for (std::size_t pi = pi0; pi < pi1; ++pi) {
+                        const uint32_t pg = pg_beg + static_cast<uint32_t>(pi);
+                        const uint32_t t_abs_beg = std::max(p.dst_pos_offset, pg * 32u);
+                        const uint32_t t_abs_end = std::min(p.dst_pos_offset + p.seq_q, (pg + 1u) * 32u);
+                        const uint32_t ti = t_abs_beg - p.dst_pos_offset;
+                        kv_store_kpc_pages(p.kv_dtype,
+                                           ks_p + static_cast<std::size_t>(ti) * p.n_kv_heads * p.head_dim,
+                                           k_base, t_abs_beg, t_abs_end - t_abs_beg, p.n_kv_heads, p.head_dim);
+                    }
+                });
+            } else {
+                kv_store_kpc_pages(p.kv_dtype, ks_p, k_base, p.dst_pos_offset, p.seq_q, p.n_kv_heads, p.head_dim);
+            }
+            if (total_heads >= 16u) {
+                pool_.parallel_for(total_heads, [&](std::size_t begin, std::size_t end) {
+                    kv_encode_v_heads(p.kv_dtype, vs_p + begin * p.head_dim, vd_p + begin * v_head_stride,
+                                      static_cast<uint32_t>(end - begin), p.head_dim);
+                });
+            } else {
+                kv_encode_v_heads(p.kv_dtype, vs_p, vd_p, total_heads, p.head_dim);
+            }
+            return Status::ok();
+        }
+        const std::size_t k_dst_off = static_cast<std::size_t>(p.dst_pos_offset) * p.n_kv_heads * k_head_stride;
+        auto* kd_p = static_cast<uint8_t*>(k_dst.host_ptr()) + k_dst_off;
         if (total_heads >= 16u) {
             pool_.parallel_for(total_heads, [&](std::size_t begin, std::size_t end) {
                 const uint32_t cnt = static_cast<uint32_t>(end - begin);

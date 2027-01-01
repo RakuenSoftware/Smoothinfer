@@ -189,6 +189,9 @@ enum class KVDType : uint32_t {
     Q8_INT6        = 18, // Canonical qs6:  Q8_0 K (136B) + TightAff lo4+hi2 INT6 V (116B, beats I8 KLD) = 252 B/hd
     Q8_INT8        = 19, // Canonical qs8:  Q8_0 K (136B) + Planar block-32 Q8_0 INT8 V (136B) = 272 B/hd
     F16_INT8       = 20, // Canonical qs16: F16  K (256B) + Planar block-32 Q8_0 INT8 V (136B) = 392 B/hd
+    K4_INT4        = 21, // Paged-32 per-channel INT4 K (80B/hd)  + RHT-32 sym block-32 INT4 V (72B/hd)  = 152 B/hd
+    K5_INT5        = 22, // Paged-32 per-channel INT5 K (96B/hd)  + RHT-32 sym block-32 INT5 V (88B/hd)  = 184 B/hd
+    K6_INT6        = 23, // Paged-32 per-channel INT6 K (112B/hd) + RHT-32 sym block-32 INT6 V (104B/hd) = 216 B/hd
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -214,6 +217,9 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::Q8_INT6:        return "q8-int6";
         case KVDType::Q8_INT8:        return "q8-int8";
         case KVDType::F16_INT8:       return "f16-int8";
+        case KVDType::K4_INT4:        return "k4-int4";
+        case KVDType::K5_INT5:        return "k5-int5";
+        case KVDType::K6_INT6:        return "k6-int6";
     }
     return "unknown";
 }
@@ -260,8 +266,21 @@ inline constexpr bool kv_dtype_is_q8_blk32_v(KVDType dt) noexcept {
     return dt == KVDType::Q8_INT8 || dt == KVDType::F16_INT8;
 }
 
+inline constexpr uint32_t kKvKpcPageTokens = 32u;
+
+inline constexpr bool kv_dtype_is_kpc(KVDType dt) noexcept {
+    return dt == KVDType::K4_INT4 || dt == KVDType::K5_INT5 || dt == KVDType::K6_INT6;
+}
+
+inline constexpr uint32_t kv_kpc_bits(KVDType dt) noexcept {
+    if (dt == KVDType::K4_INT4) return 4u;
+    if (dt == KVDType::K5_INT5) return 5u;
+    if (dt == KVDType::K6_INT6) return 6u;
+    return 0u;
+}
+
 inline constexpr bool kv_dtype_is_qs_int(KVDType dt) noexcept {
-    return kv_dtype_is_int4(dt) || kv_dtype_is_int56(dt) || kv_dtype_is_q8_blk32_v(dt);
+    return kv_dtype_is_int4(dt) || kv_dtype_is_int56(dt) || kv_dtype_is_q8_blk32_v(dt) || kv_dtype_is_kpc(dt);
 }
 
 inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
@@ -316,7 +335,10 @@ inline constexpr uint32_t kv_v_rht_block(KVDType dt) noexcept {
         case KVDType::Q8_INT5:
         case KVDType::Q8_INT6: return 16u;
         case KVDType::Q8_INT8:
-        case KVDType::F16_INT8: return 32u;
+        case KVDType::F16_INT8:
+        case KVDType::K4_INT4:
+        case KVDType::K5_INT5:
+        case KVDType::K6_INT6:  return 32u;
         default:                return 0u;
     }
 }
@@ -410,12 +432,45 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
         }
         case KVDType::F16_INT8:
             return static_cast<std::size_t>(head_dim) * 2u;
+        case KVDType::K4_INT4: {
+            // V: symmetric block-32 INT4 (RHT-32): align4(ceil(hd/32)*2) FP16 scales + align4(ceil(hd/2)) lo4 = 72 B @ d=128
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = ((n_blks * 2u) + 3u) & ~std::size_t(3u);
+            const std::size_t lo4_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            return sc_b + lo4_b;
+        }
+        case KVDType::K5_INT5: {
+            // V: symmetric block-32 INT5 (RHT-32): sc_b + lo4 + hi1 = 88 B @ d=128
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = ((n_blks * 2u) + 3u) & ~std::size_t(3u);
+            const std::size_t lo4_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            const std::size_t hi1_b  = ((((static_cast<std::size_t>(head_dim) + 7u) / 8u) + 3u) & ~std::size_t(3u));
+            return sc_b + lo4_b + hi1_b;
+        }
+        case KVDType::K6_INT6: {
+            // V: symmetric block-32 INT6 (RHT-32): sc_b + lo4 + hi2 = 104 B @ d=128
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = ((n_blks * 2u) + 3u) & ~std::size_t(3u);
+            const std::size_t lo4_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            const std::size_t hi2_b  = ((((static_cast<std::size_t>(head_dim) + 3u) / 4u) + 3u) & ~std::size_t(3u));
+            return sc_b + lo4_b + hi2_b;
+        }
     }
     return static_cast<std::size_t>(head_dim) * 4u;
 }
 
 inline constexpr std::size_t kv_k_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
+    // Paged-32 per-channel affine K amortized bytes per head-token:
+    //   page_k_bytes(32 tokens) = hd * (2B zp + 2B sc + 16B lo4 + {0, 4B hi1, 8B hi2})
+    //   => k_head_stride = page_k_bytes / 32 = {5/8, 6/8, 7/8} * hd = {80, 96, 112} B @ d=128
+    if (dt == KVDType::K4_INT4) return (static_cast<std::size_t>(head_dim) * 5u + 7u) / 8u;
+    if (dt == KVDType::K5_INT5) return (static_cast<std::size_t>(head_dim) * 6u + 7u) / 8u;
+    if (dt == KVDType::K6_INT6) return (static_cast<std::size_t>(head_dim) * 7u + 7u) / 8u;
     return kv_head_stride_bytes(kv_k_dtype(dt), head_dim);
+}
+
+inline constexpr std::size_t kv_kpc_page_head_bytes(KVDType dt, uint32_t head_dim) noexcept {
+    return static_cast<std::size_t>(kKvKpcPageTokens) * kv_k_head_stride_bytes(dt, head_dim);
 }
 
 inline constexpr std::size_t kv_v_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept;

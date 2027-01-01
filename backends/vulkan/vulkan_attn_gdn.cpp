@@ -43,7 +43,7 @@ Status VulkanDevice::op_qk_norm_rope_kv_store(Stream&, Buffer& q,
                                 const QkNormRopeParams& p, KVDType kv_dtype) {
     const uint32_t kv_dt = static_cast<uint32_t>(kv_dtype);
     if (pipe_qk_norm_rope_kv_store_.pipeline == VK_NULL_HANDLE ||
-        kv_dt == 3u || kv_dt == 4u || p.head_dim > 512u) {
+        kv_dt == 3u || kv_dt == 4u || kv_dt >= 21u || p.head_dim > 512u) {
         return Status::unimplemented("vulkan op_qk_norm_rope_kv_store: fallback");
     }
     if (p.tokens == 0u || p.head_dim == 0u || (p.n_q_heads + p.n_kv_heads) == 0u) return Status::ok();
@@ -70,6 +70,19 @@ Status VulkanDevice::op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_s
     if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
     if (p.head_dim > 512) {
         return Status::invalid_argument("vulkan op_kv_store supports head_dim <= 512");
+    }
+    if (kv_dtype_is_kpc(p.kv_dtype)) {
+        const uint32_t first_pg = p.dst_pos_offset >> 5u;
+        const uint32_t last_pg  = (p.dst_pos_offset + p.seq_q - 1u) >> 5u;
+        const uint32_t num_pages = last_pg - first_pg + 1u;
+        struct PushK { uint32_t seq_q, n_kv_heads, head_dim, dst_pos_offset, bits; }
+            pck{p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, kv_kpc_bits(p.kv_dtype)};
+        if (Status st = dispatch_compute(pipe_kv_store_kpc_k_, {&k_src, &k_dst},
+                                         &pck, sizeof(pck), num_pages, p.n_kv_heads, 1, 1u << 1); !st) return st;
+        struct PushV { uint32_t seq_q, n_kv_heads, head_dim, dst_pos_offset, kv_dtype; }
+            pcv{p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype)};
+        return dispatch_compute(pipe_kv_store_kpc_v_, {&v_src, &v_dst},
+                                &pcv, sizeof(pcv), p.seq_q * p.n_kv_heads, 1, 1, 1u << 1);
     }
     struct Push {
         uint32_t seq_q;
@@ -111,7 +124,7 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     const bool can_qs_slm_v = has_attn_prefill_qs_ && !can_wmma_v && p.seq_q >= 16u &&
                               (p.head_dim == 64u || p.head_dim == 128u) && qs_slm_dt_v;
     const bool dp4a_fused_reduce = is_fp_micro_v && has_splitk_gqa_dp4a_ && !can_wmma_v && !can_qs_slm_v && hd_std_v && (max_kva_v > min_kv0_v);
-    const bool rht_fused_native  = dp4a_fused_reduce || can_wmma_v;
+    const bool rht_fused_native  = dp4a_fused_reduce || can_wmma_v || kv_dtype_is_kpc(p.kv_dtype);
     struct RhtPush { uint32_t total_heads, head_dim, blk, fwd; };
     const Buffer* q_eff = &q;
     if (do_k_rht && !rht_fused_native) {
@@ -137,6 +150,46 @@ Status VulkanDevice::op_attention_impl(const Buffer& q, const Buffer& k, const B
                     Buffer& out, const AttentionParams& p) {
     const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
     const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
+
+    if (kv_dtype_is_kpc(p.kv_dtype)) {
+        if (p.seq_q >= 8u && p.head_dim <= 256u) {
+            struct PushKpcPre {
+                uint32_t seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset;
+                float scale;
+                uint32_t causal, sliding_window;
+                float logit_softcap;
+                uint32_t kv_dtype;
+            } ppc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset,
+                  scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
+            return dispatch_compute(pipe_attention_kpc_prefill_, {&q, &k, &v, &out},
+                                    &ppc, sizeof(ppc), (p.seq_q + 7u) / 8u, p.n_heads, 1, 1u << 3);
+        }
+        const uint32_t max_kv0 = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+        const uint32_t min_kv0 = (p.sliding_window > 0u && max_kv0 > p.sliding_window) ? (max_kv0 - p.sliding_window) : 0u;
+        const uint32_t max_kva = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
+        const uint32_t span = (max_kva > min_kv0) ? (max_kva - min_kv0) : 0u;
+        const uint32_t n_pages = std::max<uint32_t>(1u, (span + 31u) >> 5u);
+        const uint32_t max_sp = (p.seq_q == 1u) ? 16u : 4u;
+        const uint32_t num_splits = std::max<uint32_t>(1u, std::min<uint32_t>(max_sp, n_pages));
+        const std::size_t po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
+        const std::size_t ml_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
+        if (Status st = ensure_buf(attn_po_buf_, po_bytes); !st) return st;
+        if (Status st = ensure_buf(attn_ml_buf_, ml_bytes); !st) return st;
+        struct PushKpcSk {
+            uint32_t min_kv, max_kv, n_heads, n_kv_heads, head_dim, num_splits;
+            float scale, logit_softcap;
+            uint32_t kv_dtype, sliding_window, causal, seq_kv;
+        } spc{min_kv0, max_kv0, p.n_heads, p.n_kv_heads, p.head_dim, num_splits,
+              scale, p.logit_softcap, kv_dt, p.sliding_window, p.causal ? 1u : 0u, p.seq_kv};
+        const uint32_t gqa_kpc = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
+        const uint32_t gx_kpc  = p.n_kv_heads * ((gqa_kpc + 3u) >> 2u);
+        if (Status st = dispatch_compute(pipe_attention_kpc_splitk_, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
+                                         &spc, sizeof(spc), gx_kpc, num_splits, p.seq_q, (1u << 3) | (1u << 4)); !st) return st;
+        struct ReducePush { uint32_t n_heads, head_dim, num_splits, kv_dtype; }
+            rpc{p.n_heads, p.head_dim, num_splits, kv_dt | 0x10000u};
+        return dispatch_compute(pipe_attention_reduce_, {attn_po_buf_.get(), attn_ml_buf_.get(), &out},
+                                &rpc, sizeof(rpc), p.n_heads, p.seq_q, 1, 1u << 2);
+    }
 
     // Direct Zero-FP16/FP32 DP4A Split-K GQA (8-wave cooperative LDS) for NVFP4/FP8/MXFP8/MXFP4 & INT4 2P/J2P!
     // Handles seq_q <= 15 (decode & draft verify) AND seq_q >= 16 fallback when INT8 WMMA isn't available!

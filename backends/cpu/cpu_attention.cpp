@@ -2868,6 +2868,303 @@ SI_DEFINE_ATTN_FP_BATCH_AVX2(attention_fp_batch_range_avxvnni, "avx2,fma,f16c,av
 #undef SI_DEFINE_ATTN_FP_BATCH_AVX2
 #endif
 
+#if SI_X86_64
+template <int BITS>
+__attribute__((target("avx512f,avx512bw,avx512vl,f16c")))
+static void attention_kpc_page_scores_avx512(
+    uint32_t nb, const float* const* q_ptrs,
+    const uint8_t* page_ptr, uint32_t head_dim,
+    float* out_acc32_batch) noexcept {
+    const auto* zp_p = reinterpret_cast<const uint16_t*>(page_ptr);
+    const auto* sc_p = reinterpret_cast<const uint16_t*>(page_ptr + static_cast<std::size_t>(head_dim) * 2u);
+    const uint8_t* lo_base = page_ptr + static_cast<std::size_t>(head_dim) * 4u;
+    const uint8_t* hi_base = page_ptr + static_cast<std::size_t>(head_dim) * 20u;
+    constexpr std::size_t hi_row_b = (BITS == 5) ? 4u : ((BITS == 6) ? 8u : 0u);
+
+    alignas(64) float q_sc_buf[4][512];
+    __m512 acc0[4], acc1[4];
+    for (uint32_t qi = 0u; qi < nb; ++qi) {
+        const float* qv = q_ptrs[qi];
+        __m512 zdot = _mm512_setzero_ps();
+        for (uint32_t d = 0u; d < head_dim; d += 16u) {
+            const __m512 q16 = _mm512_loadu_ps(qv + d);
+            const __m512 z16 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(zp_p + d)));
+            const __m512 s16 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_p + d)));
+            zdot = _mm512_fmadd_ps(q16, z16, zdot);
+            _mm512_store_ps(q_sc_buf[qi] + d, _mm512_mul_ps(q16, s16));
+        }
+        const float zd = _mm512_reduce_add_ps(zdot);
+        acc0[qi] = _mm512_set1_ps(zd);
+        acc1[qi] = _mm512_set1_ps(zd);
+    }
+
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m512i sh2_v = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i m3_v  = _mm512_set1_epi32(3);
+    for (uint32_t d = 0u; d < head_dim; ++d) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo_base + static_cast<std::size_t>(d) * 16u));
+        const __m128i lo = _mm_and_si128(raw, m0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+        const __m128i b0 = _mm_unpacklo_epi8(lo, hi);
+        const __m128i b1 = _mm_unpackhi_epi8(lo, hi);
+        __m512i i0 = _mm512_cvtepu8_epi32(b0);
+        __m512i i1 = _mm512_cvtepu8_epi32(b1);
+        if constexpr (BITS == 5) {
+            uint32_t w = 0u;
+            std::memcpy(&w, hi_base + static_cast<std::size_t>(d) * hi_row_b, 4u);
+            i0 = _mm512_or_epi32(i0, _mm512_maskz_set1_epi32(static_cast<__mmask16>(w & 0xFFFFu), 16));
+            i1 = _mm512_or_epi32(i1, _mm512_maskz_set1_epi32(static_cast<__mmask16>(w >> 16u), 16));
+        } else if constexpr (BITS == 6) {
+            uint32_t w0 = 0u, w1 = 0u;
+            std::memcpy(&w0, hi_base + static_cast<std::size_t>(d) * hi_row_b + 0u, 4u);
+            std::memcpy(&w1, hi_base + static_cast<std::size_t>(d) * hi_row_b + 4u, 4u);
+            const __m512i h0 = _mm512_slli_epi32(_mm512_and_epi32(_mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int>(w0)), sh2_v), m3_v), 4);
+            const __m512i h1 = _mm512_slli_epi32(_mm512_and_epi32(_mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int>(w1)), sh2_v), m3_v), 4);
+            i0 = _mm512_or_epi32(i0, h0);
+            i1 = _mm512_or_epi32(i1, h1);
+        }
+        const __m512 u0 = _mm512_cvtepi32_ps(i0);
+        const __m512 u1 = _mm512_cvtepi32_ps(i1);
+        for (uint32_t qi = 0u; qi < nb; ++qi) {
+            const __m512 qsd = _mm512_set1_ps(q_sc_buf[qi][d]);
+            acc0[qi] = _mm512_fmadd_ps(qsd, u0, acc0[qi]);
+            acc1[qi] = _mm512_fmadd_ps(qsd, u1, acc1[qi]);
+        }
+    }
+    for (uint32_t qi = 0u; qi < nb; ++qi) {
+        _mm512_store_ps(out_acc32_batch + qi * 32u + 0u,  acc0[qi]);
+        _mm512_store_ps(out_acc32_batch + qi * 32u + 16u, acc1[qi]);
+    }
+}
+
+template <int BITS>
+__attribute__((target("avx512f,avx512bw,avx512vl,f16c")))
+static void attention_kpc_accum_v_avx512(
+    uint32_t nb, float* const* o_ptrs, const float* const* w_ptrs,
+    const uint32_t* q_mins, const uint32_t* q_maxs,
+    const uint8_t* v_bytes, std::size_t v_stride,
+    uint32_t n_kv_heads, uint32_t kv_h,
+    uint32_t min_all, uint32_t max_all, uint32_t head_dim) noexcept {
+    constexpr int kHalf = (1 << (BITS - 1));
+    const uint32_t n_blks = (head_dim + 31u) >> 5u;
+    const std::size_t sc_b  = ((static_cast<std::size_t>(n_blks) * 2u) + 3u) & ~std::size_t(3u);
+    const std::size_t lo4_b = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m512i half_v = _mm512_set1_epi32(kHalf);
+    const __m512i sh2_v = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i m3_v  = _mm512_set1_epi32(3);
+
+    for (uint32_t qi = 0u; qi < nb; ++qi) std::fill_n(o_ptrs[qi], head_dim, 0.0f);
+    for (uint32_t tk = min_all; tk < max_all; ++tk) {
+        bool any = false;
+        float wq[4];
+        for (uint32_t qi = 0u; qi < nb; ++qi) {
+            const float w = (tk >= q_mins[qi] && tk < q_maxs[qi]) ? w_ptrs[qi][tk] : 0.0f;
+            wq[qi] = w;
+            if (w > 1e-9f) any = true;
+        }
+        if (!any) continue;
+        const uint8_t* vp = v_bytes + (static_cast<std::size_t>(tk) * n_kv_heads + kv_h) * v_stride;
+        const auto* sc_p = reinterpret_cast<const uint16_t*>(vp);
+        const uint8_t* lo_p = vp + sc_b;
+        const uint8_t* hi_p = lo_p + lo4_b;
+        for (uint32_t b = 0u; b < n_blks; ++b) {
+            const uint32_t d0 = b << 5u;
+            const float sc = f16_to_f32(sc_p[b]);
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo_p + (d0 >> 1u)));
+            const __m128i lo = _mm_and_si128(raw, m0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+            __m512i i0 = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi));
+            __m512i i1 = _mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi));
+            if constexpr (BITS == 5) {
+                uint32_t w = 0u;
+                std::memcpy(&w, hi_p + (d0 >> 3u), 4u);
+                i0 = _mm512_or_epi32(i0, _mm512_maskz_set1_epi32(static_cast<__mmask16>(w & 0xFFFFu), 16));
+                i1 = _mm512_or_epi32(i1, _mm512_maskz_set1_epi32(static_cast<__mmask16>(w >> 16u), 16));
+            } else if constexpr (BITS == 6) {
+                uint32_t w0 = 0u, w1 = 0u;
+                std::memcpy(&w0, hi_p + (d0 >> 2u) + 0u, 4u);
+                std::memcpy(&w1, hi_p + (d0 >> 2u) + 4u, 4u);
+                i0 = _mm512_or_epi32(i0, _mm512_slli_epi32(_mm512_and_epi32(_mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int>(w0)), sh2_v), m3_v), 4));
+                i1 = _mm512_or_epi32(i1, _mm512_slli_epi32(_mm512_and_epi32(_mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int>(w1)), sh2_v), m3_v), 4));
+            }
+            const __m512 v0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(i0, half_v));
+            const __m512 v1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(i1, half_v));
+            for (uint32_t qi = 0u; qi < nb; ++qi) {
+                if (wq[qi] <= 1e-9f) continue;
+                const __m512 ws = _mm512_set1_ps(wq[qi] * sc);
+                float* op = o_ptrs[qi] + d0;
+                _mm512_storeu_ps(op + 0u,  _mm512_fmadd_ps(ws, v0, _mm512_loadu_ps(op + 0u)));
+                _mm512_storeu_ps(op + 16u, _mm512_fmadd_ps(ws, v1, _mm512_loadu_ps(op + 16u)));
+            }
+        }
+    }
+}
+
+template <int BITS>
+__attribute__((target("avx2,fma,f16c")))
+static void attention_kpc_page_scores_avx2(
+    uint32_t nb, const float* const* q_ptrs,
+    const uint8_t* page_ptr, uint32_t head_dim,
+    float* out_acc32_batch) noexcept {
+    const auto* zp_p = reinterpret_cast<const uint16_t*>(page_ptr);
+    const auto* sc_p = reinterpret_cast<const uint16_t*>(page_ptr + static_cast<std::size_t>(head_dim) * 2u);
+    const uint8_t* lo_base = page_ptr + static_cast<std::size_t>(head_dim) * 4u;
+    const uint8_t* hi_base = page_ptr + static_cast<std::size_t>(head_dim) * 20u;
+    constexpr std::size_t hi_row_b = (BITS == 5) ? 4u : ((BITS == 6) ? 8u : 0u);
+
+    alignas(32) float q_sc_buf[4][512];
+    __m256 acc[4][4];
+    for (uint32_t qi = 0u; qi < nb; ++qi) {
+        const float* qv = q_ptrs[qi];
+        __m256 zdot = _mm256_setzero_ps();
+        for (uint32_t d = 0u; d < head_dim; d += 8u) {
+            const __m256 q8 = _mm256_loadu_ps(qv + d);
+            const __m256 z8 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(zp_p + d)));
+            const __m256 s8 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc_p + d)));
+            zdot = _mm256_fmadd_ps(q8, z8, zdot);
+            _mm256_store_ps(q_sc_buf[qi] + d, _mm256_mul_ps(q8, s8));
+        }
+        __m128 lo128 = _mm256_castps256_ps128(zdot);
+        __m128 hi128 = _mm256_extractf128_ps(zdot, 1);
+        __m128 s4 = _mm_add_ps(lo128, hi128);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        const __m256 zd = _mm256_set1_ps(_mm_cvtss_f32(s4));
+        for (int k = 0; k < 4; ++k) acc[qi][k] = zd;
+    }
+
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i sh1_v = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i sh2_v = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i m1_v  = _mm256_set1_epi32(1);
+    const __m256i m3_v  = _mm256_set1_epi32(3);
+    for (uint32_t d = 0u; d < head_dim; ++d) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo_base + static_cast<std::size_t>(d) * 16u));
+        const __m128i lo = _mm_and_si128(raw, m0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+        const __m128i b0 = _mm_unpacklo_epi8(lo, hi);
+        const __m128i b1 = _mm_unpackhi_epi8(lo, hi);
+        __m256i iv[4] = {
+            _mm256_cvtepu8_epi32(b0),
+            _mm256_cvtepu8_epi32(_mm_srli_si128(b0, 8)),
+            _mm256_cvtepu8_epi32(b1),
+            _mm256_cvtepu8_epi32(_mm_srli_si128(b1, 8)),
+        };
+        if constexpr (BITS == 5) {
+            uint32_t w = 0u;
+            std::memcpy(&w, hi_base + static_cast<std::size_t>(d) * hi_row_b, 4u);
+            for (int k = 0; k < 4; ++k) {
+                const __m256i wk = _mm256_set1_epi32(static_cast<int>(w >> (k * 8)));
+                iv[k] = _mm256_or_si256(iv[k], _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(wk, sh1_v), m1_v), 4));
+            }
+        } else if constexpr (BITS == 6) {
+            uint32_t w0 = 0u, w1 = 0u;
+            std::memcpy(&w0, hi_base + static_cast<std::size_t>(d) * hi_row_b + 0u, 4u);
+            std::memcpy(&w1, hi_base + static_cast<std::size_t>(d) * hi_row_b + 4u, 4u);
+            const uint32_t ws[4] = { w0, w0 >> 16u, w1, w1 >> 16u };
+            for (int k = 0; k < 4; ++k) {
+                const __m256i wk = _mm256_set1_epi32(static_cast<int>(ws[k]));
+                iv[k] = _mm256_or_si256(iv[k], _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(wk, sh2_v), m3_v), 4));
+            }
+        }
+        const __m256 uv[4] = {
+            _mm256_cvtepi32_ps(iv[0]), _mm256_cvtepi32_ps(iv[1]),
+            _mm256_cvtepi32_ps(iv[2]), _mm256_cvtepi32_ps(iv[3]),
+        };
+        for (uint32_t qi = 0u; qi < nb; ++qi) {
+            const __m256 qsd = _mm256_set1_ps(q_sc_buf[qi][d]);
+            for (int k = 0; k < 4; ++k) acc[qi][k] = _mm256_fmadd_ps(qsd, uv[k], acc[qi][k]);
+        }
+    }
+    for (uint32_t qi = 0u; qi < nb; ++qi) {
+        for (int k = 0; k < 4; ++k) _mm256_store_ps(out_acc32_batch + qi * 32u + k * 8u, acc[qi][k]);
+    }
+}
+
+template <int BITS>
+__attribute__((target("avx2,fma,f16c")))
+static void attention_kpc_accum_v_avx2(
+    uint32_t nb, float* const* o_ptrs, const float* const* w_ptrs,
+    const uint32_t* q_mins, const uint32_t* q_maxs,
+    const uint8_t* v_bytes, std::size_t v_stride,
+    uint32_t n_kv_heads, uint32_t kv_h,
+    uint32_t min_all, uint32_t max_all, uint32_t head_dim) noexcept {
+    constexpr int kHalf = (1 << (BITS - 1));
+    const uint32_t n_blks = (head_dim + 31u) >> 5u;
+    const std::size_t sc_b  = ((static_cast<std::size_t>(n_blks) * 2u) + 3u) & ~std::size_t(3u);
+    const std::size_t lo4_b = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i half_v = _mm256_set1_epi32(kHalf);
+    const __m256i sh1_v = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i sh2_v = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i m1_v  = _mm256_set1_epi32(1);
+    const __m256i m3_v  = _mm256_set1_epi32(3);
+
+    for (uint32_t qi = 0u; qi < nb; ++qi) std::fill_n(o_ptrs[qi], head_dim, 0.0f);
+    for (uint32_t tk = min_all; tk < max_all; ++tk) {
+        bool any = false;
+        float wq[4];
+        for (uint32_t qi = 0u; qi < nb; ++qi) {
+            const float w = (tk >= q_mins[qi] && tk < q_maxs[qi]) ? w_ptrs[qi][tk] : 0.0f;
+            wq[qi] = w;
+            if (w > 1e-9f) any = true;
+        }
+        if (!any) continue;
+        const uint8_t* vp = v_bytes + (static_cast<std::size_t>(tk) * n_kv_heads + kv_h) * v_stride;
+        const auto* sc_p = reinterpret_cast<const uint16_t*>(vp);
+        const uint8_t* lo_p = vp + sc_b;
+        const uint8_t* hi_p = lo_p + lo4_b;
+        for (uint32_t b = 0u; b < n_blks; ++b) {
+            const uint32_t d0 = b << 5u;
+            const float sc = f16_to_f32(sc_p[b]);
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo_p + (d0 >> 1u)));
+            const __m128i lo = _mm_and_si128(raw, m0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+            const __m128i b0 = _mm_unpacklo_epi8(lo, hi);
+            const __m128i b1 = _mm_unpackhi_epi8(lo, hi);
+            __m256i iv[4] = {
+                _mm256_cvtepu8_epi32(b0),
+                _mm256_cvtepu8_epi32(_mm_srli_si128(b0, 8)),
+                _mm256_cvtepu8_epi32(b1),
+                _mm256_cvtepu8_epi32(_mm_srli_si128(b1, 8)),
+            };
+            if constexpr (BITS == 5) {
+                uint32_t w = 0u;
+                std::memcpy(&w, hi_p + (d0 >> 3u), 4u);
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i wk = _mm256_set1_epi32(static_cast<int>(w >> (k * 8)));
+                    iv[k] = _mm256_or_si256(iv[k], _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(wk, sh1_v), m1_v), 4));
+                }
+            } else if constexpr (BITS == 6) {
+                uint32_t w0 = 0u, w1 = 0u;
+                std::memcpy(&w0, hi_p + (d0 >> 2u) + 0u, 4u);
+                std::memcpy(&w1, hi_p + (d0 >> 2u) + 4u, 4u);
+                const uint32_t ws[4] = { w0, w0 >> 16u, w1, w1 >> 16u };
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i wk = _mm256_set1_epi32(static_cast<int>(ws[k]));
+                    iv[k] = _mm256_or_si256(iv[k], _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(wk, sh2_v), m3_v), 4));
+                }
+            }
+            const __m256 vv[4] = {
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(iv[0], half_v)),
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(iv[1], half_v)),
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(iv[2], half_v)),
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(iv[3], half_v)),
+            };
+            for (uint32_t qi = 0u; qi < nb; ++qi) {
+                if (wq[qi] <= 1e-9f) continue;
+                const __m256 ws = _mm256_set1_ps(wq[qi] * sc);
+                float* op = o_ptrs[qi] + d0;
+                for (int k = 0; k < 4; ++k) {
+                    _mm256_storeu_ps(op + k * 8u, _mm256_fmadd_ps(ws, vv[k], _mm256_loadu_ps(op + k * 8u)));
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void attention_f32_impl(ThreadPool& pool, SimdLevel simd,
                                const float* q, const void* k, const void* v, float* out,
                                const AttentionParams& p) {
@@ -2905,6 +3202,247 @@ static void attention_f32_impl(ThreadPool& pool, SimdLevel simd,
     // Use pre-dequantized staging for multi-token prefill (seq_q >= 2) or non-SIMD quantized KV with GQA;
     // for single-token decode (seq_q == 1) with direct SIMD kernels (F32/F16/I8), stream KV directly in registers
     // to avoid per-layer staging writes/reads and 2x memory traffic.
+    if (kv_dtype_is_kpc(p.kv_dtype)) {
+        const uint32_t bits = kv_kpc_bits(p.kv_dtype);
+        const std::size_t pg_bytes = kv_kpc_page_head_bytes(p.kv_dtype, p.head_dim);
+        const std::size_t hi_row_b = (bits == 5u) ? 4u : ((bits == 6u) ? 8u : 0u);
+        const uint32_t v_nblks = (p.head_dim + 31u) >> 5u;
+        const std::size_t v_sc_b  = ((static_cast<std::size_t>(v_nblks) * 2u) + 3u) & ~std::size_t(3u);
+        const std::size_t v_lo4_b = ((((static_cast<std::size_t>(p.head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+        const int32_t v_half = (1 << (static_cast<int>(bits) - 1));
+        const uint32_t gqa = p.n_heads / p.n_kv_heads;
+        const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
+#if SI_X86_64
+        static const bool has_avx512_kpc =
+            (__builtin_cpu_init(),
+             __builtin_cpu_supports("avx512f") != 0 &&
+             __builtin_cpu_supports("avx512bw") != 0 &&
+             __builtin_cpu_supports("avx512vl") != 0 &&
+             __builtin_cpu_supports("f16c") != 0);
+        static const bool has_avx2_kpc =
+            (__builtin_cpu_init(),
+             __builtin_cpu_supports("avx2") != 0 &&
+             __builtin_cpu_supports("fma") != 0 &&
+             __builtin_cpu_supports("f16c") != 0);
+        if ((has_avx512_kpc || has_avx2_kpc) && (p.head_dim & 31u) == 0u && p.head_dim <= 512u) {
+            struct QBatch { uint32_t kv_h; uint32_t nb; uint32_t tq[4]; uint32_t qh[4]; };
+            std::vector<QBatch> batches;
+            batches.reserve((static_cast<std::size_t>(p.seq_q) * p.n_heads + 3u) / 4u);
+            for (uint32_t kvh = 0u; kvh < p.n_kv_heads; ++kvh) {
+                const uint32_t qh0 = kvh * gqa;
+                QBatch cur{};
+                cur.kv_h = kvh;
+                cur.nb = 0u;
+                for (uint32_t tq = 0u; tq < p.seq_q; ++tq) {
+                    for (uint32_t g = 0u; g < gqa; ++g) {
+                        cur.tq[cur.nb] = tq;
+                        cur.qh[cur.nb] = qh0 + g;
+                        if (++cur.nb == 4u) {
+                            batches.push_back(cur);
+                            cur.nb = 0u;
+                        }
+                    }
+                }
+                if (cur.nb > 0u) batches.push_back(cur);
+            }
+            pool.parallel_for(batches.size(), [&](std::size_t b0, std::size_t b1) {
+                std::vector<float> sc_all(static_cast<std::size_t>(4u) * p.seq_kv);
+                alignas(64) float acc_b[4 * 32];
+                for (std::size_t bi = b0; bi < b1; ++bi) {
+                    const auto& B = batches[bi];
+                    const float* q_ptrs[4];
+                    float* o_ptrs[4];
+                    const float* w_ptrs[4];
+                    uint32_t q_mins[4], q_maxs[4];
+                    float max_s[4];
+                    uint32_t min_all = p.seq_kv, max_all = 0u;
+                    for (uint32_t qi = 0u; qi < B.nb; ++qi) {
+                        q_ptrs[qi] = q + (static_cast<std::size_t>(B.tq[qi]) * p.n_heads + B.qh[qi]) * p.head_dim;
+                        o_ptrs[qi] = out + (static_cast<std::size_t>(B.tq[qi]) * p.n_heads + B.qh[qi]) * p.head_dim;
+                        w_ptrs[qi] = sc_all.data() + static_cast<std::size_t>(qi) * p.seq_kv;
+                        const uint32_t q_pos = p.pos_offset + B.tq[qi];
+                        const uint32_t mx = p.causal ? std::min(p.seq_kv, q_pos + 1u) : p.seq_kv;
+                        const uint32_t mn = (p.sliding_window > 0u && mx > p.sliding_window) ? (mx - p.sliding_window) : 0u;
+                        q_mins[qi] = mn;
+                        q_maxs[qi] = mx;
+                        max_s[qi] = -1e30f;
+                        if (mx > mn) {
+                            min_all = std::min(min_all, mn);
+                            max_all = std::max(max_all, mx);
+                        } else {
+                            std::fill_n(o_ptrs[qi], p.head_dim, 0.0f);
+                        }
+                    }
+                    if (max_all <= min_all) continue;
+                    const uint32_t pg_beg = min_all >> 5u;
+                    const uint32_t pg_end = (max_all + 31u) >> 5u;
+                    for (uint32_t pg = pg_beg; pg < pg_end; ++pg) {
+                        const uint8_t* page_ptr = k_bytes + (static_cast<std::size_t>(pg) * p.n_kv_heads + B.kv_h) * pg_bytes;
+                        if (has_avx512_kpc) {
+                            if (bits == 4u)      attention_kpc_page_scores_avx512<4>(B.nb, q_ptrs, page_ptr, p.head_dim, acc_b);
+                            else if (bits == 5u) attention_kpc_page_scores_avx512<5>(B.nb, q_ptrs, page_ptr, p.head_dim, acc_b);
+                            else                 attention_kpc_page_scores_avx512<6>(B.nb, q_ptrs, page_ptr, p.head_dim, acc_b);
+                        } else {
+                            if (bits == 4u)      attention_kpc_page_scores_avx2<4>(B.nb, q_ptrs, page_ptr, p.head_dim, acc_b);
+                            else if (bits == 5u) attention_kpc_page_scores_avx2<5>(B.nb, q_ptrs, page_ptr, p.head_dim, acc_b);
+                            else                 attention_kpc_page_scores_avx2<6>(B.nb, q_ptrs, page_ptr, p.head_dim, acc_b);
+                        }
+                        for (uint32_t qi = 0u; qi < B.nb; ++qi) {
+                            const uint32_t t0 = std::max(q_mins[qi], pg * 32u);
+                            const uint32_t t1 = std::min(q_maxs[qi], (pg + 1u) * 32u);
+                            float* sp = sc_all.data() + static_cast<std::size_t>(qi) * p.seq_kv;
+                            const float* ab = acc_b + qi * 32u;
+                            float ms = max_s[qi];
+                            for (uint32_t tk = t0; tk < t1; ++tk) {
+                                float sc = ab[tk & 31u] * scale;
+                                if (p.logit_softcap > 0.0f) sc = p.logit_softcap * std::tanh(sc / p.logit_softcap);
+                                sp[tk] = sc;
+                                if (sc > ms) ms = sc;
+                            }
+                            max_s[qi] = ms;
+                        }
+                    }
+                    for (uint32_t qi = 0u; qi < B.nb; ++qi) {
+                        if (q_maxs[qi] <= q_mins[qi]) continue;
+                        float* sp = sc_all.data() + static_cast<std::size_t>(qi) * p.seq_kv;
+                        const float sum_e = exp_sum_sub_inplace(simd, sp + q_mins[qi], q_maxs[qi] - q_mins[qi], max_s[qi]);
+                        const float inv = 1.0f / sum_e;
+                        for (uint32_t tk = q_mins[qi]; tk < q_maxs[qi]; ++tk) sp[tk] *= inv;
+                    }
+                    if (has_avx512_kpc) {
+                        if (bits == 4u)      attention_kpc_accum_v_avx512<4>(B.nb, o_ptrs, w_ptrs, q_mins, q_maxs, v_bytes, v_stride, p.n_kv_heads, B.kv_h, min_all, max_all, p.head_dim);
+                        else if (bits == 5u) attention_kpc_accum_v_avx512<5>(B.nb, o_ptrs, w_ptrs, q_mins, q_maxs, v_bytes, v_stride, p.n_kv_heads, B.kv_h, min_all, max_all, p.head_dim);
+                        else                 attention_kpc_accum_v_avx512<6>(B.nb, o_ptrs, w_ptrs, q_mins, q_maxs, v_bytes, v_stride, p.n_kv_heads, B.kv_h, min_all, max_all, p.head_dim);
+                    } else {
+                        if (bits == 4u)      attention_kpc_accum_v_avx2<4>(B.nb, o_ptrs, w_ptrs, q_mins, q_maxs, v_bytes, v_stride, p.n_kv_heads, B.kv_h, min_all, max_all, p.head_dim);
+                        else if (bits == 5u) attention_kpc_accum_v_avx2<5>(B.nb, o_ptrs, w_ptrs, q_mins, q_maxs, v_bytes, v_stride, p.n_kv_heads, B.kv_h, min_all, max_all, p.head_dim);
+                        else                 attention_kpc_accum_v_avx2<6>(B.nb, o_ptrs, w_ptrs, q_mins, q_maxs, v_bytes, v_stride, p.n_kv_heads, B.kv_h, min_all, max_all, p.head_dim);
+                    }
+                }
+            });
+            return;
+        }
+#endif
+        const std::size_t total_qh = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+        pool.parallel_for(total_qh, [&](std::size_t beg, std::size_t end) {
+            std::vector<float> scores(p.seq_kv);
+            std::vector<float> q_sc(p.head_dim);
+            alignas(64) float acc32[32];
+            alignas(64) float u32[32];
+            for (std::size_t task = beg; task < end; ++task) {
+                const uint32_t tq = static_cast<uint32_t>(task / p.n_heads);
+                const uint32_t qh = static_cast<uint32_t>(task % p.n_heads);
+                const uint32_t kv_h = qh / gqa;
+                const uint32_t q_pos = p.pos_offset + tq;
+                const uint32_t max_kv = p.causal ? std::min(p.seq_kv, q_pos + 1u) : p.seq_kv;
+                const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
+                float* o_vec = out + (static_cast<std::size_t>(tq) * p.n_heads + qh) * p.head_dim;
+                if (max_kv <= min_kv) {
+                    std::fill_n(o_vec, p.head_dim, 0.0f);
+                    continue;
+                }
+                const float* q_vec = q + (static_cast<std::size_t>(tq) * p.n_heads + qh) * p.head_dim;
+                const uint32_t pg_beg = min_kv >> 5u;
+                const uint32_t pg_end = (max_kv + 31u) >> 5u;
+                float max_s = -1e30f;
+                for (uint32_t pg = pg_beg; pg < pg_end; ++pg) {
+                    const uint8_t* page_ptr = k_bytes + (static_cast<std::size_t>(pg) * p.n_kv_heads + kv_h) * pg_bytes;
+                    const auto* zp_p = reinterpret_cast<const uint16_t*>(page_ptr);
+                    const auto* sc_p = reinterpret_cast<const uint16_t*>(page_ptr + static_cast<std::size_t>(p.head_dim) * 2u);
+                    const uint8_t* lo_base = page_ptr + static_cast<std::size_t>(p.head_dim) * 4u;
+                    const uint8_t* hi_base = page_ptr + static_cast<std::size_t>(p.head_dim) * 20u;
+                    float q_dot_zp = 0.0f;
+                    for (uint32_t d = 0u; d < p.head_dim; ++d) {
+                        const float qv = q_vec[d];
+                        q_dot_zp += qv * f16_to_f32(zp_p[d]);
+                        q_sc[d] = qv * f16_to_f32(sc_p[d]);
+                    }
+                    for (uint32_t s = 0u; s < 32u; ++s) acc32[s] = q_dot_zp;
+                    for (uint32_t d = 0u; d < p.head_dim; ++d) {
+                        const float qsd = q_sc[d];
+                        const uint8_t* lo_row = lo_base + static_cast<std::size_t>(d) * 16u;
+                        if (bits == 4u) {
+                            for (uint32_t b = 0u; b < 16u; ++b) {
+                                const uint8_t byte = lo_row[b];
+                                u32[2u * b + 0u] = static_cast<float>(byte & 0x0Fu);
+                                u32[2u * b + 1u] = static_cast<float>(byte >> 4u);
+                            }
+                        } else if (bits == 5u) {
+                            uint32_t w = 0u;
+                            std::memcpy(&w, hi_base + static_cast<std::size_t>(d) * hi_row_b, 4u);
+                            for (uint32_t b = 0u; b < 16u; ++b) {
+                                const uint8_t byte = lo_row[b];
+                                const uint32_t s0 = 2u * b;
+                                u32[s0 + 0u] = static_cast<float>((byte & 0x0Fu) | (((w >> (s0 + 0u)) & 1u) << 4u));
+                                u32[s0 + 1u] = static_cast<float>((byte >> 4u)   | (((w >> (s0 + 1u)) & 1u) << 4u));
+                            }
+                        } else {
+                            uint32_t w0 = 0u, w1 = 0u;
+                            std::memcpy(&w0, hi_base + static_cast<std::size_t>(d) * hi_row_b + 0u, 4u);
+                            std::memcpy(&w1, hi_base + static_cast<std::size_t>(d) * hi_row_b + 4u, 4u);
+                            for (uint32_t b = 0u; b < 8u; ++b) {
+                                const uint8_t byte = lo_row[b];
+                                const uint32_t s0 = 2u * b;
+                                u32[s0 + 0u] = static_cast<float>((byte & 0x0Fu) | (((w0 >> ((s0 + 0u) * 2u)) & 3u) << 4u));
+                                u32[s0 + 1u] = static_cast<float>((byte >> 4u)   | (((w0 >> ((s0 + 1u) * 2u)) & 3u) << 4u));
+                            }
+                            for (uint32_t b = 8u; b < 16u; ++b) {
+                                const uint8_t byte = lo_row[b];
+                                const uint32_t s0 = 2u * b;
+                                u32[s0 + 0u] = static_cast<float>((byte & 0x0Fu) | (((w1 >> (((s0 + 0u) & 15u) * 2u)) & 3u) << 4u));
+                                u32[s0 + 1u] = static_cast<float>((byte >> 4u)   | (((w1 >> (((s0 + 1u) & 15u) * 2u)) & 3u) << 4u));
+                            }
+                        }
+                        for (uint32_t s = 0u; s < 32u; ++s) acc32[s] += qsd * u32[s];
+                    }
+                    const uint32_t t0 = std::max(min_kv, pg * 32u);
+                    const uint32_t t1 = std::min(max_kv, (pg + 1u) * 32u);
+                    for (uint32_t tk = t0; tk < t1; ++tk) {
+                        float sc = acc32[tk & 31u] * scale;
+                        if (p.logit_softcap > 0.0f) sc = p.logit_softcap * std::tanh(sc / p.logit_softcap);
+                        scores[tk] = sc;
+                        if (sc > max_s) max_s = sc;
+                    }
+                }
+                const float sum_exp = exp_sum_sub_inplace(simd, scores.data() + min_kv, max_kv - min_kv, max_s);
+                const float inv = 1.0f / sum_exp;
+                std::fill_n(o_vec, p.head_dim, 0.0f);
+                for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+                    const float w = scores[tk] * inv;
+                    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * v_stride;
+                    const auto* sc_p = reinterpret_cast<const uint16_t*>(vp);
+                    const uint8_t* lo_p = vp + v_sc_b;
+                    const uint8_t* hi_p = lo_p + v_lo4_b;
+                    for (uint32_t b = 0u; b < v_nblks; ++b) {
+                        const float ws = w * f16_to_f32(sc_p[b]);
+                        const uint32_t d0 = b << 5u;
+                        const uint32_t d1 = std::min(d0 + 32u, p.head_dim);
+                        if (bits == 4u) {
+                            for (uint32_t d = d0; d < d1; ++d) {
+                                const int32_t qi = static_cast<int32_t>((lo_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu) - v_half;
+                                o_vec[d] += ws * static_cast<float>(qi);
+                            }
+                        } else if (bits == 5u) {
+                            for (uint32_t d = d0; d < d1; ++d) {
+                                const uint32_t lo4 = (lo_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
+                                const uint32_t hi  = (hi_p[d >> 3u] >> (d & 7u)) & 1u;
+                                const int32_t qi = static_cast<int32_t>(lo4 | (hi << 4u)) - v_half;
+                                o_vec[d] += ws * static_cast<float>(qi);
+                            }
+                        } else {
+                            for (uint32_t d = d0; d < d1; ++d) {
+                                const uint32_t lo4 = (lo_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
+                                const uint32_t hi  = (hi_p[d >> 2u] >> ((d & 3u) * 2u)) & 3u;
+                                const int32_t qi = static_cast<int32_t>(lo4 | (hi << 4u)) - v_half;
+                                o_vec[d] += ws * static_cast<float>(qi);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        return;
+    }
     const bool is_direct_fp_kv = kv_dtype_is_fp_micro(p.kv_dtype) && (p.head_dim & 15u) == 0u && p.head_dim <= 512u;
     // Fast GQA-batched (decode + Split-K across threads) and 8-Q-tiled (prefill) direct-integer AVX-512 path!
     // Unpacks each K and V token ONCE into ZMM int16 registers across up to 8 Q vectors (ZERO FP16/FP32 dequant!).

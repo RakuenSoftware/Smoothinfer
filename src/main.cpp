@@ -108,7 +108,7 @@ void print_usage() {
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
-        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4, q8-int4, q8-int5, q8-int6, q8-int8, f16-int8, f16-int4, q8-int4-2p, f16-int4-2p, q8-int4-j2p, f16-int4-j2p (default: f32)\n"
+        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4, q8-int4, q8-int5, q8-int6, q8-int8, f16-int8, f16-int4, k4-int4, k5-int5, k6-int6, q8-int4-2p, f16-int4-2p, q8-int4-j2p, f16-int4-j2p (default: f32)\n"
         << "  --qs <tier>           Quality/speed preset: qs4 (q8-int4), qs5 (q8-int5), qs6 (q8-int6), qs8 (q8-int8), qs16 (f16-int8), auto (adaptive qs4/qs5/qs6/qs8 + L2/L3)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
@@ -549,7 +549,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
-                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4, q8-int4, q8-int5, q8-int6, q8-int8, f16-int8, f16-int4, q8-int4-2p, f16-int4-2p, q8-int4-j2p, or f16-int4-j2p)\n";
+                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4, q8-int4, q8-int5, q8-int6, q8-int8, f16-int8, f16-int4, k4-int4, k5-int5, k6-int6, q8-int4-2p, f16-int4-2p, q8-int4-j2p, or f16-int4-j2p)\n";
                 return 2;
             }
             kv_dtype_explicit = true;

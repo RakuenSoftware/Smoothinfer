@@ -1,0 +1,145 @@
+#version 450
+// On-device KPC V store: per-token RHT-32 + symmetric block-32 FP16 scale (1-step non-clipping LS).
+// Grid: (seq_q * n_kv_heads, 1, 1), local_size_x = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufVSrc { float VSrc[]; };
+layout(set = 0, binding = 1) writeonly buffer BufVDst { uint VDst[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_q;
+    uint n_kv_heads;
+    uint head_dim;
+    uint dst_pos_offset;
+    uint kv_dtype; // 21=K4_INT4, 22=K5_INT5, 23=K6_INT6
+} pc;
+
+shared float s_vec[512];
+shared uint  s_sc[16];
+shared float s_inv[16];
+
+#define SI_VK_FWHT_HELPERS
+#define SI_VK_FWHT_SHARED
+#include "quant_common.glsl"
+
+void main() {
+    uint head_lin = gl_WorkGroupID.x;
+    if (head_lin >= pc.seq_q * pc.n_kv_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint hd  = pc.head_dim;
+    uint t   = head_lin / pc.n_kv_heads;
+    uint h   = head_lin % pc.n_kv_heads;
+    uint src_base = head_lin * hd;
+
+    for (uint d = tid; d < hd; d += 32u) s_vec[d] = VSrc[src_base + d];
+    barrier();
+
+    if (hd >= 32u && (hd & 31u) == 0u) {
+        rht_block_shared(tid, hd, 32u);
+    }
+
+    uint bits = (pc.kv_dtype == 21u) ? 4u : ((pc.kv_dtype == 22u) ? 5u : 6u);
+    int kHalf = 1 << int(bits - 1u);
+    int kQMax = kHalf - 1;
+
+    uint n_blks  = (hd + 31u) >> 5u;
+    uint sc_w    = ((n_blks * 2u) + 3u) >> 2u;
+    uint lo_w    = (((hd + 1u) >> 1u) + 3u) >> 2u;
+    uint h_words = kv_head_words(pc.kv_dtype, hd);
+    uint dst_base = ((pc.dst_pos_offset + t) * pc.n_kv_heads + h) * h_words;
+
+    if (tid < n_blks) {
+        uint d0 = tid << 5u;
+        uint d1 = min(d0 + 32u, hd);
+        float amax = 0.0;
+        for (uint d = d0; d < d1; ++d) amax = max(amax, abs(s_vec[d]));
+        uint sc_h = pack_f16_rne(vec2(amax / float(kQMax), 0.0)) & 0xFFFFu;
+        float sc  = unpackHalf2x16(sc_h).x;
+        if (sc > 0.0) {
+            float inv0 = 1.0 / sc;
+            float qq = 0.0, xq = 0.0;
+            for (uint d = d0; d < d1; ++d) {
+                float qf = float(clamp(int(roundEven(s_vec[d] * inv0)), -kQMax, kQMax));
+                qq = fma(qf, qf, qq);
+                xq = fma(s_vec[d], qf, xq);
+            }
+            if (qq > 0.0 && xq > 0.0) {
+                uint ls_h = pack_f16_rne(vec2(xq / qq, 0.0)) & 0xFFFFu;
+                float sc_ls = unpackHalf2x16(ls_h).x;
+                if (sc_ls > 0.0 && ls_h != sc_h && amax <= (float(kQMax) + 0.5) * sc_ls) {
+                    float inv_ls = 1.0 / sc_ls;
+                    float e0 = 0.0, e1 = 0.0;
+                    for (uint d = d0; d < d1; ++d) {
+                        float d0e = s_vec[d] - sc * float(clamp(int(roundEven(s_vec[d] * inv0)), -kQMax, kQMax));
+                        float d1e = s_vec[d] - sc_ls * float(clamp(int(roundEven(s_vec[d] * inv_ls)), -kQMax, kQMax));
+                        e0 = fma(d0e, d0e, e0);
+                        e1 = fma(d1e, d1e, e1);
+                    }
+                    if (e1 < e0) { sc_h = ls_h; sc = sc_ls; }
+                }
+            }
+        }
+        s_sc[tid]  = sc_h;
+        s_inv[tid] = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    }
+    barrier();
+
+    if (tid < sc_w) {
+        uint b0 = tid << 1u;
+        uint h0 = (b0 < n_blks) ? s_sc[b0] : 0u;
+        uint h1 = (b0 + 1u < n_blks) ? s_sc[b0 + 1u] : 0u;
+        VDst[dst_base + tid] = h0 | (h1 << 16u);
+    }
+
+    for (uint w = tid; w < lo_w; w += 32u) {
+        uint pk = 0u;
+        uint d0 = w << 3u;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint d = d0 + i;
+            uint u = 0u;
+            if (d < hd) {
+                float inv = s_inv[d >> 5u];
+                int qi = (inv > 0.0) ? clamp(int(roundEven(s_vec[d] * inv)), -kQMax, kQMax) : 0;
+                u = uint(qi + kHalf);
+            }
+            pk |= (u & 0x0Fu) << (i * 4u);
+        }
+        VDst[dst_base + sc_w + w] = pk;
+    }
+    if (bits == 5u) {
+        uint hi1_w = (((hd + 7u) >> 3u) + 3u) >> 2u;
+        for (uint w = tid; w < hi1_w; w += 32u) {
+            uint pk = 0u;
+            uint d0 = w << 5u;
+            for (uint i = 0u; i < 32u; ++i) {
+                uint d = d0 + i;
+                uint u = 0u;
+                if (d < hd) {
+                    float inv = s_inv[d >> 5u];
+                    int qi = (inv > 0.0) ? clamp(int(roundEven(s_vec[d] * inv)), -kQMax, kQMax) : 0;
+                    u = uint(qi + kHalf);
+                }
+                pk |= ((u >> 4u) & 1u) << i;
+            }
+            VDst[dst_base + sc_w + lo_w + w] = pk;
+        }
+    } else if (bits == 6u) {
+        uint hi2_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
+        for (uint w = tid; w < hi2_w; w += 32u) {
+            uint pk = 0u;
+            uint d0 = w << 4u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint d = d0 + i;
+                uint u = 0u;
+                if (d < hd) {
+                    float inv = s_inv[d >> 5u];
+                    int qi = (inv > 0.0) ? clamp(int(roundEven(s_vec[d] * inv)), -kQMax, kQMax) : 0;
+                    u = uint(qi + kHalf);
+                }
+                pk |= ((u >> 4u) & 3u) << (i * 2u);
+            }
+            VDst[dst_base + sc_w + lo_w + w] = pk;
+        }
+    }
+}

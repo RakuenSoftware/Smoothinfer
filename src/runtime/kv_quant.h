@@ -90,6 +90,18 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
         out = KVDType::F16_INT8;
         return true;
     }
+    if (s == "k4-int4" || s == "k4_int4" || s == "K4_INT4" || s == "K4-INT4" || s == "kpc4") {
+        out = KVDType::K4_INT4;
+        return true;
+    }
+    if (s == "k5-int5" || s == "k5_int5" || s == "K5_INT5" || s == "K5-INT5" || s == "kpc5") {
+        out = KVDType::K5_INT5;
+        return true;
+    }
+    if (s == "k6-int6" || s == "k6_int6" || s == "K6_INT6" || s == "K6-INT6" || s == "kpc6") {
+        out = KVDType::K6_INT6;
+        return true;
+    }
     return false;
 }
 
@@ -134,6 +146,16 @@ void kv_decode_k_head(KVDType dt, const uint8_t* src, float* dst,
                       uint32_t head_dim, bool unrotate_i4r = false) noexcept;
 void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
                       uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+
+// Paged-32 per-channel affine K store (supports full-page batch prefill AND in-place incremental
+// partial-page M=1 streaming append with zero separate tail buffer) & single-token decoder.
+void kv_store_kpc_pages(KVDType dt, const float* k_src, uint8_t* k_dst_base,
+                        uint32_t dst_pos_offset, uint32_t seq_q,
+                        uint32_t n_kv_heads, uint32_t head_dim) noexcept;
+void kv_decode_kpc_head(KVDType dt, const uint8_t* k_base,
+                        uint32_t token_pos, uint32_t kv_h,
+                        uint32_t n_kv_heads, uint32_t head_dim,
+                        float* dst) noexcept;
 
 // T03/X03 bounded post-RoPE diagonal K/Q equalization:
 // Computes t_k[d] in [1/cap, cap] and inv_t_k[d] = 1/t_k[d] so that K' = K * t_k and Q' = Q * inv_t_k

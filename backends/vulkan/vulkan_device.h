@@ -550,6 +550,10 @@ private:
     PipelineBundle pipe_attention_splitk_gqa_512_g4_{};
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
+    PipelineBundle pipe_kv_store_kpc_k_{};
+    PipelineBundle pipe_kv_store_kpc_v_{};
+    PipelineBundle pipe_attention_kpc_splitk_{};
+    PipelineBundle pipe_attention_kpc_prefill_{};
     PipelineBundle pipe_rht_heads_{};
     PipelineBundle pipe_qk_norm_rope_{};
     PipelineBundle pipe_qk_norm_rope_kv_store_{};
