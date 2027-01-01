@@ -1824,8 +1824,8 @@ public:
             return check_launch();
         }
         if (p.b_dtype == DType::F32) {
-            if (p.ldc != 0u && p.ldc != p.N) {
-                return Status::unimplemented("hip op_gemm ldc unsupported for F32");
+            if ((p.ldc != 0u && p.ldc != p.N) || p.c_col_offset != 0u) {
+                return Status::unimplemented("hip op_gemm strided output unsupported for F32");
             }
             preq_invalidate(c.native_handle());
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
@@ -2010,8 +2010,9 @@ public:
         }
         const bool nvfp4_ldc_ok = (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u) ||
                                   (p.b_dtype == DType::MXFP4 && is_mx_nv_rdna3 && q8_ptr != nullptr);
-        if (p.ldc != 0u && p.ldc != p.N && !(rdna3_wmma_a16 && q8_ptr != nullptr) && !nvfp4_ldc_ok) {
-            return Status::unimplemented("hip op_gemm ldc unsupported for this dtype/shape");
+        const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N) || p.c_col_offset != 0u;
+        if (has_strided_c && !(rdna3_wmma_a16 && q8_ptr != nullptr) && !nvfp4_ldc_ok) {
+            return Status::unimplemented("hip op_gemm strided output unsupported for this dtype/shape");
         }
         hipStream_t hs_run = static_cast<HipStream&>(s_arg).handle();
         const bool is_f32in_lds = (p.b_dtype == DType::Q8_0 && p.M == 1u && !skip_preq &&
@@ -2019,7 +2020,7 @@ public:
         if (!si::gpu::launch_ggml_gemm(p.b_dtype, hs_run, mma_kind_,
                                        static_cast<const float*>(a_ptr),
                                        static_cast<const uint8_t*>(b.native_handle()),
-                                       static_cast<float*>(c.native_handle()),
+                                       static_cast<float*>(c.native_handle()) + p.c_col_offset,
                                        p.M, p.N, p.K, p.alpha, p.beta, is_f32in_lds ? nullptr : q8_ptr, false, skip_preq, p.ldc, info_.compute_units)) {
             if (slot) slot->kind = 0u;
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));

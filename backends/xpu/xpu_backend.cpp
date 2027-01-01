@@ -1853,10 +1853,38 @@ public:
                                ggml_a_m_ == M && ggml_a_k_ == K &&
                                static_cast<const void*>(cp) != static_cast<const void*>(ap);
         if (!cache_hit) {
-            q_.parallel_for(sycl::range<1>(total_slabs), [=](sycl::id<1> idx) {
-                const std::size_t s = idx[0];
-                rad_ggml_quantize_q8_1(ap + s * 32u, &xq8[s]);
-            });
+            // Cooperative SIMD16 subgroup quantization: 16 adjacent lanes load 32 contiguous floats (coalesced 128B reads!)
+            constexpr std::size_t kSg = 16;
+            constexpr std::size_t kSlabsPerWg = 8; // 128 work-items/WG
+            const std::size_t n_wg = (total_slabs + kSlabsPerWg - 1u) / kSlabsPerWg;
+            q_.parallel_for(
+                sycl::nd_range<1>(n_wg * kSlabsPerWg * kSg, kSlabsPerWg * kSg),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t s = item.get_global_linear_id() >> 4u;
+                    if (s >= total_slabs) return;
+                    const uint32_t lane = static_cast<uint32_t>(item.get_local_linear_id()) & 15u;
+                    const float* xp = ap + s * 32u;
+                    const float v0 = xp[lane];
+                    const float v1 = xp[lane + 16u];
+                    auto sg = item.get_sub_group();
+                    const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>{});
+                    const float d = amax * (1.0f / 127.0f);
+                    const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    int32_t q0 = static_cast<int32_t>(sycl::rint(v0 * inv));
+                    int32_t q1 = static_cast<int32_t>(sycl::rint(v1 * inv));
+                    if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+                    if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+                    const int32_t sum0 = sycl::reduce_over_group(sg, q0, sycl::plus<int32_t>{});
+                    const int32_t sum1 = sycl::reduce_over_group(sg, q1, sycl::plus<int32_t>{});
+                    auto* dst_q = reinterpret_cast<int8_t*>(xq8[s].q);
+                    dst_q[lane]       = static_cast<int8_t>(q0);
+                    dst_q[lane + 16u] = static_cast<int8_t>(q1);
+                    if (lane == 0u) {
+                        xq8[s].d  = d;
+                        xq8[s].s0 = d * static_cast<float>(sum0);
+                        xq8[s].s1 = d * static_cast<float>(sum1);
+                    }
+                });
             if (static_cast<const void*>(cp) != static_cast<const void*>(ap)) {
                 ggml_a_src_ = ap;
                 ggml_a_m_ = M;
@@ -2189,16 +2217,20 @@ public:
                             const uint32_t* p32 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3u));
                             uint32_t prev = p32[0];
                             const float wd = rad_ggml_f16_to_f32(static_cast<uint16_t>(unal ? (prev >> 16u) : (prev & 0xFFFFu)));
-                            int32_t dp = 0;
+                            int32_t wq[8];
                             #pragma unroll
                             for (int g = 0; g < 8; ++g) {
                                 const uint32_t next = (g < 7 || unal)
                                     ? p32[g + 1]
                                     : static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(b + 32u));
-                                const int32_t wq = static_cast<int32_t>(unal ? next : ((prev >> 16u) | (next << 16u)));
-                                dp = rad_ggml_sdot4(wq, xv.q[g], dp);
+                                wq[g] = static_cast<int32_t>(unal ? next : ((prev >> 16u) | (next << 16u)));
                                 prev = next;
                             }
+                            const int32_t dp =
+                                ((rad_ggml_sdot4_0(wq[0], xv.q[0]) + rad_ggml_sdot4_0(wq[1], xv.q[1])) +
+                                 (rad_ggml_sdot4_0(wq[2], xv.q[2]) + rad_ggml_sdot4_0(wq[3], xv.q[3]))) +
+                                ((rad_ggml_sdot4_0(wq[4], xv.q[4]) + rad_ggml_sdot4_0(wq[5], xv.q[5])) +
+                                 (rad_ggml_sdot4_0(wq[6], xv.q[6]) + rad_ggml_sdot4_0(wq[7], xv.q[7])));
                             return (wd * xv.d) * static_cast<float>(dp);
                         };
                         float a0 = 0.0f, a1 = 0.0f;
@@ -2225,20 +2257,55 @@ public:
                                             const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr >> 16u));
                                             uint8_t sc, mn;
                                             rad_ggml_k4_scale_min(sub, b + 4u, &sc, &mn);
-                                            const uint32_t* q32 = p32 + 4u + 8u * (sub >> 1);
-                                            int32_t dp = 0;
-                                            if ((sub & 1) == 0) {
-                                                #pragma unroll
-                                                for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(static_cast<int32_t>(q32[g] & 0x0F0F0F0Fu), xv.q[g], dp);
-                                            } else {
-                                                #pragma unroll
-                                                for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(static_cast<int32_t>((q32[g] >> 4u) & 0x0F0F0F0Fu), xv.q[g], dp);
-                                            }
+                                            const sycl::uint4* q4p = reinterpret_cast<const sycl::uint4*>(b + 16u + 32u * static_cast<uint32_t>(sub >> 1));
+                                            const sycl::uint4 qv0 = q4p[0];
+                                            const sycl::uint4 qv1 = q4p[1];
+                                            const uint32_t sh = static_cast<uint32_t>((sub & 1) * 4);
+                                            const int32_t dp =
+                                                ((rad_ggml_sdot4_0(static_cast<int32_t>((qv0.x() >> sh) & 0x0F0F0F0Fu), xv.q[0]) +
+                                                  rad_ggml_sdot4_0(static_cast<int32_t>((qv0.y() >> sh) & 0x0F0F0F0Fu), xv.q[1])) +
+                                                 (rad_ggml_sdot4_0(static_cast<int32_t>((qv0.z() >> sh) & 0x0F0F0F0Fu), xv.q[2]) +
+                                                  rad_ggml_sdot4_0(static_cast<int32_t>((qv0.w() >> sh) & 0x0F0F0F0Fu), xv.q[3]))) +
+                                                ((rad_ggml_sdot4_0(static_cast<int32_t>((qv1.x() >> sh) & 0x0F0F0F0Fu), xv.q[4]) +
+                                                  rad_ggml_sdot4_0(static_cast<int32_t>((qv1.y() >> sh) & 0x0F0F0F0Fu), xv.q[5])) +
+                                                 (rad_ggml_sdot4_0(static_cast<int32_t>((qv1.z() >> sh) & 0x0F0F0F0Fu), xv.q[6]) +
+                                                  rad_ggml_sdot4_0(static_cast<int32_t>((qv1.w() >> sh) & 0x0F0F0F0Fu), xv.q[7])));
                                             return (d * static_cast<float>(sc)) * (xv.d * static_cast<float>(dp))
                                                  - (dmin * static_cast<float>(mn)) * (xv.s0 + xv.s1);
                                         };
                                         a0 += dot_q4k_dw(w0);
                                         if (ok1) a1 += dot_q4k_dw(w1);
+                                    } else if constexpr (T == RAD_GG_Q6_K) {
+                                        const int blk = static_cast<int>(u >> 3u);
+                                        const int sub = static_cast<int>(u & 7u);
+                                        const int n = sub >> 2, t = sub & 3;
+                                        const int qh_sh = 2 * t;
+                                        auto dot_q6k_dw = [&](const uint8_t* wr) -> float {
+                                            const uint8_t* b = wr + static_cast<std::size_t>(blk) * 210u;
+                                            const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 208u));
+                                            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192u);
+                                            const float d0 = d * static_cast<float>(sc[8 * n + 2 * t + 0]);
+                                            const float d1 = d * static_cast<float>(sc[8 * n + 2 * t + 1]);
+                                            const uint8_t* ql_p = b + 64 * n + 32 * (t & 1);
+                                            const uint8_t* qh_p = b + 128 + 32 * n;
+                                            int32_t wq[8];
+                                            #pragma unroll
+                                            for (int g = 0; g < 8; ++g) {
+                                                const uint32_t lo = (t < 2)
+                                                    ? (rad_ggml_ld_u32(ql_p + 4 * g) & 0x0F0F0F0Fu)
+                                                    : ((rad_ggml_ld_u32(ql_p + 4 * g) >> 4u) & 0x0F0F0F0Fu);
+                                                const uint32_t hi = ((rad_ggml_ld_u32(qh_p + 4 * g) >> qh_sh) & 0x03030303u) << 4u;
+                                                const uint32_t q6 = lo | hi;
+                                                wq[g] = static_cast<int32_t>(((~q6 & 0x20202020u) * 7u) | (q6 & 0x1F1F1F1Fu));
+                                            }
+                                            const int32_t lo0 = (rad_ggml_sdot4_0(wq[0], xv.q[0]) + rad_ggml_sdot4_0(wq[1], xv.q[1])) +
+                                                                (rad_ggml_sdot4_0(wq[2], xv.q[2]) + rad_ggml_sdot4_0(wq[3], xv.q[3]));
+                                            const int32_t hi0 = (rad_ggml_sdot4_0(wq[4], xv.q[4]) + rad_ggml_sdot4_0(wq[5], xv.q[5])) +
+                                                                (rad_ggml_sdot4_0(wq[6], xv.q[6]) + rad_ggml_sdot4_0(wq[7], xv.q[7]));
+                                            return sycl::fma(d0 * xv.d, static_cast<float>(lo0), (d1 * xv.d) * static_cast<float>(hi0));
+                                        };
+                                        a0 += dot_q6k_dw(w0);
+                                        if (ok1) a1 += dot_q6k_dw(w1);
                                     } else {
                                         a0 += rad_ggml_dot32_q8_1<T>(w0, static_cast<int>(u), xv);
                                         if (ok1) a1 += rad_ggml_dot32_q8_1<T>(w1, static_cast<int>(u), xv);
