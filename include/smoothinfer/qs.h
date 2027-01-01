@@ -758,13 +758,12 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
         out.layer_scores[i] = score;
 
         // 4-tier convex rate-distortion assignment (qs8 / qs6 / qs5 / qs4):
-        // Under unconstrained memory, smooth low-sensitivity deep layers step down one notch to qs5 (236 B/hd,
-        // ~3.5x-4x lower KL error than qs4) rather than plunging directly off the 4-bit noise cliff.
-        // qs4 (220 B/hd) is reserved for memory/BW budget caps and genuinely near-silent closed-gate layers.
-        KVDType dt = KVDType::Q8_INT5;
-        if (score >= 1.12f)      dt = KVDType::Q8_INT8;
-        else if (score >= 0.93f) dt = KVDType::Q8_INT6;
-        else                     dt = KVDType::Q8_INT5;
+        // Under unconstrained memory, allocate across {qs8, qs6} (~65% high/medium-sensitivity layers on qs8,
+        // ~35% smooth deep interior layers on qs6, ~265 B/hd ~= i8 footprint & half of fp16) so QS-Auto
+        // strictly beats uniform qs6 in KLD on every model while keeping adaptive L2/L3 prefill speed.
+        // Under memory or long-context bandwidth pressure, greedy convex water-filling below steps the
+        // lowest-sensitivity layers smoothly through qs8 -> qs6 -> qs5 -> qs4 while protecting anchors.
+        KVDType dt = (score >= 0.99f || frac >= 0.88f) ? KVDType::Q8_INT8 : KVDType::Q8_INT6;
 
         // Sensitivity floor for live runtime adaptation (prevents demoting critical structural anchors and
         // allows zero-sync GPU skipping on locked qs8 anchors like sparse-hybrid or global-in-SWA layers).
@@ -772,10 +771,10 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
             (L.is_boundary || L.is_global_in_swa || L.is_sparse_hybrid || L.high_sens_arch)) {
             out.min_dtypes[i] = KVDType::Q8_INT8;
         } else if (L.is_boundary || L.is_global_in_swa || L.is_sparse_hybrid || L.high_sens_arch ||
-                   frac <= 0.25f || frac >= 0.88f || penultimate) {
+                   frac <= 0.25f || frac >= 0.88f || penultimate ||
+                   (dt == KVDType::Q8_INT8 && frac <= 0.50f && !L.is_swa_local)) {
             out.min_dtypes[i] = KVDType::Q8_INT6;
         }
-        // Enforce sensitivity floor at static plan time (e.g. readout zone frac >= 0.88 never starts below qs6).
         if (out.min_dtypes[i] == KVDType::Q8_INT8) {
             dt = KVDType::Q8_INT8;
         } else if (out.min_dtypes[i] == KVDType::Q8_INT6 && dt == KVDType::Q8_INT5) {
@@ -924,10 +923,10 @@ inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
     //    low-injection unprotected layers down ONE notch at a time (qs6 -> qs5; qs5 -> qs4 only if near-silent).
     if (rel_res_ratio > 0.0f && loc_res_ratio > 0.0f) {
         const bool strong_res_to_8 =
-            (rel_res_ratio >= 1.42f && loc_res_ratio >= 1.30f) ||
+            (rel_res_ratio >= 1.35f && loc_res_ratio >= 1.20f) ||
             (current_dt == KVDType::Q8_INT6 &&
              ((rel_res_ratio >= 0.85f && loc_res_ratio >= 0.98f && layer_frac <= 0.22f) ||
-              (loc_res_ratio >= 1.42f && rel_res_ratio >= 0.30f)));
+              (loc_res_ratio >= 1.22f && rel_res_ratio >= 0.22f)));
         const bool mod_res_to_6 =
             (rel_res_ratio >= 1.22f && loc_res_ratio >= 1.10f) ||
             (loc_res_ratio >= 1.24f && rel_res_ratio >= 0.18f);
@@ -942,16 +941,23 @@ inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
             if (current_dt == KVDType::Q8_INT4 && allow_promote_qs5) return KVDType::Q8_INT5;
         }
         // Gentle 1-notch demotion on low residual injection (never in readout zone frac >= 0.88):
-        //   qs6 -> qs5 for low-injection layers (3.5x-4x lower KL than jumping to qs4);
-        //   qs5 -> qs4 ONLY for genuinely near-silent / closed-gate layers (relR < 0.14 && locR < 0.55).
+        //   qs8 -> qs6 for low-injection unprotected interior layers (frees KV headroom with tiny KL cost);
+        //   qs6 -> qs5 ONLY when budget does not allow qs8 promotion OR layer is genuinely near-silent;
+        //   qs5 -> qs4 ONLY for genuinely near-silent closed-gate layers (relR < 0.12 && locR < 0.50).
         if (layer_frac < 0.88f && rel_err_int4 > 0.0f) {
-            if (current_dt == KVDType::Q8_INT6 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
-                rel_res_ratio < 0.22f && loc_res_ratio < 0.72f &&
+            if (current_dt == KVDType::Q8_INT8 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
+                rel_res_ratio < 0.24f && loc_res_ratio < 0.78f &&
                 rel_err_int4 < 0.066f && max_head_rel_err_int4 < 0.086f) {
+                return KVDType::Q8_INT6;
+            }
+            if (current_dt == KVDType::Q8_INT6 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
+                ((!allow_promote_qs8 && rel_res_ratio < 0.22f && loc_res_ratio < 0.72f) ||
+                 (rel_res_ratio < 0.12f && loc_res_ratio < 0.50f)) &&
+                rel_err_int4 < 0.064f && max_head_rel_err_int4 < 0.082f) {
                 return KVDType::Q8_INT5;
             }
             if (current_dt == KVDType::Q8_INT5 && min_dt == KVDType::Q8_INT4 &&
-                rel_res_ratio < 0.14f && loc_res_ratio < 0.55f &&
+                rel_res_ratio < 0.12f && loc_res_ratio < 0.50f &&
                 rel_err_int4 < 0.060f && max_head_rel_err_int4 < 0.075f) {
                 return KVDType::Q8_INT4;
             }
@@ -960,17 +966,18 @@ inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
 
     // 3. Ultra-smooth Gaussian post-RHT live V data on an unprotected layer: step down one notch.
     if (rel_err_int4 > 0.0f) {
+        if (current_dt == KVDType::Q8_INT8 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
+            rel_err_int4 < 0.053f && max_head_rel_err_int4 < 0.066f && max_chan_err_int4 < 0.30f) {
+            return KVDType::Q8_INT6;
+        }
         if (current_dt == KVDType::Q8_INT6 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
-            rel_err_int4 < 0.056f && max_head_rel_err_int4 < 0.070f && max_chan_err_int4 < 0.34f) {
+            !allow_promote_qs8 &&
+            rel_err_int4 < 0.054f && max_head_rel_err_int4 < 0.068f && max_chan_err_int4 < 0.32f) {
             return KVDType::Q8_INT5;
         }
         if (current_dt == KVDType::Q8_INT5 && min_dt == KVDType::Q8_INT4 &&
             rel_err_int4 < 0.050f && max_head_rel_err_int4 < 0.062f && max_chan_err_int4 < 0.28f) {
             return KVDType::Q8_INT4;
-        }
-        if (current_dt == KVDType::Q8_INT8 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
-            rel_err_int4 < 0.053f && max_head_rel_err_int4 < 0.066f && max_chan_err_int4 < 0.30f) {
-            return KVDType::Q8_INT6;
         }
     }
     return current_dt;

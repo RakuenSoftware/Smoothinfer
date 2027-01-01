@@ -241,16 +241,19 @@ void test_tier_parsing_and_policy() {
                 dense32[l].bytes_qs4   = 3200u * 1024u;
             }
             const auto plan_ample = qs_plan_auto_layer_kv_dtypes(dense32, 4096u * MiB, 4096u);
-            CHECK(plan_ample.n_qs8 > 0u && plan_ample.n_qs6 > 0u && plan_ample.n_qs5 > 0u && plan_ample.n_qs4 == 0u,
-                  "per-layer QS-Auto assigns convex qs8/qs6/qs5 mix under ample VRAM without plunging to qs4");
+            CHECK(plan_ample.n_qs8 > 0u && plan_ample.n_qs6 > 0u && plan_ample.n_qs5 == 0u && plan_ample.n_qs4 == 0u,
+                  "per-layer QS-Auto allocates across {qs8, qs6} under ample VRAM so every layer beats or matches qs6");
             CHECK(plan_ample.layer_dtypes[0] == KVDType::Q8_INT8 && plan_ample.layer_dtypes[31] == KVDType::Q8_INT8,
                   "boundary sink/readout layers get qs8");
             CHECK(plan_ample.layer_dtypes[14] == KVDType::Q8_INT8,
                   "high-outlier/high-gain interior layer gets promoted to qs8 purely from weight sensitivity");
-            CHECK(plan_ample.layer_dtypes[24] == KVDType::Q8_INT5,
-                  "smooth low-sensitivity deep layer steps down one notch to qs5 under ample VRAM");
-            CHECK(plan_ample.layer_dtypes[28] == KVDType::Q8_INT6 && plan_ample.layer_dtypes[29] == KVDType::Q8_INT6,
-                  "readout-zone layers (frac >= 0.88) enforce static min_dt=qs6 floor");
+            CHECK(plan_ample.layer_dtypes[24] == KVDType::Q8_INT6,
+                  "smooth low-sensitivity deep layer uses qs6 under ample VRAM");
+            CHECK(plan_ample.layer_dtypes[28] == KVDType::Q8_INT8 && plan_ample.layer_dtypes[29] == KVDType::Q8_INT8,
+                  "readout-zone layers (frac >= 0.88) stay protected at qs8 under ample VRAM");
+            const auto plan_mod = qs_plan_auto_layer_kv_dtypes(dense32, 114u * MiB, 4096u);
+            CHECK(plan_mod.budget_capped && plan_mod.total_bytes <= 114u * MiB && plan_mod.n_qs5 > 0u && plan_mod.n_qs4 == 0u,
+                  "moderate budget cap water-fills lowest-sensitivity layers into qs5 without touching qs4");
             const auto plan_tight = qs_plan_auto_layer_kv_dtypes(dense32, 108u * MiB, 4096u);
             CHECK(plan_tight.budget_capped && plan_tight.total_bytes <= 108u * MiB && plan_tight.n_qs4 > 0u,
                   "per-layer QS-Auto steps down qs8->qs6->qs5->qs4 under tight memory budget cap");
@@ -276,7 +279,7 @@ void test_tier_parsing_and_policy() {
             const auto plan_swa = qs_plan_auto_layer_kv_dtypes(swa16, 4096u * MiB, 16384u);
             CHECK(plan_swa.layer_dtypes[7] == KVDType::Q8_INT8 && plan_swa.layer_dtypes[11] == KVDType::Q8_INT8,
                   "SWA global layers receive qs8");
-            CHECK(plan_swa.n_qs5 > 0u, "SWA local smooth layers use qs5 under ample budget");
+            CHECK(plan_swa.n_qs6 > 0u && plan_swa.n_qs5 == 0u, "SWA local smooth layers use qs6 under ample budget");
 
             CHECK(plan_ample.layer_dtypes[30] == KVDType::Q8_INT6 || plan_ample.layer_dtypes[30] == KVDType::Q8_INT8,
                   "penultimate readout layer avoids deep-layer penalty");
@@ -294,8 +297,10 @@ void test_tier_parsing_and_policy() {
                   "live V moderate post-RHT sensitivity promotes qs5 -> qs6");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT5, KVDType::Q8_INT4, 0.058f, 0.068f, 0.31f, true, true) == KVDType::Q8_INT5,
                   "normal post-RHT Gaussian V stays on qs5 without false promotion");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.050f, 0.064f, 0.28f, true, true) == KVDType::Q8_INT5,
-                  "live V ultra-smooth non-protected layer steps down one notch qs6 -> qs5");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.050f, 0.064f, 0.28f, true, false) == KVDType::Q8_INT5,
+                  "live V ultra-smooth non-protected layer steps down qs6 -> qs5 under tight budget");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.050f, 0.064f, 0.28f, true, true) == KVDType::Q8_INT6,
+                  "live V keeps smooth qs6 layer on qs6 when ample budget permits (no unnecessary qs5 drop)");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT5, KVDType::Q8_INT4, 0.046f, 0.058f, 0.24f, true, true) == KVDType::Q8_INT4,
                   "live V exceptionally smooth qs5 layer steps down qs5 -> qs4");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT8, KVDType::Q8_INT4, 0.050f, 0.062f, 0.26f, true, true) == KVDType::Q8_INT6,
@@ -311,11 +316,13 @@ void test_tier_parsing_and_policy() {
                   "live moderate residual-injection spike promotes qs5 -> qs6 (e.g. Qwen3-1.7B L17)");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.062f, 0.070f, 0.28f, true, true, 0.37f, 1.52f, 0.47f) == KVDType::Q8_INT8,
                   "live mid-model local residual spike promotes qs6 -> qs8 (e.g. Muse-30B L24)");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.061f, 0.066f, 0.26f, true, true, 0.19f, 0.65f, 0.65f) == KVDType::Q8_INT5,
-                  "live low residual-injection unprotected layer demotes one notch qs6 -> qs5");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT5, KVDType::Q8_INT4, 0.056f, 0.066f, 0.26f, true, true, 0.10f, 0.48f, 0.65f) == KVDType::Q8_INT4,
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT8, KVDType::Q8_INT4, 0.061f, 0.066f, 0.26f, true, true, 0.19f, 0.65f, 0.65f) == KVDType::Q8_INT6,
+                  "live low residual-injection unprotected qs8 layer steps down one notch qs8 -> qs6");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.061f, 0.066f, 0.26f, true, false, 0.19f, 0.65f, 0.65f) == KVDType::Q8_INT5,
+                  "live low residual-injection unprotected qs6 layer steps down qs6 -> qs5 when budget-tight");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT5, KVDType::Q8_INT4, 0.056f, 0.066f, 0.26f, true, true, 0.10f, 0.45f, 0.65f) == KVDType::Q8_INT4,
                   "live near-silent closed-gate qs5 layer demotes qs5 -> qs4");
-            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT6, 0.061f, 0.066f, 0.26f, true, true, 0.19f, 0.65f, 0.65f) == KVDType::Q8_INT6,
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT6, 0.061f, 0.066f, 0.26f, true, false, 0.19f, 0.65f, 0.65f) == KVDType::Q8_INT6,
                   "live low residual-injection never demotes protected qs6 floor");
         }
 }
