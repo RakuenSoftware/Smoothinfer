@@ -226,6 +226,64 @@ void test_tier_parsing_and_policy() {
             CHECK(qs_select_auto_kv_dtype(2448 * MiB, 2268 * MiB, 1980 * MiB, 7200 * MiB, 32768u, &reason, low_bw) == KVDType::Q8_INT4 &&
                   std::string_view(reason) == "low_bw_long_ctx_qs4", "auto low_bw 32K -> qs4");
         }
+        // Pass 13: Data-sensitivity-driven per-layer QS-Auto (qs4/qs6/qs8 mix by data sensitivity, not flat memory cutoff)
+        {
+            std::vector<QsLayerAutoInput> dense32(32u);
+            for (uint32_t l = 0u; l < 32u; ++l) {
+                dense32[l].layer_idx   = l;
+                dense32[l].active      = true;
+                dense32[l].is_boundary = (l == 0u || l == 31u);
+                dense32[l].wv_crest    = (l == 14u) ? 9.0f : 4.5f;
+                dense32[l].wv_rms      = 0.04f;
+                dense32[l].wo_rms      = (l == 14u) ? 0.08f : 0.04f;
+                dense32[l].bytes_qs8   = 4u * MiB;
+                dense32[l].bytes_qs6   = 3700u * 1024u;
+                dense32[l].bytes_qs4   = 3200u * 1024u;
+            }
+            const auto plan_ample = qs_plan_auto_layer_kv_dtypes(dense32, 4096u * MiB, 4096u);
+            CHECK(plan_ample.n_qs8 > 0u && plan_ample.n_qs6 > 0u && plan_ample.n_qs4 > 0u,
+                  "per-layer QS-Auto assigns mixed qs8/qs6/qs4 by data sensitivity even with ample VRAM");
+            CHECK(plan_ample.layer_dtypes[0] == KVDType::Q8_INT8 && plan_ample.layer_dtypes[31] == KVDType::Q8_INT8,
+                  "boundary sink/readout layers get qs8");
+            CHECK(plan_ample.layer_dtypes[14] == KVDType::Q8_INT8,
+                  "high-outlier/high-gain interior layer gets promoted to qs8 purely from weight sensitivity");
+            CHECK(plan_ample.layer_dtypes[24] == KVDType::Q8_INT4,
+                  "smooth low-sensitivity deep layer gets qs4");
+            const auto plan_tight = qs_plan_auto_layer_kv_dtypes(dense32, 108u * MiB, 4096u);
+            CHECK(plan_tight.budget_capped && plan_tight.total_bytes <= 108u * MiB,
+                  "per-layer QS-Auto respects tight memory budget cap");
+            CHECK(plan_tight.layer_dtypes[0] == KVDType::Q8_INT8 || plan_tight.layer_dtypes[0] == KVDType::Q8_INT6,
+                  "boundary layer retains higher precision under budget cap");
+
+            std::vector<QsLayerAutoInput> swa16(16u);
+            for (uint32_t l = 0u; l < 16u; ++l) {
+                const bool is_glob = (l == 3u || l == 7u || l == 11u || l == 15u);
+                swa16[l].layer_idx        = l;
+                swa16[l].active           = true;
+                swa16[l].is_boundary      = (l == 0u || l == 15u);
+                swa16[l].is_global_in_swa = is_glob;
+                swa16[l].is_swa_local     = !is_glob;
+                swa16[l].wv_crest         = 4.0f;
+                swa16[l].wv_rms           = 0.04f;
+                swa16[l].wo_rms           = 0.04f;
+                swa16[l].bytes_qs8        = 4u * MiB;
+                swa16[l].bytes_qs6        = 3700u * 1024u;
+                swa16[l].bytes_qs4        = 3200u * 1024u;
+            }
+            const auto plan_swa = qs_plan_auto_layer_kv_dtypes(swa16, 4096u * MiB, 16384u);
+            CHECK(plan_swa.layer_dtypes[7] == KVDType::Q8_INT8 && plan_swa.layer_dtypes[11] == KVDType::Q8_INT8,
+                  "SWA global layers receive qs8");
+            CHECK(plan_swa.n_qs4 > 0u, "SWA local smooth layers use qs4");
+
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.090f, 0.130f, 2.80f, true) == KVDType::Q8_INT8,
+                  "live V spike promotes qs4 -> qs8");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT4, KVDType::Q8_INT4, 0.072f, 0.095f, 2.45f, true) == KVDType::Q8_INT6,
+                  "live V moderate sensitivity promotes qs4 -> qs6");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT6, KVDType::Q8_INT4, 0.050f, 0.065f, 2.00f, true) == KVDType::Q8_INT4,
+                  "live V ultra-smooth non-protected layer demotes qs6 -> qs4");
+            CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::F16, KVDType::Q8_INT4, 0.150f, 0.200f, 3.50f, true) == KVDType::F16,
+                  "live V probe never overrides non-QS reference cache (F16)");
+        }
 }
 
 void test_level_resolution_and_env_override() {

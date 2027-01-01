@@ -320,8 +320,7 @@ StatusOr<std::vector<int32_t>> Gemma4AssistantDrafter::draft_tokens(
     const uint32_t FF = cfg_.intermediate_size;
     const uint32_t nh = cfg_.num_heads;
     const uint32_t V = cfg_.vocab_size;
-    const KVDType kv_dt = trunk_kv.kv_dtype();
-    Stream& bs = body_dev_.default_stream();
+        Stream& bs = body_dev_.default_stream();
     Stream& ls = lm_dev_.default_stream();
 
     std::vector<int32_t> proposed;
@@ -403,7 +402,7 @@ StatusOr<std::vector<int32_t>> Gemma4AssistantDrafter::draft_tokens(
                 .causal = true,
                 .sliding_window = L.sliding_window,
                 .logit_softcap = 0.0f,
-                .kv_dtype = kv_dt,
+                .kv_dtype = trunk_kv.layer_kv_dtype(L.trunk_layer),
             };
             const Buffer& kc = trunk_kv.k_buffer(L.trunk_layer);
             const Buffer& vc = trunk_kv.v_buffer(L.trunk_layer);

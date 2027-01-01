@@ -344,6 +344,8 @@ StatusOr<KldEvalReport> evaluate_model_kv_kld(TransformerModel& model,
         if (prefix_len > tokens.size() - 2) prefix_len = tokens.size() - 2;
     }
 
+    const auto orig_layer_dtypes = model.kv_cache().layer_kv_dtypes();
+    const bool orig_hetero = model.kv_cache().is_heterogeneous();
     // Pass 1: Reference KV dtype on the exact loaded model weights
     if (Status st = model.reinit_kv_cache(ref_kv_dtype); !st) return st;
     if (opts.mode == KldEvalOptions::Mode::PrefillBatch ||
@@ -371,7 +373,11 @@ StatusOr<KldEvalReport> evaluate_model_kv_kld(TransformerModel& model,
     }
 
     // Pass 2: Candidate KV dtype on the exact same loaded model weights
-    if (Status st = model.reinit_kv_cache(cand_kv_dtype); !st) return st;
+    if (orig_hetero && model.qs_policy().tier == QsTier::Auto) {
+        if (Status st = model.reinit_kv_cache(cand_kv_dtype, orig_layer_dtypes); !st) return st;
+    } else {
+        if (Status st = model.reinit_kv_cache(cand_kv_dtype); !st) return st;
+    }
     if (opts.mode == KldEvalOptions::Mode::PrefillBatch ||
         opts.mode == KldEvalOptions::Mode::Both) {
         model.reset_kv();

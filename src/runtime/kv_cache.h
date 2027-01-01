@@ -27,12 +27,30 @@ public:
     PagedKVCache& operator=(const PagedKVCache&) = delete;
 
     Status init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len,
-                KVDType kv_dtype = KVDType::F32);
+                KVDType kv_dtype = KVDType::F32,
+                const std::vector<KVDType>& layer_kv_dtypes = {});
 
     void reset() noexcept;
     void truncate(uint32_t new_len) noexcept;
 
     KVDType kv_dtype() const noexcept { return kv_dtype_; }
+    KVDType layer_kv_dtype(uint32_t layer) const noexcept {
+        const uint32_t pl = phys_layer(layer);
+        return (pl < layers_.size() && !layers_[pl].shards.empty()) ? layers_[pl].kv_dtype : kv_dtype_;
+    }
+    std::vector<KVDType> layer_kv_dtypes() const {
+        std::vector<KVDType> out(layers_.size(), kv_dtype_);
+        for (std::size_t i = 0u; i < layers_.size(); ++i) out[i] = layers_[i].kv_dtype;
+        return out;
+    }
+    bool is_heterogeneous() const noexcept {
+        for (const auto& l : layers_) {
+            if (!l.shards.empty() && l.kv_dtype != kv_dtype_) return true;
+        }
+        return false;
+    }
+    // Reallocates a single active layer's KV pools to new_kv_dtype on a fresh cache (current_len_ == 0).
+    Status reallocate_layer(uint32_t layer, KVDType new_kv_dtype);
     uint32_t kv_layout_version() const noexcept { return kv_layout_version_; }
     KVBinaryLayoutDescriptor layout_descriptor() const noexcept {
         return kv_make_layout_descriptor(kv_dtype_, head_dim_, num_layers(), n_kv_heads_, current_len_);
@@ -104,6 +122,7 @@ private:
     };
     struct LayerKV {
         uint32_t head_dim = 0;
+        KVDType kv_dtype = KVDType::F32;
         std::vector<ShardKV> shards;
     };
 
