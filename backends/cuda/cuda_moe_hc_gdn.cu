@@ -372,18 +372,23 @@ Status CudaDevice::hc_read_fused_batched_fallback(Stream& s, Buffer& h,
                                                   const Buffer& w_up, Buffer& x_out, Buffer& inj_out,
                                                   const HcParams& p, uint32_t hn, uint32_t out_cols) {
     auto align256 = [](std::size_t x) { return (x + 255u) & ~std::size_t{255u}; };
+    // Unblocked pre-quantized INT8 MMA Down for ALL M >= 13 (eliminates extra f32->q8_1 launch + view_n re-read!)
     const bool use_preq_int8 = (p.down_inj_dtype == DType::Q8_0 && has_int8_mma_ &&
-                                p.tokens >= 13u && p.tokens < 64u && (hn & 63u) == 0u);
+                                p.tokens >= 13u && (hn & 63u) == 0u);
+    // Fused INT8 Tensor Core Up + Sigmoid-Mix (eliminates [M, H*HC] view_gate allocation, write/read & op_hc_mix!)
+    const bool use_fused_up_mix_i8 = (p.up_dtype == DType::Q8_0 && has_int8_mma_ &&
+                                      p.tokens >= 13u && p.low_rank > 0u && p.low_rank <= 256u &&
+                                      (p.low_rank & 31u) == 0u && (p.hidden_dim & 31u) == 0u);
     const std::size_t n_bytes  = align256(static_cast<std::size_t>(p.tokens) * hn * sizeof(float));
     const std::size_t li_bytes = align256(static_cast<std::size_t>(p.tokens) * out_cols * sizeof(float));
     const std::size_t lo_bytes = align256(static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float));
-    const std::size_t total_arena = n_bytes * 2u + li_bytes + lo_bytes;
+    const std::size_t gate_bytes = use_fused_up_mix_i8 ? 0u : n_bytes;
+    const std::size_t total_arena = n_bytes + gate_bytes + li_bytes + lo_bytes;
     if (Status st = ensure_dev_buf(phase_arena_, total_arena, 0u, nullptr, true); !st) return st;
     auto* abase = static_cast<uint8_t*>(phase_arena_->native_handle());
     CudaBuffer view_n(*this, dev_id_, abase, n_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
-    CudaBuffer view_gate(*this, dev_id_, abase + n_bytes, n_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
-    CudaBuffer view_li(*this, dev_id_, abase + 2u * n_bytes, li_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
-    CudaBuffer view_lo(*this, dev_id_, abase + 2u * n_bytes + li_bytes, lo_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
+    CudaBuffer view_li(*this, dev_id_, abase + n_bytes + gate_bytes, li_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
+    CudaBuffer view_lo(*this, dev_id_, abase + n_bytes + gate_bytes + li_bytes, lo_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
 
     RadGgmlQ8_1* n_q8 = nullptr;
     if (use_preq_int8) {
@@ -419,6 +424,24 @@ Status CudaDevice::hc_read_fused_batched_fallback(Stream& s, Buffer& h,
 
     st = op_hc_split_gate(s, view_li, view_lo, &inj_out, p);
     if (!st) return st;
+
+    if (use_fused_up_mix_i8) {
+        const uint32_t lo_slabs = p.tokens * (p.low_rank >> 5u);
+        const std::size_t lo_q8_b = static_cast<std::size_t>(lo_slabs) * sizeof(RadGgmlQ8_1);
+        if (Status qs = ensure_dev_buf(q8_act_, lo_q8_b); !qs) return qs;
+        auto* lo_q8 = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+        launch_quantize_q8_1(static_cast<const float*>(view_lo.native_handle()), lo_q8, lo_slabs);
+        const std::size_t up_rb = dtype_nbytes(DType::Q8_0, p.low_rank);
+        const dim3 grd((p.hidden_dim + 63u) / 64u, (p.tokens + 63u) / 64u, 1u);
+        si::gpu::k_hc_up_mix_q8_0_int8_mma<<<grd, 256u, 0, stream_->handle()>>>(
+            lo_q8, static_cast<const float*>(view_n.native_handle()),
+            static_cast<const uint8_t*>(w_up.native_handle()),
+            static_cast<float*>(x_out.native_handle()),
+            p.tokens, p.hidden_dim, p.hc_count, p.low_rank, up_rb);
+        return check_launch();
+    }
+
+    CudaBuffer view_gate(*this, dev_id_, abase + n_bytes, n_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
     st = op_gemm(s, view_lo, w_up, view_gate,
                  {.M = p.tokens, .N = hn, .K = p.low_rank, .trans_b = true, .b_dtype = p.up_dtype});
     if (!st) return st;

@@ -994,9 +994,9 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             } else {
                 const_blk = false;
                 float z_inits[3] = float[3](0.0, mid, x_mean);
-                for (uint cand = sub; cand < 15u; cand += tpb) {
-                    uint zi = cand / 5u;
-                    int  dd = int(cand - zi * 5u) - 2;
+                for (uint cand = sub; cand < 12u; cand += tpb) {
+                    uint zi = cand >> 2u;
+                    int  dd = int(cand & 3u) - 1;
                     uint zc0 = (zi == 0u) ? 0u : f32_to_fp8_e4m3_signed(z_inits[zi] * inv_7g);
                     float zf0 = (zi == 0u) ? 0.0 : (g * 7.0 * fp8_e4m3_signed_to_f32(zc0));
                     float bmax = 0.0;
@@ -1442,9 +1442,19 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
                     if (qq > 0.0 && xq > 0.0) {
                         uint ls_h = pack_f16_rne(vec2(xq / qq, 0.0)) & 0xFFFFu;
                         float sc_ls = unpackHalf2x16(ls_h).x;
-                        if (sc_ls > 0.0 && ls_h != sc_h) {
-                            float ds = sc_ls - sc0;
-                            if (ds * (ds * qq + 2.0 * (sc0 * qq - xq)) < 0.0) sc_h = ls_h;
+                        if (sc_ls > 0.0 && ls_h != sc_h && bam <= 127.5 * sc_ls) {
+                            float inv_ls = 1.0 / sc_ls;
+                            float err0 = 0.0, err1 = 0.0;
+                            for (uint d = d0; d < d1; ++d) {
+                                float xv = s_vec[d];
+                                float q0 = float(clamp(int(roundEven(xv * inv0)), -127, 127));
+                                float q1 = float(clamp(int(roundEven(xv * inv_ls)), -127, 127));
+                                float e0 = xv - sc0 * q0;
+                                float e1 = xv - sc_ls * q1;
+                                err0 = fma(e0, e0, err0);
+                                err1 = fma(e1, e1, err1);
+                            }
+                            if (err1 < err0) sc_h = ls_h;
                         }
                     }
                 }

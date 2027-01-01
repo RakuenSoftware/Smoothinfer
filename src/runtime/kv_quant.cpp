@@ -292,7 +292,7 @@ void kv_encode_int4_1p_block16_avx2(const float* sp16, float g, float inv_g, flo
                                                     _mm256_andnot_ps(v_abs_mask, dx1)));
         if (!(bmax > 0.0f)) continue;
         const int base = static_cast<int>(f32_to_fp8_e4m3_pos((bmax * inv_g) * (1.0f / 7.0f)));
-        for (int dd = -2; dd <= 2; ++dd) {
+        for (int dd = -1; dd <= 2; ++dd) {
             const uint8_t ci = static_cast<uint8_t>(std::clamp(base + dd, 1, 0x7E));
             const float sc = g * fp8_e4m3_pos_to_f32(ci);
             const __m256 vsc  = _mm256_set1_ps(sc);
@@ -709,11 +709,18 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                 if (qq > 0.0f && xq > 0.0f) {
                     const uint16_t ls_h = f32_to_f16(xq / qq);
                     const float sc_ls = f16_to_f32(ls_h);
-                    if (sc_ls > 0.0f && ls_h != sc_h) {
-                        const float ds = sc_ls - sc0;
-                        if (ds * (ds * qq + 2.0f * (sc0 * qq - xq)) < 0.0f) {
+                    if (sc_ls > 0.0f && ls_h != sc_h && amax <= 127.5f * sc_ls) {
+                        float err0 = 0.0f, err1 = 0.0f;
+                        const float inv_ls = 1.0f / sc_ls;
+                        for (uint32_t d = d0; d < d1; ++d) {
+                            const float e0 = sp[d] - sc0 * static_cast<float>(q_p[d]);
+                            const int q1 = std::clamp(static_cast<int>(std::lrintf(sp[d] * inv_ls)), -127, 127);
+                            const float e1 = sp[d] - sc_ls * static_cast<float>(q1);
+                            err0 += e0 * e0;
+                            err1 += e1 * e1;
+                        }
+                        if (err1 < err0) {
                             sc_h = ls_h;
-                            const float inv_ls = 1.0f / sc_ls;
                             for (uint32_t d = d0; d < d1; ++d) {
                                 q_p[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(sp[d] * inv_ls)), -127, 127));
                             }
@@ -789,7 +796,7 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                     for (uint32_t d = d0; d < d1; ++d) bmax = std::max(bmax, std::fabs(sp[d] - zf0));
                     if (!(bmax > 0.0f)) continue;
                     const int base = static_cast<int>(f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.0f));
-                    for (int dd = -2; dd <= 2; ++dd) {
+                    for (int dd = -1; dd <= 2; ++dd) {
                         const uint8_t ci = static_cast<uint8_t>(std::clamp(base + dd, 1, 0x7E));
                         const float sc = g * fp8_e4m3_pos_to_f32(ci);
                         const float inv = 1.0f / sc;

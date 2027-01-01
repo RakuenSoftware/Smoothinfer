@@ -902,6 +902,182 @@ k_hc_down_inj_split_q8_0_mb(const RadGgmlQ8_1* __restrict__ N_q8,
 }
 
 // Multi-token (2 <= MB <= 12) Fused HC up + sigmoid*N mix (hc=4, lr=256, 1x weight read, 0 hc_gate DRAM!).
+// Fused INT8 Tensor Core HC Up + Sigmoid-Mix for prefill (M >= 13, Q8_0 W_up, low_rank <= 256):
+// Eliminates [M, H*HC] view_gate VRAM allocation (30-173 MB) + full DRAM write/read + op_hc_mix launch!
+// Loads 64xlow_rank LoQ8 ONCE into smem and reuses across all hc_count streams with exact Q8_0 x Q8_1 MMA!
+__global__ void __launch_bounds__(256)
+k_hc_up_mix_q8_0_int8_mma(const RadGgmlQ8_1* __restrict__ LoQ8,
+                          const float* __restrict__ N_in,
+                          const uint8_t* __restrict__ W_up,
+                          float* __restrict__ X_out,
+                          uint32_t tokens, uint32_t H, uint32_t hc_count,
+                          uint32_t low_rank, std::size_t up_rb) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    if (n0 >= H || m0 >= tokens) return;
+
+    const uint32_t cnt   = (tokens - m0 < 64u) ? (tokens - m0) : 64u;
+    const uint32_t m_lim = (cnt + 15u) >> 4u;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t nbase = warp * 8u;
+    const uint32_t grp   = lane >> 2u;
+    const uint32_t tig   = lane & 3u;
+    const uint32_t r_ld  = tid >> 2u;   // 0..63
+    const uint32_t u_ld  = tid & 3u;    // 0..3
+    const uint32_t n_u   = low_rank >> 5u;
+    const uint32_t n_kt  = (n_u + 3u) >> 2u;
+    const uint32_t hn    = hc_count * H;
+
+    union alignas(16) SmemHcUpMix {
+        struct {
+            int32_t sA[64][65];
+            float   sDa[64][8];
+            int32_t sB[64][33];
+            float   sDb[64][4];
+        } ab;
+        float sOut[64][65];
+    };
+    __shared__ SmemHcUpMix smem;
+
+    // 1. Load entire 64 x low_rank LoQ8 tile into smem ONCE (reused across all hc_count streams!)
+    for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+        const uint32_t u_abs = (kt << 2u) + u_ld;
+        const uint32_t col8  = u_abs << 3u;
+        if (u_abs < n_u) {
+            if (r_ld < cnt) {
+                const RadGgmlQ8_1& aq = LoQ8[static_cast<std::size_t>(m0 + r_ld) * n_u + u_abs];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[r_ld][col8 + j] = aq.q[j];
+                smem.ab.sDa[r_ld][u_abs] = aq.d;
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sA[r_ld][col8 + j] = 0;
+                smem.ab.sDa[r_ld][u_abs] = 0.0f;
+            }
+        }
+    }
+
+    float x_acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                         {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    const uint32_t col0 = n0 + nbase + tig * 2u;
+
+    // 2. Loop over HC streams: compute Gate tile via INT8 MMA & fuse sigmoid(Gate)*N_in in registers!
+    for (uint32_t c = 0u; c < hc_count; ++c) {
+        float g_acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                             {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        const uint32_t gn_ld = n0 + r_ld;
+        const uint8_t* w_row = (gn_ld < H)
+            ? (W_up + static_cast<std::size_t>(c * H + gn_ld) * up_rb)
+            : nullptr;
+
+        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+            const uint32_t u_abs = (kt << 2u) + u_ld;
+            const uint32_t col8  = u_ld << 3u;
+            if (w_row && u_abs < n_u) {
+                RadGgmlW32Q8 w;
+                rad_ggml_unpack_w32_q8<RAD_GG_Q8_0>(w_row, static_cast<int>(u_abs), &w);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sB[r_ld][col8 + j] = w.q[j];
+                smem.ab.sDb[r_ld][u_ld] = w.d0;
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) smem.ab.sB[r_ld][col8 + j] = 0;
+                smem.ab.sDb[r_ld][u_ld] = 0.0f;
+            }
+            __syncthreads();
+
+            const uint32_t kb_lim = (n_u - (kt << 2u) < 4u) ? (n_u - (kt << 2u)) : 4u;
+            for (uint32_t kb = 0u; kb < kb_lim; ++kb) {
+                const uint32_t kbase_b = kb << 3u;
+                const uint32_t u_cur   = (kt << 2u) + kb;
+                const uint32_t kbase_a = u_cur << 3u;
+                const uint32_t b0 = static_cast<uint32_t>(smem.ab.sB[nbase + grp][kbase_b + tig]);
+                const uint32_t b1 = static_cast<uint32_t>(smem.ab.sB[nbase + grp][kbase_b + 4u + tig]);
+                const float db0 = smem.ab.sDb[nbase + tig * 2u + 0u][kb];
+                const float db1 = smem.ab.sDb[nbase + tig * 2u + 1u][kb];
+
+                for (uint32_t mt = 0u; mt < m_lim; ++mt) {
+                    const uint32_t r0 = mt * 16u + grp;
+                    const uint32_t r1 = r0 + 8u;
+                    const uint32_t a0 = static_cast<uint32_t>(smem.ab.sA[r0][kbase_a + tig]);
+                    const uint32_t a1 = static_cast<uint32_t>(smem.ab.sA[r1][kbase_a + tig]);
+                    const uint32_t a2 = static_cast<uint32_t>(smem.ab.sA[r0][kbase_a + 4u + tig]);
+                    const uint32_t a3 = static_cast<uint32_t>(smem.ab.sA[r1][kbase_a + 4u + tig]);
+                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                          "r"(b0), "r"(b1),
+                          "r"(0), "r"(0), "r"(0), "r"(0));
+                    const float da0 = smem.ab.sDa[r0][u_cur];
+                    const float da1 = smem.ab.sDa[r1][u_cur];
+                    g_acc[mt][0] = fmaf(static_cast<float>(d0), da0 * db0, g_acc[mt][0]);
+                    g_acc[mt][1] = fmaf(static_cast<float>(d1), da0 * db1, g_acc[mt][1]);
+                    g_acc[mt][2] = fmaf(static_cast<float>(d2), da1 * db0, g_acc[mt][2]);
+                    g_acc[mt][3] = fmaf(static_cast<float>(d3), da1 * db1, g_acc[mt][3]);
+                }
+            }
+            __syncthreads();
+        }
+
+        const std::size_t c_off = static_cast<std::size_t>(c) * H;
+        for (uint32_t mt = 0u; mt < m_lim; ++mt) {
+            const uint32_t r0  = mt * 16u + grp;
+            const uint32_t r1  = r0 + 8u;
+            const uint32_t gm0 = m0 + r0;
+            const uint32_t gm1 = m0 + r1;
+            if (gm0 < tokens && col0 < H) {
+                const std::size_t base0 = static_cast<std::size_t>(gm0) * hn + c_off + col0;
+                const float n00 = N_in[base0];
+                x_acc[mt][0] = fmaf(__frcp_rn(1.0f + __expf(-g_acc[mt][0])), n00, x_acc[mt][0]);
+                if (col0 + 1u < H) {
+                    const float n01 = N_in[base0 + 1u];
+                    x_acc[mt][1] = fmaf(__frcp_rn(1.0f + __expf(-g_acc[mt][1])), n01, x_acc[mt][1]);
+                }
+            }
+            if (gm1 < tokens && col0 < H) {
+                const std::size_t base1 = static_cast<std::size_t>(gm1) * hn + c_off + col0;
+                const float n10 = N_in[base1];
+                x_acc[mt][2] = fmaf(__frcp_rn(1.0f + __expf(-g_acc[mt][2])), n10, x_acc[mt][2]);
+                if (col0 + 1u < H) {
+                    const float n11 = N_in[base1 + 1u];
+                    x_acc[mt][3] = fmaf(__frcp_rn(1.0f + __expf(-g_acc[mt][3])), n11, x_acc[mt][3]);
+                }
+            }
+        }
+    }
+
+    const float inv_hc = 1.0f / static_cast<float>(hc_count);
+    const uint32_t c_loc = nbase + tig * 2u;
+    for (uint32_t mt = 0u; mt < m_lim; ++mt) {
+        const uint32_t r0 = mt * 16u + grp;
+        const uint32_t r1 = r0 + 8u;
+        smem.sOut[r0][c_loc + 0u] = x_acc[mt][0] * inv_hc;
+        smem.sOut[r0][c_loc + 1u] = x_acc[mt][1] * inv_hc;
+        smem.sOut[r1][c_loc + 0u] = x_acc[mt][2] * inv_hc;
+        smem.sOut[r1][c_loc + 1u] = x_acc[mt][3] * inv_hc;
+    }
+    __syncthreads();
+
+    const uint32_t total_out = cnt * 64u;
+    for (uint32_t idx = tid; idx < total_out; idx += 256u) {
+        const uint32_t t   = idx >> 6u;
+        const uint32_t col = idx & 63u;
+        if (n0 + col < H) {
+            X_out[static_cast<std::size_t>(m0 + t) * H + n0 + col] = smem.sOut[t][col];
+        }
+    }
+#else
+    (void)LoQ8; (void)N_in; (void)W_up; (void)X_out;
+    (void)tokens; (void)H; (void)hc_count; (void)low_rank; (void)up_rb;
+#endif
+}
+
 template <uint32_t MB>
 __global__ void __launch_bounds__(256)
 k_hc_up_mix_q8_0_mb_hc4_lr256(const float* __restrict__ Lo,

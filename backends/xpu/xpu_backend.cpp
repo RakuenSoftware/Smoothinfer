@@ -1166,7 +1166,7 @@ public:
                             for (uint32_t i = 0u; i < blen; ++i) bmax = sycl::fmax(bmax, sycl::fabs(buf[d0 + i] - zf0));
                             if (!(bmax > 0.0f)) continue;
                             const int base = static_cast<int>(xpu_f32_to_fp8_e4m3_pos((bmax * inv_g) / 7.0f));
-                            for (int dd = -2; dd <= 2; ++dd) {
+                            for (int dd = -1; dd <= 2; ++dd) {
                                 const int c_raw = base + dd;
                                 const uint32_t ci = static_cast<uint32_t>(c_raw < 1 ? 1 : (c_raw > 0x7E ? 0x7E : c_raw));
                                 const float sc = g * xpu_fp8_e4m3_pos_to_f32(ci);
@@ -1535,9 +1535,21 @@ public:
                             if (qq > 0.0f && xq > 0.0f) {
                                 const uint16_t ls_h = f32_to_f16_bits(xq / qq);
                                 const float sc_ls = f16_bits_to_f32(ls_h);
-                                if (sc_ls > 0.0f && ls_h != sc_h) {
-                                    const float ds = sc_ls - sc0;
-                                    if (ds * (ds * qq + 2.0f * (sc0 * qq - xq)) < 0.0f) sc_h = ls_h;
+                                if (sc_ls > 0.0f && ls_h != sc_h && bam <= 127.5f * sc_ls) {
+                                    const float inv_ls = 1.0f / sc_ls;
+                                    float err0 = 0.0f, err1 = 0.0f;
+                                    for (uint32_t d = d0; d < d1; ++d) {
+                                        const float xv = buf[d];
+                                        int32_t q0 = static_cast<int32_t>(sycl::rint(xv * inv0));
+                                        if (q0 < -127) q0 = -127; else if (q0 > 127) q0 = 127;
+                                        int32_t q1 = static_cast<int32_t>(sycl::rint(xv * inv_ls));
+                                        if (q1 < -127) q1 = -127; else if (q1 > 127) q1 = 127;
+                                        const float e0 = xv - sc0 * static_cast<float>(q0);
+                                        const float e1 = xv - sc_ls * static_cast<float>(q1);
+                                        err0 = sycl::fma(e0, e0, err0);
+                                        err1 = sycl::fma(e1, e1, err1);
+                                    }
+                                    if (err1 < err0) sc_h = ls_h;
                                 }
                             }
                         }
@@ -1990,12 +2002,25 @@ public:
                                     accum_q4_k(w0, acc0);
                                     if (ok1) accum_q4_k(w1, acc1);
                                 } else {
-                                    #pragma unroll
-                                    for (uint32_t m = 0u; m < kBM; ++m) {
-                                        const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
-                                        acc0[m] += rad_ggml_dot32_q8_1<T>(w0, static_cast<int>(u), xv);
-                                        if (ok1) acc1[m] += rad_ggml_dot32_q8_1<T>(w1, static_cast<int>(u), xv);
-                                    }
+                                    // Sequential single-column hoisted unpack: 8x fewer global loads & unpacks, ZERO Gen12 GRF spill!
+                                    auto accum_gen = [&](const uint8_t* wr, float* acc) {
+                                        RadGgmlW32Q8 uw;
+                                        rad_ggml_unpack_w32_q8<T>(wr, static_cast<int>(u), &uw);
+                                        #pragma unroll
+                                        for (uint32_t m = 0u; m < kBM; ++m) {
+                                            const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                            int32_t dp_lo = 0, dp_hi = 0;
+                                            #pragma unroll
+                                            for (int g = 0; g < 4; ++g) {
+                                                dp_lo = rad_ggml_sdot4(uw.q[g],     xv.q[g],     dp_lo);
+                                                dp_hi = rad_ggml_sdot4(uw.q[g + 4], xv.q[g + 4], dp_hi);
+                                            }
+                                            acc[m] += xv.d * (uw.d0 * static_cast<float>(dp_lo) + uw.d1 * static_cast<float>(dp_hi))
+                                                    + uw.m0 * xv.s0 + uw.m1 * xv.s1;
+                                        }
+                                    };
+                                    accum_gen(w0, acc0);
+                                    if (ok1) accum_gen(w1, acc1);
                                 }
                             }
                             if (u0 + kTileU < n_units) sycl::group_barrier(item.get_group());
@@ -2029,6 +2054,34 @@ public:
         constexpr uint32_t kWgX = 8u;
         constexpr uint32_t kBN  = 2u;
         const uint32_t gn_blks = (N + (kWgY * kBN) - 1u) / (kWgY * kBN);
+        if (M == 1u) {
+            q_.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(gn_blks * kWgY, kWgX), sycl::range<2>(kWgY, kWgX)),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(8)]] {
+                    const uint32_t ly = static_cast<uint32_t>(item.get_local_id(0));
+                    const uint32_t lx = static_cast<uint32_t>(item.get_local_id(1));
+                    const uint32_t col0 = (static_cast<uint32_t>(item.get_group(0)) * kWgY + ly) * kBN;
+                    if (col0 >= N) return;
+                    const bool ok1 = (col0 + 1u < N);
+                    const uint8_t* w0 = bp + static_cast<std::size_t>(col0) * rb;
+                    const uint8_t* w1 = ok1 ? (w0 + rb) : w0;
+                    float a0 = 0.0f, a1 = 0.0f;
+                    for (uint32_t u = lx; u < n_units; u += kWgX) {
+                        const RadGgmlQ8_1 xv = xq8[u];
+                        a0 += rad_ggml_dot32_q8_1<T>(w0, static_cast<int>(u), xv);
+                        if (ok1) a1 += rad_ggml_dot32_q8_1<T>(w1, static_cast<int>(u), xv);
+                    }
+                    auto sg = item.get_sub_group();
+                    const float s0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>{});
+                    const float s1 = ok1 ? sycl::reduce_over_group(sg, a1, sycl::plus<float>{}) : 0.0f;
+                    if (lx == 0u) {
+                        const std::size_t o0 = col_off + col0;
+                        cp[o0] = (beta == 0.0f) ? (alpha * s0) : (alpha * s0 + beta * cp[o0]);
+                        if (ok1) cp[o0 + 1u] = (beta == 0.0f) ? (alpha * s1) : (alpha * s1 + beta * cp[o0 + 1u]);
+                    }
+                });
+            return;
+        }
         q_.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(gn_blks * kWgY, kWgX), sycl::range<2>(kWgY, kWgX)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(8)]] {

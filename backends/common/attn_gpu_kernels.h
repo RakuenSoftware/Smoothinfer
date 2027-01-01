@@ -4814,9 +4814,9 @@ __device__ __forceinline__ void kv_int4_1p_cta_dev(
         } else {
             const float z_inits[3] = { 0.0f, mid, x_mean };
             #pragma unroll 1
-            for (uint32_t cand = sub; cand < 15u; cand += tpb) {
-                const uint32_t zi = cand / 5u;
-                const int      dd = static_cast<int>(cand - zi * 5u) - 2;
+            for (uint32_t cand = sub; cand < 12u; cand += tpb) {
+                const uint32_t zi = cand >> 2u;
+                const int      dd = static_cast<int>(cand & 3u) - 1;
                 const uint32_t zc0 = (zi == 0u) ? 0u : kv_f32_to_fp8_e4m3_signed(z_inits[zi] * inv_7g);
                 const float zf0 = (zi == 0u) ? 0.0f : (g * 7.0f * kv_fp8_e4m3_signed_to_f32(zc0));
                 float bmax = 0.0f;
@@ -5695,14 +5695,33 @@ qk_norm_rope_kv_store_body(float* __restrict__ Q,
                 qq += kv_rht_shfl_xor32(qq, static_cast<int>(mask));
                 xq += kv_rht_shfl_xor32(xq, static_cast<int>(mask));
             }
+            uint16_t ls_h = sc_h;
+            float sc_ls = 0.0f;
             if (b < n_blks && qq > 0.0f && xq > 0.0f) {
-                const uint16_t ls_h = kv_f32_to_f16(xq / qq);
-                const float sc_ls = kv_f16_to_f32(ls_h);
-                if (sc_ls > 0.0f && ls_h != sc_h) {
-                    const float ds = sc_ls - sc0;
-                    if (ds * (ds * qq + 2.0f * (sc0 * qq - xq)) < 0.0f) sc_h = ls_h;
+                ls_h = kv_f32_to_f16(xq / qq);
+                sc_ls = kv_f16_to_f32(ls_h);
+            }
+            const bool try_ls = (b < n_blks && sc_ls > 0.0f && ls_h != sc_h && bam <= 127.5f * sc_ls);
+            float err0 = 0.0f, err1 = 0.0f;
+            if (try_ls) {
+                const float inv_ls = 1.0f / sc_ls;
+                const uint32_t d0 = b << 5u;
+                const uint32_t d1 = min(d0 + 32u, head_dim);
+                for (uint32_t d = d0 + sub; d < d1; d += tpb) {
+                    const float xv = s_head[d];
+                    const float q0 = static_cast<float>(min(127, max(-127, __float2int_rn(xv * inv0))));
+                    const float q1 = static_cast<float>(min(127, max(-127, __float2int_rn(xv * inv_ls))));
+                    const float e0 = xv - sc0 * q0;
+                    const float e1 = xv - sc_ls * q1;
+                    err0 = fmaf(e0, e0, err0);
+                    err1 = fmaf(e1, e1, err1);
                 }
             }
+            for (uint32_t mask = tpb >> 1u; mask > 0u; mask >>= 1u) {
+                err0 += kv_rht_shfl_xor32(err0, static_cast<int>(mask));
+                err1 += kv_rht_shfl_xor32(err1, static_cast<int>(mask));
+            }
+            if (try_ls && err1 < err0) sc_h = ls_h;
         }
         if (b < n_blks && sub == 0u) s_f16[b] = sc_h;
         __syncthreads();
@@ -6021,9 +6040,19 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
                     if (qq > 0.0f && xq > 0.0f) {
                         const uint16_t ls_h = kv_f32_to_f16(xq / qq);
                         const float sc_ls = kv_f16_to_f32(ls_h);
-                        if (sc_ls > 0.0f && ls_h != sc_h) {
-                            const float ds = sc_ls - sc0;
-                            if (ds * (ds * qq + 2.0f * (sc0 * qq - xq)) < 0.0f) sc_h = ls_h;
+                        if (sc_ls > 0.0f && ls_h != sc_h && bam <= 127.5f * sc_ls) {
+                            const float inv_ls = 1.0f / sc_ls;
+                            float err0 = 0.0f, err1 = 0.0f;
+                            for (uint32_t d = d0; d < d1; ++d) {
+                                const float xv = s_vec[d];
+                                const float q0 = static_cast<float>(min(127, max(-127, __float2int_rn(xv * inv0))));
+                                const float q1 = static_cast<float>(min(127, max(-127, __float2int_rn(xv * inv_ls))));
+                                const float e0 = xv - sc0 * q0;
+                                const float e1 = xv - sc_ls * q1;
+                                err0 = fmaf(e0, e0, err0);
+                                err1 = fmaf(e1, e1, err1);
+                            }
+                            if (err1 < err0) sc_h = ls_h;
                         }
                     }
                 }
