@@ -1087,6 +1087,7 @@ struct ModelLoader {
             lin[l].gqa_fanout       = (lkvh > 0u) ? (cfg.num_heads / lkvh) : 1u;
             lin[l].bytes_qs8        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT8, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT8, lhd));
             lin[l].bytes_qs6        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT6, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT6, lhd));
+            lin[l].bytes_qs5        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT5, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT5, lhd));
             lin[l].bytes_qs4        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT4, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT4, lhd));
 
             const std::string g_pre  = "blk." + std::to_string(phys) + ".";
@@ -1127,12 +1128,13 @@ struct ModelLoader {
                             lin[l].is_boundary ? 1 : 0, lin[l].is_penultimate ? 1 : 0);
             }
         }
-        const uint32_t n_act = lplan.n_qs8 + lplan.n_qs6 + lplan.n_qs4;
+        const uint32_t n_act = lplan.n_qs8 + lplan.n_qs6 + lplan.n_qs5 + lplan.n_qs4;
         const double avg_b_hd = (n_act > 0u)
-            ? (static_cast<double>(lplan.n_qs8) * 272.0 + static_cast<double>(lplan.n_qs6) * 252.0 + static_cast<double>(lplan.n_qs4) * 220.0) / static_cast<double>(n_act)
+            ? (static_cast<double>(lplan.n_qs8) * 272.0 + static_cast<double>(lplan.n_qs6) * 252.0 +
+               static_cast<double>(lplan.n_qs5) * 236.0 + static_cast<double>(lplan.n_qs4) * 220.0) / static_cast<double>(n_act)
             : 252.0;
-        SI_LOG_INFO("qs_auto: sensitivity-driven per-layer plan [qs8=%u, qs6=%u, qs4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB, qs8=%.1f, qs6=%.1f, qs4=%.1f, kv_budget=%.1f MiB, w_sampled=%u/%u, swa=%d, hybrid=%d, capped=%d, mode=%s)",
-                    lplan.n_qs8, lplan.n_qs6, lplan.n_qs4, kv_dtype_name(lplan.representative), avg_b_hd,
+        SI_LOG_INFO("qs_auto: sensitivity-driven per-layer plan [qs8=%u, qs6=%u, qs5=%u, qs4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB, qs8=%.1f, qs6=%.1f, qs4=%.1f, kv_budget=%.1f MiB, w_sampled=%u/%u, swa=%d, hybrid=%d, capped=%d, mode=%s)",
+                    lplan.n_qs8, lplan.n_qs6, lplan.n_qs5, lplan.n_qs4, kv_dtype_name(lplan.representative), avg_b_hd,
                     static_cast<double>(lplan.total_bytes) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b8) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b6) / (1024.0 * 1024.0),
@@ -1180,7 +1182,7 @@ struct ModelLoader {
                 model->cfg_.layer_num_kv_heads(phys) == 0u || src_l != i) continue;
             model->qs_auto_last_active_slot_ = static_cast<uint32_t>(i);
             const KVDType mdt = (i < min_kv_dtypes.size()) ? min_kv_dtypes[i] : KVDType::Q8_INT4;
-            if (qs_layer_can_adapt_live(layer_kv_dtypes[i], mdt, true, true)) {
+            if (qs_layer_can_adapt_live(layer_kv_dtypes[i], mdt, true, true, true)) {
                 model->qs_auto_any_adaptable_ = true;
             }
         }

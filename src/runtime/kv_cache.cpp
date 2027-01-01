@@ -119,18 +119,21 @@ Status PagedKVCache::reallocate_layer(uint32_t layer, KVDType new_kv_dtype) {
 }
 
 void PagedKVCache::update_representative_kv_dtype() noexcept {
-    if (kv_dtype_ != KVDType::Q8_INT4 && kv_dtype_ != KVDType::Q8_INT6 && kv_dtype_ != KVDType::Q8_INT8) return;
-    uint32_t n8 = 0u, n6 = 0u, n4 = 0u;
+    if (kv_dtype_ != KVDType::Q8_INT4 && kv_dtype_ != KVDType::Q8_INT5 &&
+        kv_dtype_ != KVDType::Q8_INT6 && kv_dtype_ != KVDType::Q8_INT8) return;
+    uint32_t n8 = 0u, n6 = 0u, n5 = 0u, n4 = 0u;
     for (const auto& l : layers_) {
         if (l.shards.empty()) continue;
         if (l.kv_dtype == KVDType::Q8_INT8) ++n8;
         else if (l.kv_dtype == KVDType::Q8_INT6) ++n6;
+        else if (l.kv_dtype == KVDType::Q8_INT5) ++n5;
         else if (l.kv_dtype == KVDType::Q8_INT4) ++n4;
     }
-    if (n8 + n6 + n4 == 0u) return;
-    if (n8 >= n6 && n8 >= n4) kv_dtype_ = KVDType::Q8_INT8;
-    else if (n6 >= n4)        kv_dtype_ = KVDType::Q8_INT6;
-    else                      kv_dtype_ = KVDType::Q8_INT4;
+    if (n8 + n6 + n5 + n4 == 0u) return;
+    if (n8 >= n6 && n8 >= n5 && n8 >= n4) kv_dtype_ = KVDType::Q8_INT8;
+    else if (n6 >= n5 && n6 >= n4)        kv_dtype_ = KVDType::Q8_INT6;
+    else if (n5 >= n4)                    kv_dtype_ = KVDType::Q8_INT5;
+    else                                  kv_dtype_ = KVDType::Q8_INT4;
     kv_layout_version_ = kv_dtype_layout_version(kv_dtype_);
 }
 
