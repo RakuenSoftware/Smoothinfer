@@ -1,3 +1,4 @@
+#include "runtime/kv_quant.h"
 #include "arch/transformer.h"
 #include "arch/arch_utils.h"
 
@@ -162,7 +163,7 @@ Status TransformerModel::run_layer_hetero_tp(uint32_t l, LayerWeights& lw, Devic
                                      .scale = 0.0f, .causal = true,
                                      .sliding_window = cfg_.layer_window(l),
                                      .logit_softcap = cfg_.attn_logit_softcapping,
-                                     .kv_dtype = kv_cache_.kv_dtype()}))) return r;
+                                     .kv_dtype = kv_cache_.layer_kv_dtype(l)}))) return r;
         return sdev.op_gemm(ss, **a_o, *sw.wo.buf, *proj_shards[s],
                             {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = sw.wo.dtype});
     };
@@ -888,7 +889,7 @@ Status TransformerModel::run_layer_mla(uint32_t l, uint32_t app, uint32_t kv_slo
                 cfg_.indexer_candidate_topk_blocks, dsa_app_sel[app][t]);
         }
     }
-    if ((can_run_dsa || can_reuse_dsa) && kv_cache_.kv_dtype() == KVDType::F32) {
+    if ((can_run_dsa || can_reuse_dsa) && kv_cache_.layer_kv_dtype(l) == KVDType::F32) {
         const auto& sel_all = dsa_app_sel[idx_share_app];
         bool any_sparse = false;
         for (uint32_t t = 0; t < seq_q && t < sel_all.size(); ++t) {
@@ -940,7 +941,7 @@ Status TransformerModel::run_layer_mla(uint32_t l, uint32_t app, uint32_t kv_slo
                                       .scale = mla_scale, .causal = true,
                                       .sliding_window = cfg_.layer_window(l),
                                       .logit_softcap = cfg_.attn_logit_softcapping,
-                                      .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                                      .kv_dtype = kv_cache_.layer_kv_dtype(l)}))) return st;
     }
 
     const uint32_t mla_o_cols = cfg_.num_heads * v_d;
@@ -1375,6 +1376,90 @@ struct StandardAttnRunner {
                                                  .rope_proportional = layer_rope_prop}))) return st;
             }
         } else {
+            // Live data-driven QS-Auto: on fresh prefill, sample actual live V activations for this layer
+            // and measure true pure-INT4 (Q8_INT4) reconstruction error + block-16 crest factor to promote/demote
+            // this layer among qs4 / qs6 / qs8 according to the actual sensitivity of the incoming data.
+            const KVDType init_layer_dt = self.kv_cache_.layer_kv_dtype(kv_slot);
+            if (self.qs_policy_.tier == QsTier::Auto && pos_offset == 0u && self.kv_cache_.seq_len() == 0u &&
+                seq_q >= 8u && !cfg.has_v_norm && !lw.attn_k_eq_v &&
+                (init_layer_dt == KVDType::Q8_INT4 || init_layer_dt == KVDType::Q8_INT6 || init_layer_dt == KVDType::Q8_INT8) &&
+                layer_hd >= 32u && (layer_hd & 15u) == 0u && kv_slot < self.qs_auto_layer_live_probed_.size()) {
+                const bool is_cpu_v = (adev.info().kind == DeviceKind::Cpu && v_buf->host_ptr() != nullptr);
+                if (is_cpu_v || self.qs_auto_layer_live_probed_[kv_slot] == 0u) {
+                    const uint32_t sample_toks = std::min<uint32_t>(seq_q, 8u);
+                    const uint32_t n_heads_s = sample_toks * layer_kvh;
+                    const std::size_t n_elems_s = static_cast<std::size_t>(n_heads_s) * layer_hd;
+                    std::vector<float> v_sample;
+                    const float* vp = nullptr;
+                    if (is_cpu_v) {
+                        vp = static_cast<const float*>(v_buf->host_ptr());
+                    } else {
+                        v_sample.resize(n_elems_s);
+                        if (adev.copy_from_device(v_sample.data(), *v_buf, 0u, n_elems_s * sizeof(float)).is_ok()) {
+                            vp = v_sample.data();
+                        }
+                    }
+                    if (vp != nullptr) {
+                        const std::size_t v4_stride = kv_v_head_stride_bytes(KVDType::Q8_INT4, layer_hd);
+                        std::vector<uint8_t> enc_v(static_cast<std::size_t>(n_heads_s) * v4_stride);
+                        std::vector<float> dec_v(layer_hd);
+                        kv_encode_v_heads(KVDType::Q8_INT4, vp, enc_v.data(), n_heads_s, layer_hd);
+                        double sum_sq = 0.0, err_sq = 0.0, sum_crest = 0.0;
+                        uint32_t n_crest = 0u;
+                        float max_head_rel = 0.0f;
+                        for (uint32_t hi = 0u; hi < n_heads_s; ++hi) {
+                            const float* orig_h = vp + static_cast<std::size_t>(hi) * layer_hd;
+                            kv_decode_v_head(KVDType::Q8_INT4, enc_v.data() + static_cast<std::size_t>(hi) * v4_stride,
+                                             dec_v.data(), layer_hd, /*unrotate_i4r=*/true);
+                            double h_ss = 0.0, h_es = 0.0;
+                            for (uint32_t d = 0u; d < layer_hd; ++d) {
+                                const double xv = orig_h[d];
+                                const double dv = xv - static_cast<double>(dec_v[d]);
+                                h_ss += xv * xv;
+                                h_es += dv * dv;
+                            }
+                            sum_sq += h_ss;
+                            err_sq += h_es;
+                            if (h_ss > 1e-10) {
+                                const float hr = static_cast<float>(std::sqrt(h_es / h_ss));
+                                if (hr > max_head_rel) max_head_rel = hr;
+                            }
+                            for (uint32_t d0 = 0u; d0 < layer_hd; d0 += 16u) {
+                                float am = 0.0f, bss = 0.0f;
+                                for (uint32_t d = d0; d < d0 + 16u; ++d) {
+                                    const float av = std::fabs(orig_h[d]);
+                                    if (av > am) am = av;
+                                    bss += av * av;
+                                }
+                                if (bss > 1e-10f) {
+                                    sum_crest += static_cast<double>(am / std::sqrt(bss * (1.0f / 16.0f)));
+                                    ++n_crest;
+                                }
+                            }
+                        }
+                        const float rel_err_4 = (sum_sq > 1e-12) ? static_cast<float>(std::sqrt(err_sq / sum_sq)) : 0.0f;
+                        const float mean_crest = (n_crest > 0u) ? static_cast<float>(sum_crest / static_cast<double>(n_crest)) : 0.0f;
+                        const KVDType min_dt = (kv_slot < self.qs_auto_layer_min_dtypes_.size())
+                            ? self.qs_auto_layer_min_dtypes_[kv_slot] : KVDType::Q8_INT4;
+                        const uint64_t kv_now = self.kv_cache_.total_kv_bytes();
+                        const uint64_t cap_b  = self.qs_auto_kv_budget_bytes_;
+                        const uint64_t max_toks = static_cast<uint64_t>((self.kv_cache_.max_seq_len() + PagedKVCache::kBlockSize - 1u) / PagedKVCache::kBlockSize) * PagedKVCache::kBlockSize;
+                        const uint64_t extra_8 = max_toks * layer_kvh *
+                            (kv_v_head_stride_bytes(KVDType::Q8_INT8, layer_hd) - kv_v_head_stride_bytes(KVDType::Q8_INT4, layer_hd));
+                        const bool allow_promote = (cap_b == 0u) || (kv_now + extra_8 <= cap_b);
+                        const KVDType target_dt = qs_adapt_layer_kv_dtype_from_live_v(
+                            init_layer_dt, min_dt, rel_err_4, max_head_rel, mean_crest, allow_promote);
+                        if (target_dt != init_layer_dt) {
+                            if (self.kv_cache_.reallocate_layer(kv_slot, target_dt).is_ok()) {
+                                SI_LOG_INFO("qs_auto_live: layer %u adapted %s -> %s (rel_err4=%.4f, max_h4=%.4f, mean_crest=%.2f)",
+                                            l, kv_dtype_name(init_layer_dt), kv_dtype_name(target_dt), rel_err_4, max_head_rel, mean_crest);
+                            }
+                        }
+                        self.qs_auto_layer_live_probed_[kv_slot] = 1u;
+                    }
+                }
+            }
+            const KVDType layer_kv_dt = self.kv_cache_.layer_kv_dtype(kv_slot);
             bool fused_qk_kv = false;
             if (need_qk_op && self.kv_cache_.shard_device(l) == &adev) {
                 if (!(st = self.kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
@@ -1390,7 +1475,7 @@ struct StandardAttnRunner {
                      .rope_dim = layer_rdim,
                      .v_norm = cfg.has_v_norm,
                      .rope_proportional = layer_rope_prop},
-                    self.kv_cache_.kv_dtype()).is_ok();
+                    layer_kv_dt).is_ok();
             }
             if (!fused_qk_kv) {
                 BufferPtr v_norm_buf = v_buf;
@@ -1459,9 +1544,9 @@ struct StandardAttnRunner {
         auto& gsc = self.scratch_for(gdev);
         const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
         const std::size_t k_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
-                                    kv_k_head_stride_bytes(self.kv_cache_.kv_dtype(), layer_hd);
+                                    kv_k_head_stride_bytes(self.kv_cache_.layer_kv_dtype(kv_slot), layer_hd);
         const std::size_t v_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
-                                    kv_v_head_stride_bytes(self.kv_cache_.kv_dtype(), layer_hd);
+                                    kv_v_head_stride_bytes(self.kv_cache_.layer_kv_dtype(kv_slot), layer_hd);
         const bool can_fuse_wo = !q_gate_buf && !self.active_lora_ &&
                                  H >= 256u && (Q_dim & 63u) == 0u &&
                                  dtype_supports_dense_gpu_stream(lw.wo.dtype) &&
@@ -1506,7 +1591,7 @@ struct StandardAttnRunner {
                                           .scale = cfg.attn_scale, .causal = cfg.is_causal_attn(),
                                           .sliding_window = cfg.layer_window(l),
                                           .logit_softcap = cfg.attn_logit_softcapping,
-                                          .kv_dtype = self.kv_cache_.kv_dtype()});
+                                          .kv_dtype = self.kv_cache_.layer_kv_dtype(kv_slot)});
         if (!gst) return Status::ok();
         gpu_attn_done = true;
         prof.mark(gdev, prof.attn_sdpa_ms);
@@ -1527,7 +1612,7 @@ struct StandardAttnRunner {
 
     Status run_msa_sparse_attn(uint32_t seq_kv) {
         // MiniMax-M3 / MiniMax-M4 (MSA / MSA2) block-sparse GQA indexer
-        if (gpu_attn_done || !lw.msa_idx.active || self.kv_cache_.kv_dtype() != KVDType::F32) {
+        if (gpu_attn_done || !lw.msa_idx.active || self.kv_cache_.layer_kv_dtype(kv_slot) != KVDType::F32) {
             return Status::ok();
         }
         Status st;
@@ -1621,14 +1706,14 @@ struct StandardAttnRunner {
                                               .scale = cfg.attn_scale, .causal = true,
                                               .sliding_window = c_win,
                                               .logit_softcap = cfg.attn_logit_softcapping,
-                                              .kv_dtype = self.kv_cache_.kv_dtype()}))) return st;
+                                              .kv_dtype = self.kv_cache_.layer_kv_dtype(kv_slot)}))) return st;
                 if (!(st = self.transfer_buffer(adev, **o1_or, 0, adev, *attn_out, static_cast<std::size_t>(t) * q1_b, q1_b))) return st;
             }
         } else {
             const uint32_t eff_sw = (l4_chunk > 0u && seq_q == 1u)
                 ? ((pos_offset % l4_chunk) + 1u)
                 : cfg.layer_window(l);
-            if (!cfg.is_causal_attn() && eff_sw > 0u && seq_kv > eff_sw && self.kv_cache_.kv_dtype() == KVDType::F32) {
+            if (!cfg.is_causal_attn() && eff_sw > 0u && seq_kv > eff_sw && self.kv_cache_.layer_kv_dtype(kv_slot) == KVDType::F32) {
                 if (!(st = self.run_symmetric_swa_attn(adev, *q_buf, self.kv_cache_.k_buffer(kv_slot),
                                                        self.kv_cache_.v_buffer(kv_slot), *attn_out,
                                                        seq_q, seq_kv, pos_offset,
@@ -1654,7 +1739,7 @@ struct StandardAttnRunner {
                                               .scale = cfg.attn_scale, .causal = cfg.is_causal_attn(),
                                               .sliding_window = cfg.is_causal_attn() ? eff_sw : 0u,
                                               .logit_softcap = cfg.attn_logit_softcapping,
-                                              .kv_dtype = self.kv_cache_.kv_dtype(),
+                                              .kv_dtype = self.kv_cache_.layer_kv_dtype(kv_slot),
                                               .emit_q8_preq = emit_wo_q8}))) return st;
                 if (!mm_bidir_spans.empty()) {
                     const std::size_t row_b = static_cast<std::size_t>(Q_dim) * sizeof(float);
@@ -1672,7 +1757,7 @@ struct StandardAttnRunner {
                                                       .scale = cfg.attn_scale, .causal = false,
                                                       .sliding_window = eff_sw,
                                                       .logit_softcap = cfg.attn_logit_softcapping,
-                                                      .kv_dtype = self.kv_cache_.kv_dtype()}))) return st;
+                                                      .kv_dtype = self.kv_cache_.layer_kv_dtype(kv_slot)}))) return st;
                         if (!(st = self.transfer_buffer(adev, **os_or, 0, adev, *attn_out, static_cast<std::size_t>(sp_s) * row_b, sp_b))) return st;
                     }
                 }

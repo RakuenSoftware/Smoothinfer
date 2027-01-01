@@ -677,14 +677,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_inkling2_trunk
                   cfg_.inkling_qk_l2_clip, cfg_.inkling_rel_l2_clip,
                   lw.is_full ? cfg_.inkling_log_n_floor : 0.0f,
                   lw.is_full ? cfg_.inkling_log_alpha : 0.0f,
-                  eps, kv_cache_.kv_dtype()))) return lst;
+                  eps, kv_cache_.layer_kv_dtype(app_idx)))) return lst;
 
         // Relative-bias + sink attention + sigmoid gate
         if (!(lst = dev.op_inkling2_attn_rel_sink(
                   s, **q_buf, kv_cache_.k_buffer(app_idx), kv_cache_.v_buffer(app_idx),
                   **r_buf, *lw.rel_proj_t.buf, **sink_buf, **gate_buf, **ao_buf,
                   seq_q, pos_offset + seq_q, pos_offset, nh, nkv, hd, d_rel,
-                  lw.extent, lw.window, kv_cache_.kv_dtype()))) return lst;
+                  lw.extent, lw.window, kv_cache_.layer_kv_dtype(app_idx)))) return lst;
 
         // O projection + attn_sconv
         if (!(lst = dev.op_gemm(s, **ao_buf, *lw.wo.buf, **o_proj,

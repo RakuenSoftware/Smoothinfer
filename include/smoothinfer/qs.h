@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <algorithm>
+#include <cmath>
 #include <string_view>
+#include <vector>
 
 #include "smoothinfer/tensor.h"
 
@@ -627,5 +630,205 @@ float qs_act_dot_sm4_planes_f32(const uint8_t* a_nibbles,
                                 uint32_t n,
                                 uint32_t block_size,
                                 uint32_t levels) noexcept;
+
+
+// Per-layer data-sensitivity descriptor for heterogeneous QS-Auto assignment (qs4 / qs6 / qs8 per layer).
+// Rather than picking one global tier purely from memory cutoffs, QS-Auto scores every attention layer
+// from its actual weight-data outlier/amplification statistics (W_v crest factor, W_o RMS gain) plus
+// structural data role (boundary sink/readout, global-in-SWA, sparse hybrid-GDN, softcap/HD>=256),
+// assigns qs8 / qs6 / qs4 per layer by sensitivity, and uses memory budget only as a safety cap
+// stepping down the least-sensitive layers first.
+struct QsLayerAutoInput {
+    uint32_t layer_idx        = 0u;
+    bool     active           = false;
+    bool     is_boundary      = false; // First or last active attention layer (sink anchor / logit readout)
+    bool     is_global_in_swa = false; // Global full-attention layer inside an SWA model
+    bool     is_swa_local     = false; // Local sliding-window attention layer
+    bool     is_sparse_hybrid = false; // Sparse attention layer inside a hybrid GDN/SSM model
+    bool     high_sens_arch   = false; // logit_softcap > 0 or head_dim >= 256
+    uint32_t gqa_fanout       = 1u;    // n_heads / n_kv_heads
+    float    wv_crest         = 0.0f;  // Sampled W_v max_abs / rms (0 = unavailable)
+    float    wv_rms           = 0.0f;  // Sampled W_v RMS energy (0 = unavailable)
+    float    wo_rms           = 0.0f;  // Sampled W_o RMS energy (0 = unavailable)
+    uint64_t bytes_qs8        = 0u;
+    uint64_t bytes_qs6        = 0u;
+    uint64_t bytes_qs4        = 0u;
+};
+
+struct QsLayerAutoPlan {
+    std::vector<KVDType> layer_dtypes;
+    std::vector<KVDType> min_dtypes;     // Sensitivity floor for live runtime adaptation (never demote below)
+    std::vector<float>   layer_scores;
+    KVDType              representative = KVDType::Q8_INT6;
+    uint32_t             n_qs8          = 0u;
+    uint32_t             n_qs6          = 0u;
+    uint32_t             n_qs4          = 0u;
+    uint64_t             total_bytes    = 0u;
+    bool                 budget_capped  = false;
+};
+
+inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
+    const std::vector<QsLayerAutoInput>& layers,
+    uint64_t avail_kv_budget,
+    uint32_t kv_max_seq_len,
+    const QsAutoHints& hints = {}) {
+    QsLayerAutoPlan out{};
+    const std::size_t n = layers.size();
+    out.layer_dtypes.assign(n, KVDType::Q8_INT6);
+    out.min_dtypes.assign(n, KVDType::Q8_INT4);
+    out.layer_scores.assign(n, 0.0f);
+
+    std::vector<std::size_t> active_idx;
+    active_idx.reserve(n);
+    std::vector<float> crests, wv_rmss, wo_rmss;
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (!layers[i].active) continue;
+        active_idx.push_back(i);
+        if (layers[i].wv_crest > 0.0f) crests.push_back(layers[i].wv_crest);
+        if (layers[i].wv_rms   > 0.0f) wv_rmss.push_back(layers[i].wv_rms);
+        if (layers[i].wo_rms   > 0.0f) wo_rmss.push_back(layers[i].wo_rms);
+    }
+    if (active_idx.empty()) return out;
+
+    auto median_of = [](std::vector<float>& v, float fallback) -> float {
+        if (v.empty()) return fallback;
+        std::sort(v.begin(), v.end());
+        const std::size_t m = v.size() / 2u;
+        return (v.size() & 1u) ? v[m] : 0.5f * (v[m - 1u] + v[m]);
+    };
+    const float med_crest = std::max(1e-4f, median_of(crests, 1.0f));
+    const float med_wv    = std::max(1e-6f, median_of(wv_rmss, 1.0f));
+    const float med_wo    = std::max(1e-6f, median_of(wo_rmss, 1.0f));
+    const bool  has_wdata = !crests.empty() || !wv_rmss.empty() || !wo_rmss.empty();
+
+    // 1. Score every active attention layer from its actual weight-data amplification + downstream propagation sensitivity.
+    //    Physics: V quantization error Delta_V_l injects W_o_l * (P * Delta_V_l) into residual stream h_l.
+    //    Early layers (0..30% depth) have smaller residual norm ||h_l|| and compound nonlinearly across all remaining
+    //    layers (10x-20x higher KL impact per unit error than deep layers), while high W_v*W_o energy/crest layers
+    //    amplify error directly at any depth.
+    const std::size_t n_act = active_idx.size();
+    for (std::size_t rank = 0u; rank < n_act; ++rank) {
+        const std::size_t i = active_idx[rank];
+        const auto& L = layers[i];
+        const float rel_crest = (L.wv_crest > 0.0f) ? std::clamp(L.wv_crest / med_crest, 0.60f, 2.20f) : 1.0f;
+        const float rel_wv    = (L.wv_rms   > 0.0f) ? std::clamp(L.wv_rms   / med_wv,    0.60f, 2.20f) : 1.0f;
+        const float rel_wo    = (L.wo_rms   > 0.0f) ? std::clamp(L.wo_rms   / med_wo,    0.60f, 2.20f) : 1.0f;
+        float score = has_wdata ? (0.35f * rel_crest + 0.30f * rel_wv + 0.35f * rel_wo) : 1.0f;
+
+        // Downstream error-propagation sensitivity curve: early layers (frac < 0.30) compound through the entire network;
+        // deep interior layers (frac >= 0.55) sit on a large residual norm and tolerate pure-INT4 (qs4) with ~10-20x less KL!
+        const float frac = (n_act > 1u) ? (static_cast<float>(rank) / static_cast<float>(n_act - 1u)) : 0.5f;
+        if (frac <= 0.28f) {
+            score += 0.38f * (1.0f - frac / 0.34f);
+        } else if (frac <= 0.52f) {
+            score += 0.06f * (1.0f - (frac - 0.28f) / 0.24f);
+        } else {
+            score -= 0.22f * std::min(1.0f, (frac - 0.50f) / 0.32f);
+        }
+
+        if (L.is_boundary)      score += 0.45f;
+        if (L.is_global_in_swa) score += 0.50f;
+        if (L.is_sparse_hybrid) score += 0.55f;
+        if (L.high_sens_arch)   score += 0.45f;
+        if (L.is_swa_local)     score -= 0.16f;
+        if (L.gqa_fanout >= 8u) score += 0.05f;
+
+        out.layer_scores[i] = score;
+
+        // Assign tier purely from data sensitivity:
+        //   High sensitivity (early propagation roots, global-in-SWA, sparse-hybrid, high W_v*W_o gain) -> qs8 (INT8)
+        //   Medium sensitivity (mid-early layers, elevated W_v/W_o outlier layers)                     -> qs6 (INT6)
+        //   Low sensitivity (deep smooth layers, local SWA layers)                                     -> qs4 (INT4)
+        KVDType dt = KVDType::Q8_INT4;
+        if (score >= 1.20f)      dt = KVDType::Q8_INT8;
+        else if (score >= 0.94f) dt = KVDType::Q8_INT6;
+        else                     dt = KVDType::Q8_INT4;
+        out.layer_dtypes[i] = dt;
+
+        if (L.is_boundary || L.is_global_in_swa || L.is_sparse_hybrid || L.high_sens_arch || frac <= 0.28f) {
+            out.min_dtypes[i] = KVDType::Q8_INT6;
+        }
+    }
+
+    auto layer_bytes = [&](std::size_t i, KVDType dt) -> uint64_t {
+        if (dt == KVDType::Q8_INT8) return layers[i].bytes_qs8;
+        if (dt == KVDType::Q8_INT6) return layers[i].bytes_qs6;
+        return layers[i].bytes_qs4;
+    };
+    uint64_t total = 0u;
+    for (std::size_t i : active_idx) total += layer_bytes(i, out.layer_dtypes[i]);
+
+    // 2. Bandwidth / memory budget safety cap: ONLY tighten if total exceeds avail_kv_budget
+    //    (or extreme long-context low-BW decode read pressure). Always step down the LEAST-sensitive layers first!
+    const bool bw_pressure = hints.is_low_bw_backend && kv_max_seq_len >= 24576u &&
+                             avail_kv_budget > 0u && total * 100u > avail_kv_budget * 55u;
+    const uint64_t target_budget = bw_pressure ? ((avail_kv_budget * 55u) / 100u) : avail_kv_budget;
+    if (target_budget > 0u && total > target_budget) {
+        out.budget_capped = true;
+        std::vector<std::size_t> order = active_idx;
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return out.layer_scores[a] < out.layer_scores[b];
+        });
+        // Pass 1: step down lowest-sensitivity qs8 -> qs6
+        for (std::size_t i : order) {
+            if (total <= target_budget) break;
+            if (out.layer_dtypes[i] == KVDType::Q8_INT8) {
+                total = total - layers[i].bytes_qs8 + layers[i].bytes_qs6;
+                out.layer_dtypes[i] = KVDType::Q8_INT6;
+            }
+        }
+        // Pass 2: step down lowest-sensitivity qs6 -> qs4
+        for (std::size_t i : order) {
+            if (total <= target_budget) break;
+            if (out.layer_dtypes[i] == KVDType::Q8_INT6) {
+                total = total - layers[i].bytes_qs6 + layers[i].bytes_qs4;
+                out.layer_dtypes[i] = KVDType::Q8_INT4;
+            }
+        }
+    }
+
+    out.total_bytes = total;
+    for (std::size_t i : active_idx) {
+        if (out.layer_dtypes[i] == KVDType::Q8_INT8) ++out.n_qs8;
+        else if (out.layer_dtypes[i] == KVDType::Q8_INT6) ++out.n_qs6;
+        else ++out.n_qs4;
+    }
+    if (out.n_qs8 >= out.n_qs6 && out.n_qs8 >= out.n_qs4) out.representative = KVDType::Q8_INT8;
+    else if (out.n_qs6 >= out.n_qs4) out.representative = KVDType::Q8_INT6;
+    else out.representative = KVDType::Q8_INT4;
+    return out;
+}
+
+// Live runtime prompt-data sensitivity decision for a single layer based on actual measured
+// pure-INT4 (Q8_INT4) V reconstruction error and block-16 peak-to-RMS crest factor.
+inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
+    KVDType current_dt,
+    KVDType min_dt,
+    float rel_err_int4,
+    float max_head_rel_err_int4,
+    float mean_blk16_crest,
+    bool allow_promote) noexcept {
+    // Only adapt QS-Auto integer KV tiers (never override explicit F16/F32/I8 reference caches).
+    if (current_dt != KVDType::Q8_INT4 && current_dt != KVDType::Q8_INT6 && current_dt != KVDType::Q8_INT8) {
+        return current_dt;
+    }
+    // High-sensitivity live V data (worst-case head INT4 error spike or heavy-tailed mean crest):
+    // promote this layer to qs8 / qs6 when memory budget allows.
+    if (allow_promote) {
+        if (rel_err_int4 >= 0.082f || max_head_rel_err_int4 >= 0.120f || mean_blk16_crest >= 2.70f) {
+            return KVDType::Q8_INT8;
+        }
+        if (current_dt == KVDType::Q8_INT4 &&
+            (rel_err_int4 >= 0.068f || max_head_rel_err_int4 >= 0.092f || mean_blk16_crest >= 2.40f)) {
+            return KVDType::Q8_INT6;
+        }
+    }
+    // Ultra-smooth Gaussian live V data on a non-protected layer: allow demotion qs6 -> qs4.
+    if (current_dt == KVDType::Q8_INT6 && min_dt == KVDType::Q8_INT4 &&
+        rel_err_int4 > 0.0f && rel_err_int4 < 0.056f && max_head_rel_err_int4 < 0.072f && mean_blk16_crest < 2.15f) {
+        return KVDType::Q8_INT4;
+    }
+    return current_dt;
+}
 
 } // namespace si

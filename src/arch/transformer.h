@@ -176,7 +176,7 @@ public:
 
     void reset_kv() noexcept;
     // Re-initialize only the KV cache to a different KVDType without reloading model weights.
-    Status reinit_kv_cache(KVDType new_kv_dtype);
+    Status reinit_kv_cache(KVDType new_kv_dtype, const std::vector<KVDType>& layer_kv_dtypes = {});
     void reset_recurrent_state() noexcept;
     void truncate_kv(uint32_t new_len) noexcept;
 
@@ -984,6 +984,9 @@ private:
     std::string chat_template_;
     PagedKVCache kv_cache_{};
     QsPolicy qs_policy_{};
+    uint64_t qs_auto_kv_budget_bytes_ = 0u;
+    std::vector<KVDType> qs_auto_layer_min_dtypes_;
+    std::vector<uint8_t> qs_auto_layer_live_probed_;
     ExecStats stats_{};
     MoeHeatTracker moe_heat_{};
     std::vector<int32_t> cached_prefix_tokens_;

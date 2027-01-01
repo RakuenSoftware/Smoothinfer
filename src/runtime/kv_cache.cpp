@@ -10,7 +10,7 @@
 namespace si {
 
 Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len,
-                          KVDType kv_dtype) {
+                          KVDType kv_dtype, const std::vector<KVDType>& layer_kv_dtypes) {
     if (!block_mu_) block_mu_ = std::make_unique<std::mutex>();
     kv_dtype_ = kv_dtype;
     kv_layout_version_ = kv_dtype_layout_version(kv_dtype);
@@ -34,9 +34,11 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
         // 56x-smaller compressed MLA latent cache + IndexPool cache) do not own standard uncompressed KV pools.
         if (cfg.is_hy4_flash() || cfg.is_gdn_layer(phys) || cfg.layer_num_kv_heads(phys) == 0u || kv_source_[l] != l) continue;
         const uint32_t layer_hd = cfg.layer_hd(phys);
+        const KVDType layer_dt = (l < layer_kv_dtypes.size()) ? layer_kv_dtypes[l] : kv_dtype_;
         layers_[l].head_dim = layer_hd;
-        const std::size_t k_head_stride = kv_k_head_stride_bytes(kv_dtype_, layer_hd);
-        const std::size_t v_head_stride = kv_v_head_stride_bytes(kv_dtype_, layer_hd);
+        layers_[l].kv_dtype = layer_dt;
+        const std::size_t k_head_stride = kv_k_head_stride_bytes(layer_dt, layer_hd);
+        const std::size_t v_head_stride = kv_v_head_stride_bytes(layer_dt, layer_hd);
         const uint32_t layer_kvh = cfg.layer_num_kv_heads(phys);
         const auto& lp = plan.layers[phys];
         if (!lp.tp_shards.empty()) {
@@ -78,6 +80,41 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
             });
         }
     }
+    return Status::ok();
+}
+
+
+Status PagedKVCache::reallocate_layer(uint32_t layer, KVDType new_kv_dtype) {
+    const uint32_t pl = phys_layer(layer);
+    if (pl >= layers_.size() || layers_[pl].shards.empty()) return Status::ok();
+    auto& dl = layers_[pl];
+    if (dl.kv_dtype == new_kv_dtype) return Status::ok();
+    if (current_len_ != 0u) {
+        return Status::invalid_argument("PagedKVCache::reallocate_layer requires an empty KV cache");
+    }
+    const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
+    const std::size_t k_head_stride = kv_k_head_stride_bytes(new_kv_dtype, lhd);
+    const std::size_t v_head_stride = kv_v_head_stride_bytes(new_kv_dtype, lhd);
+    std::vector<BufferPtr> new_k, new_v;
+    new_k.reserve(dl.shards.size());
+    new_v.reserve(dl.shards.size());
+    for (const auto& sh : dl.shards) {
+        const std::size_t k_bytes =
+            static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.n_kv_heads * k_head_stride;
+        const std::size_t v_bytes =
+            static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.n_kv_heads * v_head_stride;
+        auto k_or = sh.device->allocate(k_bytes, MemDomain::DeviceLocal);
+        if (!k_or) return k_or.status();
+        auto v_or = sh.device->allocate(v_bytes, MemDomain::DeviceLocal);
+        if (!v_or) return v_or.status();
+        new_k.push_back(std::move(*k_or));
+        new_v.push_back(std::move(*v_or));
+    }
+    for (std::size_t s = 0u; s < dl.shards.size(); ++s) {
+        dl.shards[s].k_pool = std::move(new_k[s]);
+        dl.shards[s].v_pool = std::move(new_v[s]);
+    }
+    dl.kv_dtype = new_kv_dtype;
     return Status::ok();
 }
 
@@ -130,15 +167,16 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
     if (!st) return st;
 
     auto& lk = layers_[pl].shards[shard_idx];
+    const KVDType ldt = layers_[pl].kv_dtype;
     const uint32_t lhd = (layers_[pl].head_dim > 0u) ? layers_[pl].head_dim : head_dim_;
-    const std::size_t k_head_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
-    const std::size_t v_head_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+    const std::size_t k_head_stride = kv_k_head_stride_bytes(ldt, lhd);
+    const std::size_t v_head_stride = kv_v_head_stride_bytes(ldt, lhd);
     const std::size_t dst_k_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * k_head_stride;
     const std::size_t dst_v_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * v_head_stride;
 
     // Fast path: 100% on-device GPU/CPU KV quantize/rotate/store (zero host round-trip!)
     // Also accelerates single-token F32 appends by replacing 2 D2D memcpys with 1 kernel launch!
-    if ((kv_dtype_ != KVDType::F32 || seq_q <= 16u) &&
+    if ((ldt != KVDType::F32 || seq_q <= 16u) &&
         &k_new.device() == lk.device && &v_new.device() == lk.device) {
         Status dev_st = lk.device->op_kv_store(
             lk.device->default_stream(), k_new, v_new, *lk.k_pool, *lk.v_pool,
@@ -147,12 +185,12 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
                 .n_kv_heads = lk.n_kv_heads,
                 .head_dim = lhd,
                 .dst_pos_offset = pos_offset,
-                .kv_dtype = kv_dtype_,
+                .kv_dtype = ldt,
             });
         if (dev_st.is_ok()) return Status::ok();
     }
 
-    if (kv_dtype_ != KVDType::F32) {
+    if (ldt != KVDType::F32) {
         const std::size_t total_heads = static_cast<std::size_t>(seq_q) * lk.n_kv_heads;
         const std::size_t src_bytes = total_heads * lhd * sizeof(float);
         std::vector<float> k_f32(total_heads * lhd);
@@ -164,8 +202,8 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
 
         std::vector<uint8_t> k_enc(total_heads * k_head_stride);
         std::vector<uint8_t> v_enc(total_heads * v_head_stride);
-        kv_encode_k_heads(kv_dtype_, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), lhd);
-        kv_encode_v_heads(kv_dtype_, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), lhd);
+        kv_encode_k_heads(ldt, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), lhd);
+        kv_encode_v_heads(ldt, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), lhd);
 
         uint32_t t = 0;
         while (t < seq_q) {
@@ -251,19 +289,20 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
     for (uint32_t l = 0; l < layers_.size(); ++l) {
         const auto& sl = src.layers_[l];
         auto& dl = layers_[l];
+        const KVDType src_dt = sl.shards.empty() ? src.kv_dtype_ : sl.kv_dtype;
+        const KVDType dst_dt = dl.shards.empty() ? kv_dtype_ : dl.kv_dtype;
         const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
-        const std::size_t src_k_stride = kv_k_head_stride_bytes(src.kv_dtype_, lhd);
-        const std::size_t src_v_stride = kv_v_head_stride_bytes(src.kv_dtype_, lhd);
-        const std::size_t dst_k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
-        const std::size_t dst_v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
-        if (kv_dtype_ == src.kv_dtype_ &&
-            (kv_layout_version_ != src.kv_layout_version_ ||
+        const std::size_t src_k_stride = kv_k_head_stride_bytes(src_dt, lhd);
+        const std::size_t src_v_stride = kv_v_head_stride_bytes(src_dt, lhd);
+        const std::size_t dst_k_stride = kv_k_head_stride_bytes(dst_dt, lhd);
+        const std::size_t dst_v_stride = kv_v_head_stride_bytes(dst_dt, lhd);
+        if (dst_dt == src_dt &&
+            (kv_dtype_layout_version(dst_dt) != kv_dtype_layout_version(src_dt) ||
              src_k_stride != dst_k_stride || src_v_stride != dst_v_stride)) {
             return Status::invalid_argument(
-                "PagedKVCache::copy_from incompatible KV binary layout version/stride (src_ver=" +
-                std::to_string(src.kv_layout_version_) + " dst_ver=" + std::to_string(kv_layout_version_) + ")");
+                "PagedKVCache::copy_from incompatible KV binary layout version/stride");
         }
-        if (sl.shards.size() == dl.shards.size() && kv_dtype_ == src.kv_dtype_) {
+        if (sl.shards.size() == dl.shards.size() && dst_dt == src_dt) {
             // Fast path: bit-preserving compressed wire transfer via TransferEngine (UMA / peer P2P / host-staged)
             for (std::size_t s = 0; s < dl.shards.size(); ++s) {
                 const auto& ss = sl.shards[s];
@@ -283,7 +322,7 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
                 if (!st) return st;
                 total_bytes += k_bytes + v_bytes;
             }
-        } else if (kv_dtype_ == src.kv_dtype_) {
+        } else if (dst_dt == src_dt) {
             // Same-dtype cross-TP-shard redistribution: bit-preserving raw packed head-slice gather/scatter
             // (zero dequantization, zero requantization — preserves exact SIKV v2 packed bytes across TP topologies).
             uint32_t src_total_kvh = 0u, dst_total_kvh = 0u;
@@ -362,8 +401,8 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
                         const std::size_t src_k_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_k_stride;
                         const std::size_t src_v_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_v_stride;
                         const std::size_t dst_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * lhd;
-                        kv_decode_k_head(src.kv_dtype_, k_raw.data() + src_k_idx, k_f32.data() + dst_idx, lhd, true);
-                        kv_decode_v_head(src.kv_dtype_, v_raw.data() + src_v_idx, v_f32.data() + dst_idx, lhd, true);
+                        kv_decode_k_head(src_dt, k_raw.data() + src_k_idx, k_f32.data() + dst_idx, lhd, true);
+                        kv_decode_v_head(src_dt, v_raw.data() + src_v_idx, v_f32.data() + dst_idx, lhd, true);
                     }
                 }
                 head_off += ss.n_kv_heads;
@@ -382,8 +421,8 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
                     }
                 }
                 std::vector<uint8_t> k_enc(shard_heads * dst_k_stride), v_enc(shard_heads * dst_v_stride);
-                kv_encode_k_heads(kv_dtype_, sk.data(), k_enc.data(), static_cast<uint32_t>(shard_heads), lhd);
-                kv_encode_v_heads(kv_dtype_, sv.data(), v_enc.data(), static_cast<uint32_t>(shard_heads), lhd);
+                kv_encode_k_heads(dst_dt, sk.data(), k_enc.data(), static_cast<uint32_t>(shard_heads), lhd);
+                kv_encode_v_heads(dst_dt, sv.data(), v_enc.data(), static_cast<uint32_t>(shard_heads), lhd);
                 st = ds.device->copy_to_device(*ds.k_pool, 0, k_enc.data(), k_enc.size());
                 if (!st) return st;
                 st = ds.device->copy_to_device(*ds.v_pool, 0, v_enc.data(), v_enc.size());
@@ -420,8 +459,9 @@ Status PagedKVCache::save_to_file(const std::string& path) const {
         const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
         uint32_t total_kvh = 0u;
         for (const auto& sh : dl.shards) total_kvh += sh.n_kv_heads;
-        const std::size_t k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
-        const std::size_t v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+        const KVDType ldt = active ? dl.kv_dtype : kv_dtype_;
+        const std::size_t k_stride = kv_k_head_stride_bytes(ldt, lhd);
+        const std::size_t v_stride = kv_v_head_stride_bytes(ldt, lhd);
         KVLayerFileHeader lh{
             .layer_idx = l,
             .head_dim = lhd,
@@ -502,8 +542,9 @@ Status PagedKVCache::load_from_file(const std::string& path) {
         const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
         uint32_t total_kvh = 0u;
         for (const auto& sh : dl.shards) total_kvh += sh.n_kv_heads;
-        const std::size_t k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
-        const std::size_t v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+        const KVDType ldt = active ? dl.kv_dtype : kv_dtype_;
+        const std::size_t k_stride = kv_k_head_stride_bytes(ldt, lhd);
+        const std::size_t v_stride = kv_v_head_stride_bytes(ldt, lhd);
         if (lh.layer_idx != l || lh.active != (active ? 1u : 0u) || lh.head_dim != lhd ||
             lh.n_kv_heads != total_kvh || lh.k_head_stride_bytes != k_stride || lh.v_head_stride_bytes != v_stride) {
             return Status::invalid_argument("PagedKVCache::load_from_file layer " + std::to_string(l) +

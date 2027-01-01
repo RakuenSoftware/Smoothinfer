@@ -243,7 +243,7 @@ void TransformerModel::reset_kv() noexcept {
 StatusOr<PagedKVCache> TransformerModel::allocate_kv_cache(uint32_t max_seq_len) const {
     const uint32_t cap = (max_seq_len > 0) ? max_seq_len : kv_cache_.max_seq_len();
     PagedKVCache kv;
-    Status st = kv.init(cfg_, plan_, cap, kv_cache_.kv_dtype());
+    Status st = kv.init(cfg_, plan_, cap, kv_cache_.kv_dtype(), kv_cache_.layer_kv_dtypes());
     if (!st) return st;
     return kv;
 }
@@ -254,11 +254,11 @@ void TransformerModel::swap_kv_cache(PagedKVCache& other) noexcept {
     cached_prefix_tokens_.clear();
 }
 
-Status TransformerModel::reinit_kv_cache(KVDType new_kv_dtype) {
+Status TransformerModel::reinit_kv_cache(KVDType new_kv_dtype, const std::vector<KVDType>& layer_kv_dtypes) {
     invalidate_decode_graph();
     cached_prefix_tokens_.clear();
     const uint32_t cap = kv_cache_.max_seq_len();
-    Status st = kv_cache_.init(cfg_, plan_, cap, new_kv_dtype);
+    Status st = kv_cache_.init(cfg_, plan_, cap, new_kv_dtype, layer_kv_dtypes);
     if (!st) return st;
     reset_kv();
     return Status::ok();

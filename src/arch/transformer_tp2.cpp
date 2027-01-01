@@ -732,7 +732,7 @@ struct Tp2TrunkRunner {
                         lw.q_norm.buf.get(), lw.k_norm.buf.get(),
                         m.kv_cache_.k_buffer_mut(l, static_cast<uint32_t>(r)),
                         m.kv_cache_.v_buffer_mut(l, static_cast<uint32_t>(r)),
-                        qkrp, m.kv_cache_.kv_dtype());
+                        qkrp, m.kv_cache_.layer_kv_dtype(l));
                     if (fk.is_ok()) fused_qk_kv = true;
                 }
                 if (!fused_qk_kv) {
@@ -789,7 +789,7 @@ struct Tp2TrunkRunner {
                                               .scale = m.cfg_.effective_attn_scale(), .causal = true,
                                               .sliding_window = m.cfg_.layer_window(l),
                                               .logit_softcap = m.cfg_.attn_logit_softcapping,
-                                              .kv_dtype = m.kv_cache_.kv_dtype(),
+                                              .kv_dtype = m.kv_cache_.layer_kv_dtype(kv_layer),
                                               .out_gate = gate_buf,
                                               .emit_f16_preq = wo_f16_preq,
                                               .emit_q8_preq = wo_q8_preq}))) return st;

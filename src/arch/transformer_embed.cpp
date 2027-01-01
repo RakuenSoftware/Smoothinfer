@@ -440,7 +440,7 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_packed(
                     if (!(st = dev.copy_buffer(s, **v_or, off_t * kv_row_b, **seg_v_or, 0u, len_t * kv_row_b))) return st;
                     if (!(st = kv_cache_.append(l, P, len_t, **seg_kt_or, **seg_v_or))) return st;
                     if (!(st = run_seg_attn(**seg_q_or, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), **seg_o_or,
-                                            len_t, P + len_t, P, kv_cache_.kv_dtype()))) return st;
+                                            len_t, P + len_t, P, kv_cache_.layer_kv_dtype(l)))) return st;
                 } else {
                     if (!(st = dev.copy_buffer(s, **seg_kt_or, 0u, **seg_k_or, P * kv_row_b, len_t * kv_row_b))) return st;
                     if (!(st = dev.copy_buffer(s, **v_or, off_t * kv_row_b, **seg_v_or, P * kv_row_b, len_t * kv_row_b))) return st;
