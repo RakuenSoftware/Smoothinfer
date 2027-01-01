@@ -212,6 +212,7 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
     uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
     uint w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
     float sc = 0.0;
+    float zv = 0.0;
     if (valid) {
         uint base_w = (tok_idx * pc.n_kv_heads + kv_h) * h_words;
         if (V_DT == 11u) {
@@ -233,37 +234,30 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
         } else if (V_DT == 15u) {
             float g = uintBitsToFloat(V[base_w]);
             uint sb = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+            uint zb = (V[base_w + 1u + SC_W16 + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
             sc = g * fp8_e4m3_pos_to_f32(sb);
+            zv = g * 7.0 * fp8_e4m3_signed_to_f32(zb);
             uint dat = base_w + 1u + 2u * SC_W16 + (blk << 1u);
             kv_int4_smx8_to_i8x8(V[dat + 0u], w0, w1);
             kv_int4_smx8_to_i8x8(V[dat + 1u], w2, w3);
         } else if (V_DT == 17u || V_DT == 18u) {
             bool is5 = (V_DT == 17u);
-            int half_q = is5 ? 16 : 32;
             float inv_lvl = is5 ? (1.0 / 32.0) : (1.0 / 64.0);
             vec2 g2 = unpackHalf2x16(V[base_w]);
             uint su = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+            int  zi = bitfieldExtract(int(V[base_w + 1u + SC_W16 + (blk >> 2u)]), int((blk & 3u) * 8u), 8);
             sc = g2.x * (inv_lvl * (1.0 / 255.0)) * float(su);
+            zv = g2.y * (1.0 / 127.0) * float(zi) + 0.5 * sc;
             uint lo_off = base_w + 1u + 2u * SC_W16;
             uint lp0 = V[lo_off + (blk << 1u) + 0u];
             uint lp1 = V[lo_off + (blk << 1u) + 1u];
             uint hi_w = is5
                 ? ((V[lo_off + DAT_W4 + (blk >> 1u)] >> ((blk & 1u) * 16u)) & 0xFFFFu)
                 : V[lo_off + DAT_W4 + blk];
-            uint ws[4];
-            for (uint wi = 0u; wi < 4u; ++wi) {
-                uint lp = ((wi < 2u) ? lp0 : lp1) >> ((wi & 1u) * 16u);
-                uint hp = is5 ? (hi_w >> (wi * 4u)) : (hi_w >> (wi * 8u));
-                uint pk = 0u;
-                for (uint j = 0u; j < 4u; ++j) {
-                    uint lo4 = (lp >> (j * 4u)) & 0x0Fu;
-                    uint hi  = is5 ? ((hp >> j) & 0x01u) : ((hp >> (j * 2u)) & 0x03u);
-                    int qi   = int(lo4 | (hi << 4u)) - half_q;
-                    pk |= (uint(qi) & 0xFFu) << (j * 8u);
-                }
-                ws[wi] = pk;
-            }
-            w0 = ws[0]; w1 = ws[1]; w2 = ws[2]; w3 = ws[3];
+            w0 = kv_int56_unpack4_swar(lp0,        hi_w,                        is5);
+            w1 = kv_int56_unpack4_swar(lp0 >> 16u, hi_w >> (is5 ?  4u :  8u),   is5);
+            w2 = kv_int56_unpack4_swar(lp1,        hi_w >> (is5 ?  8u : 16u),   is5);
+            w3 = kv_int56_unpack4_swar(lp1 >> 16u, hi_w >> (is5 ? 12u : 24u),   is5);
         } else if (V_DT == 9u) {
             uint nblk32 = (HD + 31u) >> 5u;
             uint sc_w9  = ((nblk32 * 2u) + 3u) >> 2u;
@@ -315,6 +309,7 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
         }
     }
     s_kvblk[blk * 32u + kt] = sc;
+    if (IS_INT4_1P || IS_INT56) s_S[blk * 32u + kt] = zv;
     if (V_BLK32) {
         store_vt16_words((blk << 5u) +  0u, kt_grp, kt_sub, lane_base, w0, w1, w2, w3);
         store_vt16_words((blk << 5u) + 16u, kt_grp, kt_sub, lane_base, w4, w5, w6, w7);
@@ -737,6 +732,7 @@ void main() {
         uint pr = q_warp_base + r16;
         float p_row_loc[16];
         for (uint k = 0u; k < 16u; ++k) p_row_loc[k] = s_S[pr * 32u + k_half + k];
+        if (IS_INT4_1P || IS_INT56) barrier();
 
         // 4/5. Load V into transposed s_KV[HD][8] & Native INT8 CoopMat PV (2 passes for Joint-2P!)
         uint total_vb = 32u * V_SC_BLKS;
@@ -838,24 +834,9 @@ void main() {
                 subgroupBarrier();
                 if (IS_INT4_1P || IS_INT56) {
                     float z_sum = 0.0;
-                    uint zb_w = 1u + SC_W16 + (b16 >> 2u);
-                    uint zb_sh = (b16 & 3u) * 8u;
+                    uint z_base = b16 * 32u + k_half;
                     for (uint k = 0u; k < 16u; ++k) {
-                        uint kt = k_half + k;
-                        if (kt < tile_n) {
-                            uint vb_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words_v;
-                            if (IS_INT4_1P) {
-                                float g = uintBitsToFloat(V[vb_w]);
-                                uint zb = (V[vb_w + zb_w] >> zb_sh) & 0xFFu;
-                                z_sum = fma(p_row_loc[k], g * 7.0 * fp8_e4m3_signed_to_f32(zb), z_sum);
-                            } else {
-                                vec2 g2 = unpackHalf2x16(V[vb_w]);
-                                int zi = bitfieldExtract(int(V[vb_w + zb_w]), int(zb_sh), 8);
-                                float bsc = s_kvblk[b16 * 32u + kt];
-                                float z_eff = g2.y * (1.0 / 127.0) * float(zi) + 0.5 * bsc;
-                                z_sum = fma(p_row_loc[k], z_eff, z_sum);
-                            }
-                        }
+                        z_sum = fma(p_row_loc[k], s_S[z_base + k], z_sum);
                     }
                     z_sum += subgroupShuffleXor(z_sum, 16u);
                     if (hw == 0u) s_psc[warp * 16u + r16] = z_sum;

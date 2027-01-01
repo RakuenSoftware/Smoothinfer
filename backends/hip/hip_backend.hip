@@ -2086,19 +2086,44 @@ public:
                                (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
                                (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
                                (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
-        hipLaunchKernelGGL(si::gpu::k_qk_norm_rope_kv_store,
-                           dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
-                           0, stream_->handle(),
-                           static_cast<float*>(q.native_handle()),
-                           static_cast<const float*>(k_src.native_handle()),
-                           static_cast<const float*>(v_src.native_handle()),
-                           q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
-                           k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
-                           static_cast<uint32_t*>(k_dst.native_handle()),
-                           static_cast<uint32_t*>(v_dst.native_handle()),
-                           p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim,
-                           p.pos_offset, p.theta, p.eps, flags, p.rope_dim, kv_dt,
-                           capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
+        auto launch_qk_kv_hip = [&]<int DT>() {
+            hipLaunchKernelGGL((si::gpu::k_qk_norm_rope_kv_store_qs<DT>),
+                               dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
+                               0, stream_->handle(),
+                               static_cast<float*>(q.native_handle()),
+                               static_cast<const float*>(k_src.native_handle()),
+                               static_cast<const float*>(v_src.native_handle()),
+                               q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
+                               k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
+                               static_cast<uint32_t*>(k_dst.native_handle()),
+                               static_cast<uint32_t*>(v_dst.native_handle()),
+                               p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim,
+                               p.pos_offset, p.theta, p.eps, flags, p.rope_dim, kv_dt,
+                               capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
+        };
+        switch (kv_dt) {
+            case  2u: launch_qk_kv_hip.template operator()<2>();  break;
+            case 15u: launch_qk_kv_hip.template operator()<15>(); break;
+            case 17u: launch_qk_kv_hip.template operator()<17>(); break;
+            case 18u: launch_qk_kv_hip.template operator()<18>(); break;
+            case 19u: launch_qk_kv_hip.template operator()<19>(); break;
+            case 20u: launch_qk_kv_hip.template operator()<20>(); break;
+            default:
+                hipLaunchKernelGGL(si::gpu::k_qk_norm_rope_kv_store,
+                                   dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
+                                   0, stream_->handle(),
+                                   static_cast<float*>(q.native_handle()),
+                                   static_cast<const float*>(k_src.native_handle()),
+                                   static_cast<const float*>(v_src.native_handle()),
+                                   q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
+                                   k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
+                                   static_cast<uint32_t*>(k_dst.native_handle()),
+                                   static_cast<uint32_t*>(v_dst.native_handle()),
+                                   p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim,
+                                   p.pos_offset, p.theta, p.eps, flags, p.rope_dim, kv_dt,
+                                   capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
+                break;
+        }
         return check_launch();
     }
 

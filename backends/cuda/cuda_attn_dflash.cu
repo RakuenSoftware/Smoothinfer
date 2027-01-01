@@ -197,17 +197,28 @@ Status CudaDevice::op_qk_norm_rope_kv_store(Stream&, Buffer& q,
                            (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
                            (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
     dim3 grd(p.tokens, p.n_q_heads + 2u * p.n_kv_heads);
-    si::gpu::si_launch_pdl(has_pdl_ && p.tokens == 1u, grd, dim3(64u), stream_->handle(),
-        si::gpu::k_qk_norm_rope_kv_store,
-        static_cast<float*>(q.native_handle()),
-        static_cast<const float*>(k_src.native_handle()),
-        static_cast<const float*>(v_src.native_handle()),
-        q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
-        k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
-        static_cast<uint32_t*>(k_dst.native_handle()),
-        static_cast<uint32_t*>(v_dst.native_handle()),
-        p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags,
-        p.rope_dim, dt | ((dt == 5u) ? (nvfp4_kv_soar_mode() << 8u) : 0u), capturing_graph_ ? d_pos_ : nullptr);
+    const auto launch_qk_kv = [&](auto kernel_fn) {
+        si::gpu::si_launch_pdl(has_pdl_ && p.tokens == 1u, grd, dim3(64u), stream_->handle(),
+            kernel_fn,
+            static_cast<float*>(q.native_handle()),
+            static_cast<const float*>(k_src.native_handle()),
+            static_cast<const float*>(v_src.native_handle()),
+            q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
+            k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
+            static_cast<uint32_t*>(k_dst.native_handle()),
+            static_cast<uint32_t*>(v_dst.native_handle()),
+            p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags,
+            p.rope_dim, dt | ((dt == 5u) ? (nvfp4_kv_soar_mode() << 8u) : 0u), capturing_graph_ ? d_pos_ : nullptr);
+    };
+    switch (dt) {
+        case  2u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<2>);  break;
+        case 15u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<15>); break;
+        case 17u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<17>); break;
+        case 18u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<18>); break;
+        case 19u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<19>); break;
+        case 20u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<20>); break;
+        default:  launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store);        break;
+    }
     return check_launch();
 }
 

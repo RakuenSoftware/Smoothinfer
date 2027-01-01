@@ -522,7 +522,10 @@ public:
         : dev_(dev), q_(q), ptr_(ptr), size_(size), domain_(dom), host_vis_(host_vis) {}
 
     ~XpuBuffer() override {
-        if (ptr_) sycl::free(ptr_, q_);
+        if (ptr_) {
+            q_.wait();
+            sycl::free(ptr_, q_);
+        }
     }
 
     Device& device() const noexcept override;
@@ -1710,6 +1713,248 @@ public:
         return Status::ok();
     }
 
+    Status ensure_ggml_q8_1_xpu(const float* ap, uint32_t M, uint32_t K,
+                                bool reuse_a_preq, const void* cp,
+                                RadGgmlQ8_1*& out_ptr) {
+        const uint32_t n_units = K >> 5u;
+        const std::size_t total_slabs = static_cast<std::size_t>(M) * n_units;
+        const std::size_t need_bytes = total_slabs * sizeof(RadGgmlQ8_1);
+        if (!ggml_a_q8_1_ || ggml_a_q8_1_->size_bytes() < need_bytes) {
+            auto b = allocate(need_bytes, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            ggml_a_q8_1_ = std::move(*b);
+            ggml_a_src_ = nullptr;
+        }
+        auto* xq8 = static_cast<RadGgmlQ8_1*>(ggml_a_q8_1_->native_handle());
+        const bool cache_hit = reuse_a_preq && ggml_a_src_ == ap &&
+                               ggml_a_m_ == M && ggml_a_k_ == K &&
+                               static_cast<const void*>(cp) != static_cast<const void*>(ap);
+        if (!cache_hit) {
+            q_.parallel_for(sycl::range<1>(total_slabs), [=](sycl::id<1> idx) {
+                const std::size_t s = idx[0];
+                rad_ggml_quantize_q8_1(ap + s * 32u, &xq8[s]);
+            });
+            if (static_cast<const void*>(cp) != static_cast<const void*>(ap)) {
+                ggml_a_src_ = ap;
+                ggml_a_m_ = M;
+                ggml_a_k_ = K;
+            }
+        }
+        out_ptr = xq8;
+        return Status::ok();
+    }
+
+    template <int T>
+    void launch_ggml_gemm_q8_1_xpu(const RadGgmlQ8_1* xq8, const uint8_t* bp, float* cp,
+                                   uint32_t M, uint32_t N, uint32_t K, std::size_t rb,
+                                   uint32_t stride, uint32_t col_off,
+                                   float alpha, float beta) {
+        const uint32_t n_units = K >> 5u;
+        if (M >= 4u) {
+            // Gen12/Xe SLM-tiled SIMD8 DP4A GGML GEMM:
+            // - 8 SIMD8 subgroups (64 threads/WG), kTileU = 8 slabs (256 K-elems) in SLM
+            // - Lane lx owns slab u = u0 + lx; unpacks weight slab ONCE into registers and reuses across kBM rows!
+            constexpr bool kFastReg = (T == RAD_GG_Q8_0 || T == RAD_GG_Q4_0 || T == RAD_GG_Q4_K);
+            constexpr uint32_t kBM = kFastReg ? 16u : 8u;
+            constexpr uint32_t kBN = 2u;
+            constexpr uint32_t kWgX = 8u;
+            constexpr uint32_t kWgY = 8u;
+            constexpr uint32_t kTileU = 8u;
+            const uint32_t gm_blks = (M + kBM - 1u) / kBM;
+            const uint32_t gn_blks = (N + (kWgY * kBN) - 1u) / (kWgY * kBN);
+            q_.submit([&](sycl::handler& h) {
+                sycl::local_accessor<RadGgmlQ8_1, 1> sX(sycl::range<1>(kBM * kTileU), h);
+                h.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(gm_blks * kWgY, gn_blks * kWgX),
+                                      sycl::range<2>(kWgY, kWgX)),
+                    [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(8)]] {
+                        const uint32_t ly = static_cast<uint32_t>(item.get_local_id(0));
+                        const uint32_t lx = static_cast<uint32_t>(item.get_local_id(1));
+                        const uint32_t tid = ly * kWgX + lx;
+                        const uint32_t m_base = static_cast<uint32_t>(item.get_group(0)) * kBM;
+                        const uint32_t col0 = (static_cast<uint32_t>(item.get_group(1)) * kWgY + ly) * kBN;
+                        const bool ok0 = (col0 < N);
+                        const bool ok1 = (col0 + 1u < N);
+                        const uint32_t c0 = ok0 ? col0 : (N - 1u);
+                        const uint32_t c1 = ok1 ? (col0 + 1u) : c0;
+                        const uint8_t* w0 = bp + static_cast<std::size_t>(c0) * rb;
+                        const uint8_t* w1 = bp + static_cast<std::size_t>(c1) * rb;
+
+                        float acc0[kBM], acc1[kBM];
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < kBM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+                        for (uint32_t u0 = 0u; u0 < n_units; u0 += kTileU) {
+                            const uint32_t nu = sycl::min(kTileU, n_units - u0);
+                            for (uint32_t idx = tid; idx < kBM * kTileU; idx += kWgX * kWgY) {
+                                const uint32_t mm = idx >> 3u;
+                                const uint32_t lu = idx & 7u;
+                                if (lu < nu) {
+                                    const uint32_t mr = sycl::min(m_base + mm, M - 1u);
+                                    sX[idx] = xq8[static_cast<std::size_t>(mr) * n_units + u0 + lu];
+                                }
+                            }
+                            sycl::group_barrier(item.get_group());
+                            if (lx < nu) {
+                                const uint32_t u = u0 + lx;
+                                if constexpr (T == RAD_GG_Q8_0) {
+                                    const uint8_t* b0 = w0 + static_cast<std::size_t>(u) * 34u;
+                                    const float wd0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
+                                    int32_t wq[8];
+                                    #pragma unroll
+                                    for (int g = 0; g < 8; ++g) wq[g] = static_cast<int32_t>(rad_ggml_ld_u32(b0 + 2u + 4u * g));
+                                    #pragma unroll
+                                    for (uint32_t m = 0u; m < kBM; ++m) {
+                                        const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                        int32_t dp = 0;
+                                        #pragma unroll
+                                        for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(wq[g], xv.q[g], dp);
+                                        acc0[m] += (wd0 * xv.d) * static_cast<float>(dp);
+                                    }
+                                    if (ok1) {
+                                        const uint8_t* b1 = w1 + static_cast<std::size_t>(u) * 34u;
+                                        const float wd1 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b1));
+                                        #pragma unroll
+                                        for (int g = 0; g < 8; ++g) wq[g] = static_cast<int32_t>(rad_ggml_ld_u32(b1 + 2u + 4u * g));
+                                        #pragma unroll
+                                        for (uint32_t m = 0u; m < kBM; ++m) {
+                                            const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                            int32_t dp = 0;
+                                            #pragma unroll
+                                            for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(wq[g], xv.q[g], dp);
+                                            acc1[m] += (wd1 * xv.d) * static_cast<float>(dp);
+                                        }
+                                    }
+                                } else if constexpr (T == RAD_GG_Q4_0) {
+                                    auto accum_q4_0 = [&](const uint8_t* wr, float* acc) {
+                                        const uint8_t* b = wr + static_cast<std::size_t>(u) * 18u;
+                                        const float wd = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+                                        int32_t wq[8];
+                                        #pragma unroll
+                                        for (int g = 0; g < 4; ++g) {
+                                            const uint32_t raw = rad_ggml_ld_u32(b + 2u + 4u * g);
+                                            wq[g]     = static_cast<int32_t>(raw & 0x0F0F0F0Fu);
+                                            wq[g + 4] = static_cast<int32_t>((raw >> 4) & 0x0F0F0F0Fu);
+                                        }
+                                        #pragma unroll
+                                        for (uint32_t m = 0u; m < kBM; ++m) {
+                                            const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                            int32_t dp = 0;
+                                            #pragma unroll
+                                            for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(wq[g], xv.q[g], dp);
+                                            acc[m] += wd * (xv.d * static_cast<float>(dp) - 8.0f * (xv.s0 + xv.s1));
+                                        }
+                                    };
+                                    accum_q4_0(w0, acc0);
+                                    if (ok1) accum_q4_0(w1, acc1);
+                                } else if constexpr (T == RAD_GG_Q4_K) {
+                                    const int blk = static_cast<int>(u >> 3u);
+                                    const int sub = static_cast<int>(u & 7u);
+                                    auto accum_q4_k = [&](const uint8_t* wr, float* acc) {
+                                        const uint8_t* b = wr + static_cast<std::size_t>(blk) * 144u;
+                                        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+                                        const float dmin = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 2u));
+                                        uint8_t sc, mn;
+                                        rad_ggml_k4_scale_min(sub, b + 4u, &sc, &mn);
+                                        const float w_sc = d * static_cast<float>(sc);
+                                        const float w_mn = dmin * static_cast<float>(mn);
+                                        const uint8_t* q = b + 16u + 32u * (sub >> 1);
+                                        int32_t wq[8];
+                                        if ((sub & 1) == 0) {
+                                            #pragma unroll
+                                            for (int g = 0; g < 8; ++g) wq[g] = static_cast<int32_t>(rad_ggml_ld_u32(q + 4u * g) & 0x0F0F0F0Fu);
+                                        } else {
+                                            #pragma unroll
+                                            for (int g = 0; g < 8; ++g) wq[g] = static_cast<int32_t>((rad_ggml_ld_u32(q + 4u * g) >> 4) & 0x0F0F0F0Fu);
+                                        }
+                                        #pragma unroll
+                                        for (uint32_t m = 0u; m < kBM; ++m) {
+                                            const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                            int32_t dp = 0;
+                                            #pragma unroll
+                                            for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(wq[g], xv.q[g], dp);
+                                            acc[m] += w_sc * (xv.d * static_cast<float>(dp)) - w_mn * (xv.s0 + xv.s1);
+                                        }
+                                    };
+                                    accum_q4_k(w0, acc0);
+                                    if (ok1) accum_q4_k(w1, acc1);
+                                } else {
+                                    #pragma unroll
+                                    for (uint32_t m = 0u; m < kBM; ++m) {
+                                        const RadGgmlQ8_1& xv = sX[m * kTileU + lx];
+                                        acc0[m] += rad_ggml_dot32_q8_1<T>(w0, static_cast<int>(u), xv);
+                                        if (ok1) acc1[m] += rad_ggml_dot32_q8_1<T>(w1, static_cast<int>(u), xv);
+                                    }
+                                }
+                            }
+                            if (u0 + kTileU < n_units) sycl::group_barrier(item.get_group());
+                        }
+
+                        auto sg = item.get_sub_group();
+                        for (uint32_t m = 0u; m < kBM; ++m) {
+                            const uint32_t mr = m_base + m;
+                            if (mr >= M) break;
+                            const float s0 = sycl::reduce_over_group(sg, acc0[m], sycl::plus<float>{});
+                            const float s1 = ok1 ? sycl::reduce_over_group(sg, acc1[m], sycl::plus<float>{}) : 0.0f;
+                            if (lx == 0u) {
+                                const std::size_t row_off = static_cast<std::size_t>(mr) * stride + col_off;
+                                if (ok0) {
+                                    const std::size_t o0 = row_off + col0;
+                                    cp[o0] = (beta == 0.0f) ? (alpha * s0) : (alpha * s0 + beta * cp[o0]);
+                                }
+                                if (ok1) {
+                                    const std::size_t o1 = row_off + col0 + 1u;
+                                    cp[o1] = (beta == 0.0f) ? (alpha * s1) : (alpha * s1 + beta * cp[o1]);
+                                }
+                            }
+                        }
+                    });
+            });
+            return;
+        }
+
+        // Decode / small-M (M = 1..3) Gen12/Xe SIMD8 DP4A GEMV: 4 subgroups/WG x 2 cols/subgroup, zero barriers!
+        constexpr uint32_t kWgY = 4u;
+        constexpr uint32_t kWgX = 8u;
+        constexpr uint32_t kBN  = 2u;
+        const uint32_t gn_blks = (N + (kWgY * kBN) - 1u) / (kWgY * kBN);
+        q_.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(gn_blks * kWgY, kWgX), sycl::range<2>(kWgY, kWgX)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(8)]] {
+                const uint32_t ly = static_cast<uint32_t>(item.get_local_id(0));
+                const uint32_t lx = static_cast<uint32_t>(item.get_local_id(1));
+                const uint32_t col0 = (static_cast<uint32_t>(item.get_group(0)) * kWgY + ly) * kBN;
+                const bool ok0 = (col0 < N);
+                const bool ok1 = (col0 + 1u < N);
+                if (!ok0) return;
+                const uint8_t* w0 = bp + static_cast<std::size_t>(col0) * rb;
+                const uint8_t* w1 = ok1 ? (w0 + rb) : w0;
+                float a0[3] = {0.0f, 0.0f, 0.0f};
+                float a1[3] = {0.0f, 0.0f, 0.0f};
+                for (uint32_t u = lx; u < n_units; u += kWgX) {
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        const RadGgmlQ8_1 xv = xq8[static_cast<std::size_t>(m) * n_units + u];
+                        a0[m] += rad_ggml_dot32_q8_1<T>(w0, static_cast<int>(u), xv);
+                        if (ok1) a1[m] += rad_ggml_dot32_q8_1<T>(w1, static_cast<int>(u), xv);
+                    }
+                }
+                auto sg = item.get_sub_group();
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const float s0 = sycl::reduce_over_group(sg, a0[m], sycl::plus<float>{});
+                    const float s1 = ok1 ? sycl::reduce_over_group(sg, a1[m], sycl::plus<float>{}) : 0.0f;
+                    if (lx == 0u) {
+                        const std::size_t row_off = static_cast<std::size_t>(m) * stride + col_off;
+                        const std::size_t o0 = row_off + col0;
+                        cp[o0] = (beta == 0.0f) ? (alpha * s0) : (alpha * s0 + beta * cp[o0]);
+                        if (ok1) {
+                            const std::size_t o1 = row_off + col0 + 1u;
+                            cp[o1] = (beta == 0.0f) ? (alpha * s1) : (alpha * s1 + beta * cp[o1]);
+                        }
+                    }
+                }
+            });
+    }
+
     template <int T>
     void launch_ggml_gemm_xpu(const float* ap, const uint8_t* bp, float* cp,
                               uint32_t M, uint32_t N, uint32_t K, std::size_t rb,
@@ -2168,6 +2413,34 @@ public:
         const int rad_ty = dtype_to_rad_ggml(p.b_dtype);
         if (rad_ty >= 0) {
             const std::size_t rb = dtype_nbytes(p.b_dtype, K);
+            const uint32_t stride = (p.ldc > 0u) ? p.ldc : N;
+            const uint32_t col_off = p.c_col_offset;
+            if (p.trans_b && (K & 31u) == 0u && rad_ggml_uses_q8_1(rad_ty)) {
+                RadGgmlQ8_1* xq8 = nullptr;
+                Status qst = ensure_ggml_q8_1_xpu(ap, M, K, p.reuse_a_preq, cp, xq8);
+                if (!qst) return qst;
+                switch (rad_ty) {
+                    case RAD_GG_Q4_0:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q4_0>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q4_1:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q4_1>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q5_0:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q5_0>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q5_1:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q5_1>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q8_0:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q8_0>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_IQ4_NL:  launch_ggml_gemm_q8_1_xpu<RAD_GG_IQ4_NL> (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q2_K:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q2_K>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q3_K:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q3_K>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q4_K:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q4_K>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q5_K:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q5_K>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_Q6_K:    launch_ggml_gemm_q8_1_xpu<RAD_GG_Q6_K>   (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_IQ4_XS:  launch_ggml_gemm_q8_1_xpu<RAD_GG_IQ4_XS> (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_IQ2_XXS: launch_ggml_gemm_q8_1_xpu<RAD_GG_IQ2_XXS>(xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_IQ2_XS:  launch_ggml_gemm_q8_1_xpu<RAD_GG_IQ2_XS> (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_IQ2_S:   launch_ggml_gemm_q8_1_xpu<RAD_GG_IQ2_S>  (xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    case RAD_GG_IQ3_XXS: launch_ggml_gemm_q8_1_xpu<RAD_GG_IQ3_XXS>(xq8, bp, cp, M, N, K, rb, stride, col_off, alpha, beta); break;
+                    default: break;
+                }
+                if (cp == ggml_a_src_) ggml_a_src_ = nullptr;
+                return Status::ok();
+            }
             switch (rad_ty) {
                 case RAD_GG_Q4_0:    launch_ggml_gemm_xpu<RAD_GG_Q4_0>(ap, bp, cp, M, N, K, rb, alpha, beta); return Status::ok();
                 case RAD_GG_Q4_1:    launch_ggml_gemm_xpu<RAD_GG_Q4_1>(ap, bp, cp, M, N, K, rb, alpha, beta); return Status::ok();
@@ -3822,6 +4095,10 @@ private:
     uint32_t qs_a_i8_m_ = 0u;
     uint32_t qs_a_i8_k_ = 0u;
     uint32_t qs_a_i8_planes_ = 0u;
+    BufferPtr ggml_a_q8_1_;
+    const void* ggml_a_src_ = nullptr;
+    uint32_t ggml_a_m_ = 0u;
+    uint32_t ggml_a_k_ = 0u;
 };
 
 Device& XpuBuffer::device() const noexcept { return dev_; }

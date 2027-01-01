@@ -228,6 +228,173 @@ inline bool has_cpu_avx2_rht() noexcept {
     static const bool ok = __builtin_cpu_supports("avx2");
     return ok;
 }
+
+inline bool has_cpu_avx2_fma() noexcept {
+    static const bool ok = (__builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0);
+    return ok;
+}
+
+__attribute__((always_inline, target("avx2,fma")))
+inline float avx2_hsum8(__m256 v) noexcept {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((always_inline, target("avx2,fma")))
+inline float avx2_hmax8(__m256 v) noexcept {
+    __m128 s = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_max_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((always_inline, target("avx2,fma")))
+inline float avx2_hmin8(__m256 v) noexcept {
+    __m128 s = _mm_min_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_min_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_min_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+void kv_encode_int4_1p_block16_avx2(const float* sp16, float g, float inv_g, float inv_7g,
+                                    uint8_t& out_sc, uint8_t& out_zc, uint8_t* q_p8) noexcept {
+    const __m256 vx0 = _mm256_loadu_ps(sp16);
+    const __m256 vx1 = _mm256_loadu_ps(sp16 + 8u);
+    const float vmin = avx2_hmin8(_mm256_min_ps(vx0, vx1));
+    const float vmax = avx2_hmax8(_mm256_max_ps(vx0, vx1));
+    const float x_sum = avx2_hsum8(_mm256_add_ps(vx0, vx1));
+    const float x_mean = x_sum * (1.0f / 16.0f);
+    const float mid = 0.5f * (vmin + vmax);
+    if (!(vmax > vmin)) {
+        out_sc = 0u;
+        out_zc = f32_to_fp8_e4m3_signed(mid * inv_7g);
+        std::memset(q_p8, 0, 8u);
+        return;
+    }
+    const __m256 v_abs_mask = _mm256_set1_ps(-0.0f);
+    const __m256 v7  = _mm256_set1_ps(7.0f);
+    const __m256 vn7 = _mm256_set1_ps(-7.0f);
+    const float z_inits[3] = { 0.0f, mid, x_mean };
+    float best_err = 3.402823466e+38f;
+    uint8_t best_sc = 1u, best_zc = 0u;
+    __m256 best_vq0 = _mm256_setzero_ps();
+    __m256 best_vq1 = _mm256_setzero_ps();
+    for (int zi = 0; zi < 3; ++zi) {
+        const uint8_t zc0 = (zi == 0) ? 0u : f32_to_fp8_e4m3_signed(z_inits[zi] * inv_7g);
+        const float zf0 = (zi == 0) ? 0.0f : (g * 7.0f * fp8_e4m3_signed_to_f32(zc0));
+        const __m256 vzf0 = _mm256_set1_ps(zf0);
+        const __m256 dx0 = _mm256_sub_ps(vx0, vzf0);
+        const __m256 dx1 = _mm256_sub_ps(vx1, vzf0);
+        const float bmax = avx2_hmax8(_mm256_max_ps(_mm256_andnot_ps(v_abs_mask, dx0),
+                                                    _mm256_andnot_ps(v_abs_mask, dx1)));
+        if (!(bmax > 0.0f)) continue;
+        const int base = static_cast<int>(f32_to_fp8_e4m3_pos((bmax * inv_g) * (1.0f / 7.0f)));
+        for (int dd = -1; dd <= 2; ++dd) {
+            const uint8_t ci = static_cast<uint8_t>(std::clamp(base + dd, 1, 0x7E));
+            const float sc = g * fp8_e4m3_pos_to_f32(ci);
+            const __m256 vsc  = _mm256_set1_ps(sc);
+            const __m256 vinv = _mm256_set1_ps(1.0f / sc);
+            const __m256 vq0 = _mm256_max_ps(vn7, _mm256_min_ps(v7,
+                _mm256_round_ps(_mm256_mul_ps(dx0, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+            const __m256 vq1 = _mm256_max_ps(vn7, _mm256_min_ps(v7,
+                _mm256_round_ps(_mm256_mul_ps(dx1, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+            const float q_sum  = avx2_hsum8(_mm256_add_ps(vq0, vq1));
+            const float qq_sum = avx2_hsum8(_mm256_fmadd_ps(vq0, vq0, _mm256_mul_ps(vq1, vq1)));
+            const float xq_sum = avx2_hsum8(_mm256_fmadd_ps(vx0, vq0, _mm256_mul_ps(vx1, vq1)));
+            const __m256 ve0   = _mm256_fnmadd_ps(vq0, vsc, dx0);
+            const __m256 ve1   = _mm256_fnmadd_ps(vq1, vsc, dx1);
+            const float loss   = avx2_hsum8(_mm256_fmadd_ps(ve0, ve0, _mm256_mul_ps(ve1, ve1)));
+            if (loss < best_err) {
+                best_err = loss; best_sc = ci; best_zc = zc0;
+                best_vq0 = vq0; best_vq1 = vq1;
+            }
+            const float q_mean = q_sum * (1.0f / 16.0f);
+            const float var_q  = qq_sum - q_sum * q_mean;
+            if (var_q > 1.0e-6f) {
+                const float sc_star = (xq_sum - x_sum * q_mean) / var_q;
+                if (sc_star > 0.0f) {
+                    const uint8_t ls_sc = static_cast<uint8_t>(
+                        std::clamp<int>(static_cast<int>(f32_to_fp8_e4m3_pos(sc_star * inv_g)), 1, 0x7E));
+                    const float lsc = g * fp8_e4m3_pos_to_f32(ls_sc);
+                    const float z_star = x_mean - lsc * q_mean;
+                    const uint8_t ls_zc = f32_to_fp8_e4m3_signed(z_star * inv_7g);
+                    const float lzf = g * 7.0f * fp8_e4m3_signed_to_f32(ls_zc);
+                    const __m256 vlsc = _mm256_set1_ps(lsc);
+                    const __m256 vlzf = _mm256_set1_ps(lzf);
+                    const __m256 vl0  = _mm256_sub_ps(vx0, _mm256_fmadd_ps(vq0, vlsc, vlzf));
+                    const __m256 vl1  = _mm256_sub_ps(vx1, _mm256_fmadd_ps(vq1, vlsc, vlzf));
+                    const float err_ls = avx2_hsum8(_mm256_fmadd_ps(vl0, vl0, _mm256_mul_ps(vl1, vl1)));
+                    if (err_ls < best_err) {
+                        best_err = err_ls; best_sc = ls_sc; best_zc = ls_zc;
+                        best_vq0 = vq0; best_vq1 = vq1;
+                    }
+                }
+            }
+        }
+    }
+    out_sc = best_sc;
+    out_zc = best_zc;
+    alignas(32) int32_t q16[16];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(q16 + 0u), _mm256_cvtps_epi32(best_vq0));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(q16 + 8u), _mm256_cvtps_epi32(best_vq1));
+    for (int i = 0; i < 8; ++i) {
+        const int32_t a = q16[i * 2 + 0];
+        const int32_t b = q16[i * 2 + 1];
+        const uint8_t n0 = (a < 0) ? static_cast<uint8_t>(8u | static_cast<uint32_t>(-a)) : static_cast<uint8_t>(a & 7u);
+        const uint8_t n1 = (b < 0) ? static_cast<uint8_t>(8u | static_cast<uint32_t>(-b)) : static_cast<uint8_t>(b & 7u);
+        q_p8[i] = static_cast<uint8_t>(n0 | (n1 << 4u));
+    }
+}
+
+template <int BITS>
+__attribute__((target("avx2,fma")))
+void kv_encode_tightaff_int56_block16_fit_avx2(const float* sp16, float& out_sc, float& out_zf) noexcept {
+    static_assert(BITS == 5 || BITS == 6);
+    constexpr float kFLevels   = static_cast<float>(1 << BITS);
+    constexpr float kInvLevels = 1.0f / kFLevels;
+    constexpr float kFMin      = static_cast<float>(-(1 << (BITS - 1)));
+    constexpr float kFMax      = static_cast<float>((1 << (BITS - 1)) - 1);
+    const __m256 vx0 = _mm256_loadu_ps(sp16);
+    const __m256 vx1 = _mm256_loadu_ps(sp16 + 8u);
+    const float vmin = avx2_hmin8(_mm256_min_ps(vx0, vx1));
+    const float vmax = avx2_hmax8(_mm256_max_ps(vx0, vx1));
+    const float x_sum = avx2_hsum8(_mm256_add_ps(vx0, vx1));
+    const float x_mean = x_sum * (1.0f / 16.0f);
+    float sc = 0.0f;
+    float zf = 0.5f * (vmin + vmax);
+    if (vmax > vmin) {
+        sc = (vmax - vmin) * kInvLevels;
+        const __m256 v_min = _mm256_set1_ps(kFMin);
+        const __m256 v_max = _mm256_set1_ps(kFMax);
+        const __m256 v_half = _mm256_set1_ps(0.5f);
+        for (int it = 0; it < 2; ++it) {
+            const float inv = (sc > 1.0e-30f) ? (1.0f / sc) : 0.0f;
+            const __m256 vzf  = _mm256_set1_ps(zf);
+            const __m256 vinv = _mm256_set1_ps(inv);
+            const __m256 fq0 = _mm256_add_ps(_mm256_max_ps(v_min, _mm256_min_ps(v_max,
+                _mm256_round_ps(_mm256_mul_ps(_mm256_sub_ps(vx0, vzf), vinv), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC))), v_half);
+            const __m256 fq1 = _mm256_add_ps(_mm256_max_ps(v_min, _mm256_min_ps(v_max,
+                _mm256_round_ps(_mm256_mul_ps(_mm256_sub_ps(vx1, vzf), vinv), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC))), v_half);
+            const float q_sum  = avx2_hsum8(_mm256_add_ps(fq0, fq1));
+            const float qq_sum = avx2_hsum8(_mm256_fmadd_ps(fq0, fq0, _mm256_mul_ps(fq1, fq1)));
+            const float xq_sum = avx2_hsum8(_mm256_fmadd_ps(vx0, fq0, _mm256_mul_ps(vx1, fq1)));
+            const float q_mean = q_sum * (1.0f / 16.0f);
+            const float var_q  = qq_sum - q_sum * q_mean;
+            if (var_q > 1.0e-6f) {
+                const float sc_new = (xq_sum - x_sum * q_mean) / var_q;
+                if (sc_new > 1.0e-30f) {
+                    sc = sc_new;
+                    zf = x_mean - sc * q_mean;
+                }
+            }
+        }
+    }
+    out_sc = sc;
+    out_zf = zf;
+}
 } // namespace
 #endif
 
@@ -297,6 +464,17 @@ static void kv_encode_tightaff_int56_heads(const float* src, uint8_t* dst,
             const uint32_t d0 = b << 4u;
             const uint32_t d1 = std::min(d0 + 16u, head_dim);
             const uint32_t blen = d1 - d0;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+            if (blen == 16u && has_cpu_avx2_fma()) {
+                float sc = 0.0f, zf = 0.0f;
+                kv_encode_tightaff_int56_block16_fit_avx2<BITS>(sp + d0, sc, zf);
+                sc_f[b] = sc;
+                zf_f[b] = zf;
+                gs_max = std::max(gs_max, sc);
+                gz_max = std::max(gz_max, std::fabs(zf));
+                continue;
+            }
+#endif
             float vmin = sp[d0], vmax = sp[d0], x_sum = 0.0f;
             for (uint32_t d = d0; d < d1; ++d) {
                 vmin = std::min(vmin, sp[d]);
@@ -461,6 +639,12 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                 const uint32_t d0 = b << 4u;
                 const uint32_t d1 = std::min(d0 + 16u, head_dim);
                 const uint32_t blen = d1 - d0;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+                if (blen == 16u && has_cpu_avx2_fma()) {
+                    kv_encode_int4_1p_block16_avx2(sp + d0, g, inv_g, inv_7g, sc_p[b], zc_p[b], q_p + b * 8u);
+                    continue;
+                }
+#endif
                 float vmin = sp[d0], vmax = sp[d0], x_sum = 0.0f;
                 for (uint32_t d = d0; d < d1; ++d) {
                     vmin = std::min(vmin, sp[d]);

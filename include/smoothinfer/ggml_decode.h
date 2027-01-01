@@ -149,6 +149,10 @@ RAD_GG_HD int32_t rad_ggml_iq4nl_4nib_prmt(uint32_t q4_masked) {
 RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(h));
+#elif defined(__SYCL_DEVICE_ONLY__)
+    sycl::half hv;
+    memcpy(&hv, &h, sizeof(hv));
+    return static_cast<float>(hv);
 #else
     const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, bits;
@@ -170,7 +174,7 @@ RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
 }
 
 RAD_GG_HD uint16_t rad_ggml_ld_u16(const uint8_t* p) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
     uint16_t v;
     memcpy(&v, p, sizeof(v));
     return v;
@@ -183,7 +187,7 @@ RAD_GG_HD uint16_t rad_ggml_ld_u16(const uint8_t* p) {
 }
 
 RAD_GG_HD uint32_t rad_ggml_ld_u32(const uint8_t* p) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__)
     uint32_t v;
     memcpy(&v, p, sizeof(v));
     return v;
@@ -205,6 +209,8 @@ RAD_GG_HD int32_t rad_ggml_pack_i8x4(int a, int b, int c, int d) {
 RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(SI_XPU_HAS_DOT_ACC) && SI_XPU_HAS_DOT_ACC
+    return sycl::ext::oneapi::dot_acc(a, b, c);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
