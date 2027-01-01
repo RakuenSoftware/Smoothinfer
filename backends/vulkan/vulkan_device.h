@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -150,6 +152,8 @@ public:
     void set_qs_policy(const QsPolicy& policy) noexcept override {
         qs_policy_ = policy;
     }
+
+    uint64_t query_free_mem_bytes() const noexcept override;
 
     StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override;
 
@@ -389,6 +393,8 @@ private:
     std::size_t free_pool_bytes_ = 0;
     std::vector<VkAllocHandle> pending_retire_;
     std::size_t pending_retire_bytes_ = 0;
+    std::atomic<uint64_t> allocated_bytes_{0};
+    uint64_t uma_safe_cap_bytes_ = 0;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;

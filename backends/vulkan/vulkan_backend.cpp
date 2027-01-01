@@ -591,10 +591,18 @@ void VulkanDevice::populate_device_info(const VkPhysicalDeviceProperties& props,
     }
     if (info_.kind == DeviceKind::IntegratedGpu) {
         info_.mem_total_bytes = std::max(dev_local_mem, max_heap);
+        // Reserve UMA GTT/VRAM headroom for page tables, command buffers, and desktop compositor
+        // so large models cleanly spill to CPU instead of hitting kernel amdgpu_gem_va_ioctl ENOMEM.
+        const uint64_t reserve = (info_.mem_total_bytes >= (4ULL << 30))
+            ? std::max<uint64_t>(1ULL << 30, (info_.mem_total_bytes * 15ULL) / 100ULL)
+            : std::min<uint64_t>(info_.mem_total_bytes / 4ULL, 256ULL << 20);
+        uma_safe_cap_bytes_ = (info_.mem_total_bytes > reserve) ? (info_.mem_total_bytes - reserve) : info_.mem_total_bytes;
+        info_.mem_avail_bytes = uma_safe_cap_bytes_;
     } else {
         info_.mem_total_bytes = dev_local_mem > 0 ? dev_local_mem : max_heap;
+        uma_safe_cap_bytes_ = 0;
+        info_.mem_avail_bytes = info_.mem_total_bytes;
     }
-    info_.mem_avail_bytes = info_.mem_total_bytes;
 
     info_.unified_memory = (info_.kind == DeviceKind::IntegratedGpu || info_.kind == DeviceKind::Cpu);
     info_.supports_dmabuf = supports_dmabuf_;
@@ -650,6 +658,14 @@ Status VulkanDevice::init() {
 
     populate_device_info(props, driver_props, caps);
     return upload_iq_lut();
+}
+
+uint64_t VulkanDevice::query_free_mem_bytes() const noexcept {
+    const uint64_t cap = (info_.kind == DeviceKind::IntegratedGpu && uma_safe_cap_bytes_ > 0u)
+        ? uma_safe_cap_bytes_
+        : info_.mem_avail_bytes;
+    const uint64_t used = allocated_bytes_.load(std::memory_order_relaxed);
+    return (cap > used) ? (cap - used) : 0u;
 }
 
 StatusOr<BufferPtr> VulkanDevice::allocate(std::size_t bytes, MemDomain domain) {
@@ -759,6 +775,17 @@ StatusOr<BufferPtr> VulkanDevice::allocate(std::size_t bytes, MemDomain domain) 
         mai.pNext = &export_info;
     }
 
+    if (info_.kind == DeviceKind::IntegratedGpu && uma_safe_cap_bytes_ > 0u) {
+        const uint64_t used_now = allocated_bytes_.load(std::memory_order_relaxed);
+        const uint64_t hard_cap = (info_.mem_total_bytes > (128ULL << 20))
+            ? (info_.mem_total_bytes - (128ULL << 20)) : info_.mem_total_bytes;
+        if ((vk_alloc_size > (16ULL << 20) && used_now + vk_alloc_size > uma_safe_cap_bytes_) ||
+            (used_now + vk_alloc_size > hard_cap)) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            return Status::out_of_memory(info_.id + " UMA safe GTT/VRAM budget exceeded");
+        }
+    }
+
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = vkAllocateMemory(device_, &mai, nullptr, &mem);
     if (r != VK_SUCCESS && fallback_mem_type != UINT32_MAX && fallback_mem_type != mem_type) {
@@ -784,6 +811,7 @@ StatusOr<BufferPtr> VulkanDevice::allocate(std::size_t bytes, MemDomain domain) 
         }
     }
 
+    allocated_bytes_.fetch_add(vk_alloc_size, std::memory_order_relaxed);
     return BufferPtr(std::make_shared<VulkanBuffer>(
         *this, device_, buf, mem, bytes, vk_alloc_size, domain, mapped,
         want_dmabuf, poolable, get_memory_fd_fn_));
@@ -873,6 +901,7 @@ StatusOr<BufferPtr> VulkanDevice::import_dmabuf(int dmabuf_fd, std::size_t bytes
         }
     }
 
+    allocated_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     return BufferPtr(std::make_shared<VulkanBuffer>(
         *this, device_, buf, mem, bytes, bytes, MemDomain::DmaBuf, mapped,
         false, false, get_memory_fd_fn_));
@@ -1225,7 +1254,14 @@ void VulkanDevice::destroy_pipeline(PipelineBundle& p) {
 void VulkanDevice::destroy_handle_locked(const VkAllocHandle& h) noexcept {
     if (h.mapped) vkUnmapMemory(device_, h.mem);
     if (h.buf != VK_NULL_HANDLE) vkDestroyBuffer(device_, h.buf, nullptr);
-    if (h.mem != VK_NULL_HANDLE) vkFreeMemory(device_, h.mem, nullptr);
+    if (h.mem != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, h.mem, nullptr);
+        uint64_t cur = allocated_bytes_.load(std::memory_order_relaxed);
+        while (cur > 0u) {
+            const uint64_t next = (cur > h.alloc_size) ? (cur - h.alloc_size) : 0u;
+            if (allocated_bytes_.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+        }
+    }
 }
 
 void VulkanDevice::recycle_or_destroy_locked(const VkAllocHandle& h) noexcept {

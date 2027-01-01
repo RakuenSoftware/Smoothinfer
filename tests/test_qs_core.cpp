@@ -422,6 +422,26 @@ void test_live_devices_and_nvfp4_gemm_switching() {
             if (tier == QsTier::Auto) {
                 std::printf("  [device] %s\n",
                             qs_format_plan_summary(plan, info.id, info.backend_name).c_str());
+                if (info.backend_name == "vulkan") {
+                    const uint64_t f0 = dev->query_free_mem_bytes();
+                    CHECK(f0 > 0u && f0 <= info.mem_total_bytes, "vulkan query_free_mem_bytes in range");
+                    if (info.kind == DeviceKind::IntegratedGpu && info.mem_total_bytes >= (4ULL << 30)) {
+                        CHECK(info.mem_avail_bytes < info.mem_total_bytes, "vulkan UMA reserves headroom");
+                    }
+                    constexpr std::size_t kProbeBytes = 32ull << 20;
+                    if (f0 > kProbeBytes * 2u) {
+                        auto pb = dev->allocate(kProbeBytes, MemDomain::DeviceLocal);
+                        CHECK(pb.is_ok(), "vulkan UMA probe alloc");
+                        if (pb.is_ok()) {
+                            const uint64_t f1 = dev->query_free_mem_bytes();
+                            CHECK(f1 + kProbeBytes <= f0, "vulkan query_free_mem_bytes tracks live alloc");
+                            pb->reset();
+                            (void)dev->synchronize();
+                            const uint64_t f2 = dev->query_free_mem_bytes();
+                            CHECK(f2 >= f1 + kProbeBytes, "vulkan query_free_mem_bytes restores on free");
+                        }
+                    }
+                }
             }
         }
 
