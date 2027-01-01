@@ -1360,6 +1360,68 @@ int main() {
             }
         }
         std::printf("  [M10] KPC Paged-32 6b-K + Page-0 BOS sink + RHT-32 V (sk4/sk5/sk6: 184/200/216 B/hd) multi-backend parity PASS\n");
+        // High-split (seq_kv=641 -> 21 pages -> num_splits > 8) decode parity check for parallel k_attention_reduce
+        {
+            const uint32_t seq_kv = 641u, hd = 128u, nkv = 4u, nq = 16u;
+            std::mt19937 rng(20270109u);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<float> k_in(seq_kv * nkv * hd), v_in(seq_kv * nkv * hd), q_in(nq * hd);
+            for (float& x : k_in) x = nd(rng);
+            for (float& x : v_in) x = nd(rng);
+            for (float& x : q_in) x = nd(rng);
+            for (si::KVDType dt : {si::KVDType::I8, si::KVDType::K6_INT6}) {
+                const bool is_kpc = si::kv_dtype_is_kpc(dt);
+                const std::size_t k_bytes = is_kpc
+                    ? static_cast<std::size_t>(si::kv_kpc_num_pages(seq_kv)) * nkv * si::kv_kpc_page_head_bytes(dt, hd)
+                    : static_cast<std::size_t>(seq_kv) * nkv * si::kv_k_head_stride_bytes(dt, hd);
+                const std::size_t v_bytes = static_cast<std::size_t>(seq_kv) * nkv * si::kv_v_head_stride_bytes(dt, hd);
+                auto bk_c = cpu->allocate(k_bytes, si::MemDomain::HostPinned);
+                auto bv_c = cpu->allocate(v_bytes, si::MemDomain::HostPinned);
+                auto bks  = cpu->allocate(k_in.size() * 4u, si::MemDomain::HostPinned);
+                auto bvs  = cpu->allocate(v_in.size() * 4u, si::MemDomain::HostPinned);
+                auto bq_c = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                auto bo_c = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                std::memcpy((*bks)->host_ptr(), k_in.data(), k_in.size() * 4u);
+                std::memcpy((*bvs)->host_ptr(), v_in.data(), v_in.size() * 4u);
+                std::memcpy((*bq_c)->host_ptr(), q_in.data(), q_in.size() * 4u);
+                check(cpu->op_kv_store(cpu->default_stream(), **bks, **bvs, **bk_c, **bv_c, {seq_kv, nkv, hd, 0u, dt}).is_ok(), "M10L cpu store");
+                si::AttentionParams ap{};
+                ap.seq_q = 1u; ap.seq_kv = seq_kv; ap.n_heads = nq; ap.n_kv_heads = nkv;
+                ap.head_dim = hd; ap.pos_offset = seq_kv - 1u;
+                ap.scale = 1.0f / std::sqrt(static_cast<float>(hd));
+                ap.causal = true; ap.kv_dtype = dt;
+                check(cpu->op_attention(cpu->default_stream(), **bq_c, **bk_c, **bv_c, **bo_c, ap).is_ok(), "M10L cpu attn");
+                check(cpu->synchronize().is_ok(), "M10L cpu sync");
+                std::vector<float> ref_o(q_in.size());
+                std::memcpy(ref_o.data(), (*bo_c)->host_ptr(), ref_o.size() * 4u);
+                for (si::Device* gpu : gpus) {
+                    auto gk = gpu->allocate(k_bytes, si::MemDomain::DeviceLocal);
+                    auto gv = gpu->allocate(v_bytes, si::MemDomain::DeviceLocal);
+                    auto gks = gpu->allocate(k_in.size() * 4u, si::MemDomain::DeviceLocal);
+                    auto gvs = gpu->allocate(v_in.size() * 4u, si::MemDomain::DeviceLocal);
+                    auto gq  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                    auto go  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                    check(gpu->copy_to_device(**gks, 0, k_in.data(), k_in.size() * 4u).is_ok(), "M10L h2d k");
+                    check(gpu->copy_to_device(**gvs, 0, v_in.data(), v_in.size() * 4u).is_ok(), "M10L h2d v");
+                    check(gpu->copy_to_device(**gq,  0, q_in.data(), q_in.size() * 4u).is_ok(), "M10L h2d q");
+                    check(gpu->op_kv_store(gpu->default_stream(), **gks, **gvs, **gk, **gv, {seq_kv, nkv, hd, 0u, dt}).is_ok(), "M10L gpu store");
+                    check(gpu->op_attention(gpu->default_stream(), **gq, **gk, **gv, **go, ap).is_ok(), "M10L gpu attn");
+                    check(gpu->synchronize().is_ok(), "M10L gpu sync");
+                    std::vector<float> got_o(q_in.size());
+                    check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "M10L d2h o");
+                    bool all_fin = true;
+                    for (float v : got_o) if (!std::isfinite(v)) { all_fin = false; break; }
+                    const float diff = all_fin ? max_abs_diff(ref_o, got_o) : 999.0f;
+                    if (!all_fin || diff > 0.012f) {
+                        std::fprintf(stderr, "  [M10-LONG MISMATCH] dt=%u %s seq_kv=%u finite=%d diff=%.6f\n",
+                                     static_cast<unsigned>(dt), gpu->info().id.c_str(), seq_kv, (int)all_fin, diff);
+                        ++g_fail;
+                    }
+                    std::printf("  [M10L]  %-8s %-9s seq_kv=%u sq=1  max_diff=%.6f\n",
+                                is_kpc ? "sk6" : "i8", gpu->info().id.c_str(), seq_kv, diff);
+                }
+            }
+        }
     }
 
     if (g_fail == 0) {

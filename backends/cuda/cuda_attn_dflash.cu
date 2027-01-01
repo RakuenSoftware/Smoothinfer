@@ -379,23 +379,31 @@ Status CudaDevice::launch_attention_reduce(const Buffer& po, const Buffer& ml, B
                                            uint32_t num_splits, uint32_t kv_dt,
                                            uint32_t red_blk, bool use_pdl,
                                            RadGgmlQ8_1* out_q8) {
+    // Parallelize across splits (up to 8 groups of hd4 threads) whenever num_splits >= 4 on standard HD<=256!
+    const uint32_t base_dt = kv_dt & 0xFFu;
+    uint32_t eff_blk = red_blk;
+    if (base_dt != 3u && base_dt != 4u && num_splits >= 4u) {
+        if      (head_dim == 64u)  eff_blk = std::max<uint32_t>(eff_blk, 128u);
+        else if (head_dim == 128u) eff_blk = std::max<uint32_t>(eff_blk, 256u);
+        else if (head_dim == 256u) eff_blk = std::max<uint32_t>(eff_blk, 256u);
+    }
     dim3 red_grd(n_heads, seq_q);
     if (use_pdl) {
-        si::gpu::si_launch_pdl(true, red_grd, dim3(red_blk), stream_->handle(),
+        si::gpu::si_launch_pdl(true, red_grd, dim3(eff_blk), stream_->handle(),
             si::gpu::k_attention_reduce,
             static_cast<const float*>(po.native_handle()),
             static_cast<const float*>(ml.native_handle()),
             static_cast<float*>(out.native_handle()),
             n_heads, head_dim, num_splits, kv_dt, out_q8);
     } else {
-        si::gpu::k_attention_reduce<<<red_grd, red_blk, 0, stream_->handle()>>>(
+        si::gpu::k_attention_reduce<<<red_grd, eff_blk, 0, stream_->handle()>>>(
             static_cast<const float*>(po.native_handle()),
             static_cast<const float*>(ml.native_handle()),
             static_cast<float*>(out.native_handle()),
             n_heads, head_dim, num_splits, kv_dt, out_q8);
     }
     Status st = check_launch();
-    if (st && out_q8 && seq_q == 1u && (head_dim & 31u) == 0u && head_dim <= 512u && (red_blk & 31u) == 0u) {
+    if (st && out_q8 && seq_q == 1u && (head_dim & 31u) == 0u && head_dim <= 512u && (eff_blk & 31u) == 0u) {
         q8_preq_commit(out, n_heads * head_dim);
     }
     return st;
@@ -1150,34 +1158,41 @@ Status CudaDevice::op_attention_impl(const Buffer& q, const Buffer& k, const Buf
             const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
             const uint32_t eff_heads = p.n_kv_heads * p.seq_q;
             const uint32_t cap_splits = (p.seq_q == 1u && p.sliding_window > 0u && p.sliding_window <= 2048u) ? 32u : kMaxSplits;
-            const uint32_t desired_ctas = (p.seq_q == 1u && span >= 4096u)
-                ? std::max<uint32_t>(96u, num_sms_ * (capturing_graph_ ? 4u : 6u))
-                : ((p.seq_q == 1u && span >= 1024u)
-                    ? std::max<uint32_t>(96u, num_sms_ * 3u)
-                    : 96u);
+            const bool use_nw4 = (gqa <= 4u);
             const uint32_t n_pages_est = std::max<uint32_t>(1u, kv_kpc_num_pages(span + (p.seq_q > 1u ? (p.seq_q - 1u) : 0u)));
+            // 1 full hardware wave: NWARPS=4 (128t, 10KB SMEM) fits 8 CTAs/SM, NWARPS=8 fits 4 CTAs/SM!
+            const uint32_t sm_mult = (p.seq_q == 1u && span >= 512u)
+                ? (use_nw4 ? 8u : 4u)
+                : 2u;
+            const uint32_t desired_ctas = std::max<uint32_t>(96u, num_sms_ * sm_mult);
             const uint32_t wave_splits = std::max<uint32_t>(p.seq_q == 1u ? 16u : 8u, desired_ctas / eff_heads);
             const uint32_t target_splits = std::min<uint32_t>(cap_splits, wave_splits);
             const uint32_t num_splits = capturing_graph_
-                ? target_splits
+                ? std::min<uint32_t>(target_splits, std::max<uint32_t>(16u, n_pages_est + 4u))
                 : std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, n_pages_est));
             dim3 grd(p.n_kv_heads, num_splits, p.seq_q);
             const uint32_t kpc_vbits = kv_kpc_v_bits(p.kv_dtype);
             auto launch_dec = [&]<uint32_t HD_V>() {
-                auto go = [&]<bool GT8>() {
-                    si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(256u), stream_->handle(),
-                        si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8, 8u>,
+                auto go_vb = [&]<bool GT8, uint32_t NW, uint32_t VB>() {
+                    si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(NW * 32u), stream_->handle(),
+                        si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8, NW, VB>,
                         static_cast<const float*>(q.native_handle()),
                         static_cast<const uint8_t*>(k.native_handle()),
                         static_cast<const uint32_t*>(v.native_handle()),
                         static_cast<float*>(splitk_po_->native_handle()),
                         static_cast<float*>(splitk_ml_->native_handle()),
                         min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
-                        scale, p.logit_softcap, p.sliding_window, kpc_vbits,
+                        scale, p.logit_softcap, p.sliding_window,
                         capturing_graph_ ? d_pos_ : nullptr);
                 };
-                if (gqa > 8u) go.template operator()<true>();
-                else          go.template operator()<false>();
+                auto go = [&]<bool GT8, uint32_t NW>() {
+                    if      (kpc_vbits == 4u) go_vb.template operator()<GT8, NW, 4u>();
+                    else if (kpc_vbits == 5u) go_vb.template operator()<GT8, NW, 5u>();
+                    else                      go_vb.template operator()<GT8, NW, 6u>();
+                };
+                if      (gqa > 8u)  go.template operator()<true, 8u>();
+                else if (use_nw4)   go.template operator()<false, 4u>();
+                else                go.template operator()<false, 8u>();
             };
             if (p.head_dim == 512u) launch_dec.template operator()<512u>();
             else                    dispatch_hd_64_128_256(p.head_dim, launch_dec);
@@ -1190,8 +1205,9 @@ Status CudaDevice::op_attention_impl(const Buffer& q, const Buffer& k, const Buf
                                            p.n_heads, p.seq_q, p.head_dim, num_splits, kv_dt | 0x10000u,
                                            red_blk, has_pdl_ && p.seq_q == 1u, out_q8);
         }
-        // 2. CUDA SM80+ FP16 Tensor Core FA2 Prefill + 2x-rate m16n8k16.f16 PV (HD in {64, 128, 256})
-        const std::size_t f16_smem_req = (128u + 32u) * static_cast<std::size_t>(p.head_dim + 8u) * sizeof(uint16_t);
+        // 2. CUDA SM80+ 48KB XOR-Swizzled Dual-2x-Rate FP16 TC FA2 Prefill (2 barriers/page, 0 spills, ldmatrix.x4.trans)
+        const std::size_t f16_smem_req = ((p.head_dim <= 128u) ? (128u + 32u + 32u) : (128u + 32u))
+            * static_cast<std::size_t>(p.head_dim) * sizeof(uint16_t);
         if (has_tensor_cores_ && cc_major_ >= 8 && gqa >= 1u &&
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) &&
             f16_smem_req <= max_optin_smem_) {
@@ -1200,17 +1216,22 @@ Status CudaDevice::op_attention_impl(const Buffer& q, const Buffer& k, const Buf
             const uint32_t kpc_vbits = kv_kpc_v_bits(p.kv_dtype);
             auto run_fa2 = [&]<uint32_t HD_V>() {
                 dispatch_gpack_1_4_8_16(g.g_pack, [&]<uint32_t GP>() {
-                    constexpr std::size_t kDynSmem = si::gpu::fa2_kpc_f16_dyn_smem<HD_V>();
-                    if constexpr (kDynSmem > 24576u) {
-                        configure_optin_smem_once<si::gpu::k_attention_prefill_fa2_kpc<HD_V, GP>>(kDynSmem);
-                    }
-                    si::gpu::k_attention_prefill_fa2_kpc<HD_V, GP><<<grd, 256u, kDynSmem, stream_->handle()>>>(
-                        static_cast<const float*>(q.native_handle()),
-                        static_cast<const uint8_t*>(k.native_handle()),
-                        static_cast<const uint32_t*>(v.native_handle()),
-                        static_cast<float*>(out.native_handle()),
-                        p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
-                        p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kpc_vbits);
+                    auto go_vb = [&]<uint32_t VB>() {
+                        constexpr std::size_t kDynSmem = si::gpu::fa2_kpc_f16_dyn_smem<HD_V>();
+                        if constexpr (kDynSmem > 24576u) {
+                            configure_optin_smem_once<si::gpu::k_attention_prefill_fa2_kpc<HD_V, GP, VB>>(kDynSmem);
+                        }
+                        si::gpu::k_attention_prefill_fa2_kpc<HD_V, GP, VB><<<grd, 256u, kDynSmem, stream_->handle()>>>(
+                            static_cast<const float*>(q.native_handle()),
+                            static_cast<const uint8_t*>(k.native_handle()),
+                            static_cast<const uint32_t*>(v.native_handle()),
+                            static_cast<float*>(out.native_handle()),
+                            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                    };
+                    if      (kpc_vbits == 4u) go_vb.template operator()<4u>();
+                    else if (kpc_vbits == 5u) go_vb.template operator()<5u>();
+                    else                      go_vb.template operator()<6u>();
                 });
             };
             dispatch_hd_64_128_256(p.head_dim, run_fa2);

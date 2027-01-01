@@ -2262,8 +2262,8 @@ public:
                     : std::max<uint32_t>(1u, std::min<uint32_t>(max_sp, (n_pages_est + 7u) >> 3u));
                 const uint32_t kpc_vbits = kv_kpc_v_bits(p.kv_dtype);
                 auto launch_dec = [&]<uint32_t HD_V>() {
-                    auto go = [&]<bool GT8, uint32_t NW>() {
-                        hipLaunchKernelGGL((si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8, NW>),
+                    auto go_vb = [&]<bool GT8, uint32_t NW, uint32_t VB>() {
+                        hipLaunchKernelGGL((si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8, NW, VB>),
                                            dim3(p.n_kv_heads, num_splits, p.seq_q), dim3(NW * 32u), 0, stream_->handle(),
                                            static_cast<const float*>(q.native_handle()),
                                            static_cast<const uint8_t*>(k.native_handle()),
@@ -2271,8 +2271,13 @@ public:
                                            static_cast<float*>(splitk_po_->native_handle()),
                                            static_cast<float*>(splitk_ml_->native_handle()),
                                            min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
-                                           scale, p.logit_softcap, p.sliding_window, kpc_vbits,
+                                           scale, p.logit_softcap, p.sliding_window,
                                            capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
+                    };
+                    auto go = [&]<bool GT8, uint32_t NW>() {
+                        if      (kpc_vbits == 4u) go_vb.template operator()<GT8, NW, 4u>();
+                        else if (kpc_vbits == 5u) go_vb.template operator()<GT8, NW, 5u>();
+                        else                      go_vb.template operator()<GT8, NW, 6u>();
                     };
                     if (gqa > 8u) go.template operator()<true, 8u>();
                     else          go.template operator()<false, 8u>();
