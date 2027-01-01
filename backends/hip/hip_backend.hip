@@ -2800,8 +2800,8 @@ public:
         if (p.tokens == 0u || p.hc_count == 0u || p.hidden_dim == 0u || p.low_rank == 0u) {
             return Status::unimplemented("hip op_hc_read_fused invalid shape");
         }
-        // Prefill fused HC path (M > 8): single-pass k_hc_write_norm_f16 -> pre-cached a16 down_inj -> split -> fused up+mix!
-        if (p.tokens > 8u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && (p.hidden_dim & 3u) == 0u) {
+        // Prefill fused HC path (M > 8): single-pass k_hc_write_norm_f16 -> pre-cached a16 down_inj -> split -> fused up+mix (RDNA3) or op_gemm+mix (CDNA/RDNA4/RDNA2)!
+        if (p.tokens > 8u && (p.hidden_dim & 3u) == 0u) {
             const uint32_t hn = p.hc_count * p.hidden_dim;
             const uint32_t out_cols = p.low_rank + p.hc_count;
             const std::size_t n_bytes   = static_cast<std::size_t>(p.tokens) * hn * sizeof(float);
@@ -2809,13 +2809,16 @@ public:
             const std::size_t lo_bytes  = static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float);
             const std::size_t a16_bytes = static_cast<std::size_t>(p.tokens) * hn * sizeof(uint16_t);
             const int dn_rty = si::gpu::dtype_to_rad_ggml(p.down_inj_dtype);
-            const bool dn_uses_a16 =
+            const bool has_wmma_a16 = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma ||
+                                       mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma);
+            const bool dn_uses_a16 = has_wmma_a16 && (
                 (dn_rty == RAD_GG_Q8_0 && (hn & 31u) == 0u) ||
                 ((dn_rty == RAD_GG_Q4_K || dn_rty == RAD_GG_Q5_K || dn_rty == RAD_GG_Q6_K) && (hn & 255u) == 0u) ||
-                (p.down_inj_dtype == DType::NVFP4 && (hn & 63u) == 0u);
+                (p.down_inj_dtype == DType::NVFP4 && (hn & 63u) == 0u));
             const bool up_fused_dtype = (p.up_dtype == DType::Q6_K || p.up_dtype == DType::Q5_K ||
                                          p.up_dtype == DType::Q4_K || p.up_dtype == DType::Q8_0);
-            const bool want_fused_up_mix = dn_uses_a16 && up_fused_dtype &&
+            const bool want_fused_up_mix = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) &&
+                                           dn_uses_a16 && up_fused_dtype &&
                                            p.hc_count == 4u && p.low_rank == 256u && ((p.hidden_dim & 31u) == 0u);
             const std::size_t need_n_bytes = want_fused_up_mix ? 4096u : n_bytes;
             if (!hc_n_ || hc_n_->size_bytes() < need_n_bytes) {
@@ -3815,13 +3818,17 @@ public:
         const int g_rad = si::gpu::dtype_to_rad_ggml(p.gate_dtype);
         const int u_rad = si::gpu::dtype_to_rad_ggml(p.up_dtype);
         const int d_rad = si::gpu::dtype_to_rad_ggml(p.down_dtype);
+        auto is_wmma_rdna3_ggml = [](int r) noexcept {
+            return (r >= RAD_GG_IQ2_XXS && r <= RAD_GG_IQ3_XXS) ||
+                   r == RAD_GG_IQ4_XS || r == RAD_GG_Q4_K || r == RAD_GG_Q6_K || r == RAD_GG_Q8_0;
+        };
+        const bool gu_wmma_pair = (p.gate_dtype == p.up_dtype && is_wmma_rdna3_ggml(g_rad)) ||
+                                  (g_rad == RAD_GG_IQ3_XXS && u_rad == RAD_GG_IQ4_XS);
         const bool is_iq2_wmma_rdna3 = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
                                         !p.non_gated && p.M >= 32u && p.num_experts <= 512u &&
                                         (static_cast<uint64_t>(p.M) * p.top_k >= static_cast<uint64_t>(p.num_experts) * 6u) &&
                                         (p.H & 31u) == 0u && (p.FF & 63u) == 0u &&
-                                        p.gate_dtype == p.up_dtype &&
-                                        g_rad >= RAD_GG_IQ2_XXS && g_rad <= RAD_GG_IQ2_S &&
-                                        d_rad >= RAD_GG_IQ2_XXS && d_rad <= RAD_GG_IQ3_XXS);
+                                        gu_wmma_pair && is_wmma_rdna3_ggml(d_rad));
 
         RadGgmlQ8_1* x_q8_ptr = nullptr;
         if (((!is_iq2_wmma_rdna3 && (uses_q8_1(p.gate_dtype, g_rad) || uses_q8_1(p.up_dtype, u_rad))) || want_shexp) && (p.H & 31u) == 0u) {
@@ -4113,7 +4120,7 @@ public:
                                        static_cast<const uint8_t*>(up_exps.native_handle()),
                                        act_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp, sm_ptr);
                 }
-            } else if (p.H == 2048u && p.gate_dtype == DType::Q8_0 && p.up_dtype == DType::Q8_0) {
+            } else if (!is_iq2_wmma_rdna3 && p.H == 2048u && p.gate_dtype == DType::Q8_0 && p.up_dtype == DType::Q8_0) {
                 const std::size_t g_rb = dtype_nbytes(DType::Q8_0, 2048u);
                 const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
                 if (p.M <= 8u && want_act_q8 && (p.FF & 31u) == 0u) {
@@ -4144,7 +4151,7 @@ public:
                             static_cast<const uint8_t*>(up_exps.native_handle()),
                             act_ptr, p.FF, p.top_k, g_rb, g_eb, g_rb, g_eb, p.gelu ? 1u : 0u, act_exp_ptr);
                 }
-            } else if (p.H == 2048u && p.gate_dtype == DType::Q6_K && p.up_dtype == DType::Q6_K) {
+            } else if (!is_iq2_wmma_rdna3 && p.H == 2048u && p.gate_dtype == DType::Q6_K && p.up_dtype == DType::Q6_K) {
                 const std::size_t g_rb = dtype_nbytes(DType::Q6_K, 2048u);
                 const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
                 if (p.M <= 8u && want_act_q8 && (p.FF & 31u) == 0u) {
@@ -4229,18 +4236,26 @@ public:
                 }
                 const std::size_t g_rb = dtype_nbytes(p.gate_dtype, p.H);
                 const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
+                const std::size_t u_rb = dtype_nbytes(p.up_dtype, p.H);
+                const std::size_t u_eb = static_cast<std::size_t>(p.FF) * u_rb;
                 auto* act_fp16 = reinterpret_cast<__fp16*>(act_ptr);
                 dim3 grd((p.FF + 127u) / 128u, gy_exps, 1u);
-                auto launch_gu_wmma = [&]<int T>() {
-                    si::gpu::k_moe_grouped_gate_up_act_ggml_wmma_rdna3<T, T><<<grd, dim3(256u), 0, stream_->handle()>>>(
+                auto launch_gu_wmma = [&]<int TG, int TU>() {
+                    si::gpu::k_moe_grouped_gate_up_act_ggml_wmma_rdna3<TG, TU><<<grd, dim3(256u), 0, stream_->handle()>>>(
                         reinterpret_cast<const uint4*>(x_f16x2), exp_off_ptr, sp_ptr,
                         static_cast<const uint8_t*>(gate_exps.native_handle()),
                         static_cast<const uint8_t*>(up_exps.native_handle()),
-                        act_fp16, p.H, p.FF, p.top_k, g_rb, g_eb, g_rb, g_eb, p.gelu ? 1u : 0u, act_exp_ptr);
+                        act_fp16, p.H, p.FF, p.top_k, g_rb, g_eb, u_rb, u_eb, p.gelu ? 1u : 0u, act_exp_ptr);
                 };
-                if (g_rad == RAD_GG_IQ2_XS)      launch_gu_wmma.template operator()<RAD_GG_IQ2_XS>();
-                else if (g_rad == RAD_GG_IQ2_S)  launch_gu_wmma.template operator()<RAD_GG_IQ2_S>();
-                else                             launch_gu_wmma.template operator()<RAD_GG_IQ2_XXS>();
+                if (g_rad == RAD_GG_IQ3_XXS && u_rad == RAD_GG_IQ4_XS) launch_gu_wmma.template operator()<RAD_GG_IQ3_XXS, RAD_GG_IQ4_XS>();
+                else if (g_rad == RAD_GG_IQ2_XS)  launch_gu_wmma.template operator()<RAD_GG_IQ2_XS, RAD_GG_IQ2_XS>();
+                else if (g_rad == RAD_GG_IQ2_S)   launch_gu_wmma.template operator()<RAD_GG_IQ2_S, RAD_GG_IQ2_S>();
+                else if (g_rad == RAD_GG_IQ3_XXS) launch_gu_wmma.template operator()<RAD_GG_IQ3_XXS, RAD_GG_IQ3_XXS>();
+                else if (g_rad == RAD_GG_IQ4_XS)  launch_gu_wmma.template operator()<RAD_GG_IQ4_XS, RAD_GG_IQ4_XS>();
+                else if (g_rad == RAD_GG_Q4_K)    launch_gu_wmma.template operator()<RAD_GG_Q4_K, RAD_GG_Q4_K>();
+                else if (g_rad == RAD_GG_Q6_K)    launch_gu_wmma.template operator()<RAD_GG_Q6_K, RAD_GG_Q6_K>();
+                else if (g_rad == RAD_GG_Q8_0)    launch_gu_wmma.template operator()<RAD_GG_Q8_0, RAD_GG_Q8_0>();
+                else                              launch_gu_wmma.template operator()<RAD_GG_IQ2_XXS, RAD_GG_IQ2_XXS>();
                 act_q8_ready = true;
             } else if (is_h2048_iq2_same) {
                 const std::size_t g_rb = dtype_nbytes(p.gate_dtype, 2048u);
@@ -4437,6 +4452,10 @@ public:
                 if (d_rad == RAD_GG_IQ2_S)        launch_dn_wmma.template operator()<RAD_GG_IQ2_S>();
                 else if (d_rad == RAD_GG_IQ3_XXS) launch_dn_wmma.template operator()<RAD_GG_IQ3_XXS>();
                 else if (d_rad == RAD_GG_IQ2_XS)  launch_dn_wmma.template operator()<RAD_GG_IQ2_XS>();
+                else if (d_rad == RAD_GG_IQ4_XS)  launch_dn_wmma.template operator()<RAD_GG_IQ4_XS>();
+                else if (d_rad == RAD_GG_Q4_K)    launch_dn_wmma.template operator()<RAD_GG_Q4_K>();
+                else if (d_rad == RAD_GG_Q6_K)    launch_dn_wmma.template operator()<RAD_GG_Q6_K>();
+                else if (d_rad == RAD_GG_Q8_0)    launch_dn_wmma.template operator()<RAD_GG_Q8_0>();
                 else                              launch_dn_wmma.template operator()<RAD_GG_IQ2_XXS>();
             } else if (is_nvfp4_split_gated) {
                 dim3 grd((p.H + 3u) / 4u, gy_exps, 1u);

@@ -53,19 +53,72 @@ uint q4_q0, q4_q1, q4_q2, q4_q3, q4_q4, q4_q5, q4_q6, q4_q7;
 float q6_d;
 uint q6_s0, q6_s1, q6_s2, q6_s3;
 
-// Prefetch Q4_K weights BEFORE wmma_step (0 extra VGPRs: q4_q0..7 & q4_h0..3 are dead at even u / u==0!)
-void prefetch_b_q4k(uint k0, uint n_g, bool n_ok, uint nb256) {
-    if (!n_ok || B_DTYPE != 5u) return;
-    uint blk = k0 >> 8u;
-    uint u   = (k0 >> 5u) & 7u;
-    uint bw  = (n_g * nb256 + blk) * 36u;
-    if (u == 0u) {
-        q4_h0 = B[bw + 0u]; q4_h1 = B[bw + 1u]; q4_h2 = B[bw + 2u]; q4_h3 = B[bw + 3u];
-    }
-    if ((u & 1u) == 0u) {
-        uint qw = bw + 4u + (u >> 1u) * 8u;
-        q4_q0 = B[qw + 0u]; q4_q1 = B[qw + 1u]; q4_q2 = B[qw + 2u]; q4_q3 = B[qw + 3u];
-        q4_q4 = B[qw + 4u]; q4_q5 = B[qw + 5u]; q4_q6 = B[qw + 6u]; q4_q7 = B[qw + 7u];
+// Zero-VGPR software-pipelined B-prefetch BEFORE wmma_step for Q4_K (dt=5), Q8_0 (dt=3), and Q6_K (dt=6):
+// Reuses the 12 already-allocated registers (q4_h0..3, q4_q0..7) so zero extra VGPRs are consumed.
+void prefetch_b(uint k0, uint n_g, bool n_ok, uint nb32, uint nb256) {
+    if (!n_ok) return;
+    if (B_DTYPE == 5u) {
+        uint blk = k0 >> 8u;
+        uint u   = (k0 >> 5u) & 7u;
+        uint bw  = (n_g * nb256 + blk) * 36u;
+        if (u == 0u) {
+            q4_h0 = B[bw + 0u]; q4_h1 = B[bw + 1u]; q4_h2 = B[bw + 2u]; q4_h3 = B[bw + 3u];
+        }
+        if ((u & 1u) == 0u) {
+            uint qw = bw + 4u + (u >> 1u) * 8u;
+            q4_q0 = B[qw + 0u]; q4_q1 = B[qw + 1u]; q4_q2 = B[qw + 2u]; q4_q3 = B[qw + 3u];
+            q4_q4 = B[qw + 4u]; q4_q5 = B[qw + 5u]; q4_q6 = B[qw + 6u]; q4_q7 = B[qw + 7u];
+        }
+    } else if (B_DTYPE == 3u) {
+        uint blk = k0 >> 5u;
+        uint wi  = ((n_g * nb32 + blk) * 34u) >> 2u;
+        q4_h0 = B[wi + 0u];
+        q4_q0 = B[wi + 1u]; q4_q1 = B[wi + 2u]; q4_q2 = B[wi + 3u]; q4_q3 = B[wi + 4u];
+        q4_q4 = B[wi + 5u]; q4_q5 = B[wi + 6u]; q4_q6 = B[wi + 7u]; q4_q7 = B[wi + 8u];
+    } else if (B_DTYPE == 6u) {
+        uint blk  = k0 >> 8u;
+        uint u    = (k0 >> 5u) & 7u;
+        uint boff = (n_g * nb256 + blk) * 210u;
+        bool unal = (boff & 2u) != 0u;
+        if (u == 0u) {
+            uint dw = B[(boff + 208u) >> 2u];
+            q6_d = unal ? unpackHalf2x16(dw).y : unpackHalf2x16(dw).x;
+            uint swi = (boff + 192u) >> 2u;
+            uint c0 = B[swi + 0u]; uint c1 = B[swi + 1u]; uint c2 = B[swi + 2u]; uint c3 = B[swi + 3u];
+            uint c4 = unal ? B[swi + 4u] : 0u;
+            q6_s0 = unal ? ((c0 >> 16u) | (c1 << 16u)) : c0;
+            q6_s1 = unal ? ((c1 >> 16u) | (c2 << 16u)) : c1;
+            q6_s2 = unal ? ((c2 >> 16u) | (c3 << 16u)) : c2;
+            q6_s3 = unal ? ((c3 >> 16u) | (c4 << 16u)) : c3;
+        }
+        uint n = u >> 2u;
+        uint t = u & 3u;
+        // Cache all 8 aligned qh words ONCE per 128-elem half (t==0 -> 4x fewer global qh reads!)
+        if (t == 0u) {
+            uint qh_wi = (boff + 128u + n * 32u) >> 2u;
+            uint h0 = B[qh_wi + 0u]; uint h1 = B[qh_wi + 1u]; uint h2 = B[qh_wi + 2u]; uint h3 = B[qh_wi + 3u];
+            uint h4 = B[qh_wi + 4u]; uint h5 = B[qh_wi + 5u]; uint h6 = B[qh_wi + 6u]; uint h7 = B[qh_wi + 7u];
+            if (unal) {
+                uint h8 = B[qh_wi + 8u];
+                q4_q0 = (h0 >> 16u) | (h1 << 16u); q4_q1 = (h1 >> 16u) | (h2 << 16u);
+                q4_q2 = (h2 >> 16u) | (h3 << 16u); q4_q3 = (h3 >> 16u) | (h4 << 16u);
+                q4_q4 = (h4 >> 16u) | (h5 << 16u); q4_q5 = (h5 >> 16u) | (h6 << 16u);
+                q4_q6 = (h6 >> 16u) | (h7 << 16u); q4_q7 = (h7 >> 16u) | (h8 << 16u);
+            } else {
+                q4_q0 = h0; q4_q1 = h1; q4_q2 = h2; q4_q3 = h3;
+                q4_q4 = h4; q4_q5 = h5; q4_q6 = h6; q4_q7 = h7;
+            }
+        }
+        // Prefetch first 4 aligned ql words into q4_h0..3 before wmma_step
+        uint ql_wi = (boff + n * 64u + (t & 1u) * 32u) >> 2u;
+        uint l0 = B[ql_wi + 0u]; uint l1 = B[ql_wi + 1u]; uint l2 = B[ql_wi + 2u]; uint l3 = B[ql_wi + 3u];
+        if (unal) {
+            uint l4 = B[ql_wi + 4u];
+            q4_h0 = (l0 >> 16u) | (l1 << 16u); q4_h1 = (l1 >> 16u) | (l2 << 16u);
+            q4_h2 = (l2 >> 16u) | (l3 << 16u); q4_h3 = (l3 >> 16u) | (l4 << 16u);
+        } else {
+            q4_h0 = l0; q4_h1 = l1; q4_h2 = l2; q4_h3 = l3;
+        }
     }
 }
 
@@ -106,6 +159,53 @@ void dequant_store_b(uint k0, uint n_g, bool n_ok, uint sb_dst, uint nb32, uint 
         float sc0 = d_b * fp8_e4m3_pos_to_f32(sp & 0x7Fu);
         float sc1 = d_b * fp8_e4m3_pos_to_f32((sp >> 8u) & 0x7Fu);
         store_nvfp4_32(sb_dst, w0, w1, w2, w3, sc0, sc1);
+    } else if (B_DTYPE == 3u) {
+        uint blk  = k0 >> 5u;
+        bool unal = (((n_g * nb32 + blk) * 34u) & 2u) != 0u;
+        f16vec2 hd = f16vec2(float16_t(unal ? unpackHalf2x16(q4_h0).y : unpackHalf2x16(q4_h0).x));
+        uint qs[8] = uint[8](q4_q0, q4_q1, q4_q2, q4_q3, q4_q4, q4_q5, q4_q6, q4_q7);
+        uint prev = q4_h0;
+        for (uint g = 0u; g < 8u; ++g) {
+            uint next = qs[g];
+            uint w = unal ? next : ((prev >> 16u) | (next << 16u));
+            prev = next;
+            f16vec2 w01, w23;
+            unpack_i8_h2(w, hd, w01, w23);
+            sB[sb_dst + (g << 1u) + 0u] = pack_h2(w01);
+            sB[sb_dst + (g << 1u) + 1u] = pack_h2(w23);
+        }
+    } else if (B_DTYPE == 6u) {
+        uint blk  = k0 >> 8u;
+        uint u    = (k0 >> 5u) & 7u;
+        uint boff = (n_g * nb256 + blk) * 210u;
+        bool unal = (boff & 2u) != 0u;
+        uint n = u >> 2u;
+        uint t = u & 3u;
+        uint spair_w = (u < 2u) ? q6_s0 : ((u < 4u) ? q6_s1 : ((u < 6u) ? q6_s2 : q6_s3));
+        uint spair   = spair_w >> ((u & 1u) * 16u);
+        f16vec2 hds0 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 0, 8))));
+        f16vec2 hds1 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 8, 8))));
+        uint lo_sh = (t >= 2u) ? 4u : 0u;
+        uint qh_sh = t * 2u;
+        uint qhs[8] = uint[8](q4_q0, q4_q1, q4_q2, q4_q3, q4_q4, q4_q5, q4_q6, q4_q7);
+        uint ql_lo[4] = uint[4](q4_h0, q4_h1, q4_h2, q4_h3);
+        for (uint g = 0u; g < 4u; ++g) {
+            f16vec2 w01, w23;
+            unpack_q6_h2(ql_lo[g], qhs[g], lo_sh, qh_sh, hds0, w01, w23);
+            sB[sb_dst + (g << 1u) + 0u] = pack_h2(w01);
+            sB[sb_dst + (g << 1u) + 1u] = pack_h2(w23);
+        }
+        uint ql_wi = (boff + n * 64u + (t & 1u) * 32u) >> 2u;
+        uint ql_c = B[ql_wi + 4u];
+        for (uint g = 4u; g < 8u; ++g) {
+            uint ql_n = (unal || g < 7u) ? B[ql_wi + g + 1u] : 0u;
+            uint ql4 = unal ? ((ql_c >> 16u) | (ql_n << 16u)) : ql_c;
+            ql_c = ql_n;
+            f16vec2 w01, w23;
+            unpack_q6_h2(ql4, qhs[g], lo_sh, qh_sh, hds1, w01, w23);
+            sB[sb_dst + (g << 1u) + 0u] = pack_h2(w01);
+            sB[sb_dst + (g << 1u) + 1u] = pack_h2(w23);
+        }
     } else {
         dequant_store_b_shared(k0, n_g, sb_dst, nb32, nb256, ((k0 >> 5u) & 7u) == 0u,
                                q6_d, q6_s0, q6_s1, q6_s2, q6_s3);
@@ -239,7 +339,7 @@ void main() {
     } else {
         for (uint i = 0u; i < 8u; ++i) sA[sa_base + i] = 0u;
     }
-    prefetch_b_q4k(0u, n_g, n_ok, nb256);
+    prefetch_b(0u, n_g, n_ok, nb32, nb256);
     dequant_store_b(0u, n_g, n_ok, sb_base, nb32, nb256);
     barrier();
 
@@ -255,7 +355,7 @@ void main() {
             next_a0 = A16[a_idx];
             next_a1 = A16[a_idx + 1u];
         }
-        prefetch_b_q4k(k0, n_g, n_ok, nb256);
+        prefetch_b(k0, n_g, n_ok, nb32, nb256);
 
         wmma_step(rd * SA_BUF_STRIDE, rd * SB_BUF_STRIDE,
                   sa_m0_base, sa_m1_base, sb_n0_base, sb_n1_base, sb_n2_base, sb_n3_base,

@@ -3747,10 +3747,13 @@ k_q8_0_cuda_int8_mma(const RadGgmlQ8_1* __restrict__ AQ8, const uint8_t* __restr
     const uint32_t p_beg = (total_p * kz) / sk;
     const uint32_t p_end = (total_p * (kz + 1u)) / sk;
 
-    __shared__ int32_t sA[BM][17];
-    __shared__ int32_t sB[64][17];
-    __shared__ float   sDa[BM][2];
-    __shared__ float   sDb[64][2];
+    // Double-buffered SMEM (29 KB for BM=128 -> 3 CTAs/SM) + 100% coalesced 8-thread/block A & B loads
+    // + software-pipelined register prefetch overlapping DRAM loads with INT8 m16n8k32 Tensor Cores (1 barrier/step!).
+    constexpr uint32_t kAPasses = (BM == 128u) ? 8u : 4u;
+    __shared__ int32_t sA[2][BM][17];
+    __shared__ int32_t sB[2][64][17];
+    __shared__ float   sDa[2][BM][2];
+    __shared__ float   sDb[2][64][2];
 
     float acc[kMT][4][4];
     #pragma unroll
@@ -3762,72 +3765,12 @@ k_q8_0_cuda_int8_mma(const RadGgmlQ8_1* __restrict__ AQ8, const uint8_t* __restr
         }
     }
 
-    const uint32_t bgrp = tid >> 3;    // 0..31 -> 32 Q8_0 blocks/pass (8 threads/block coalesced!)
+    const uint32_t bgrp = tid >> 3;    // 0..31 -> 32 blocks/pass (8 threads/block = 100% coalesced 32B sector!)
     const uint32_t bg   = tid & 7u;
     const uint32_t grp  = lane >> 2;
     const uint32_t tig  = lane & 3u;
 
-    for (uint32_t p = p_beg; p < p_end; ++p) {
-        const uint32_t u0 = p << 1;
-
-        // 1. Load A[BM x 64]
-        if constexpr (BM == 128u) {
-            const uint32_t ar   = tid >> 1;    // 0..127 rows of A
-            const uint32_t au   = tid & 1u;    // 0..1 Q8_1 block
-            const uint32_t gm   = m0 + ar;
-            const uint32_t acol = au << 3;
-            if (gm < M) {
-                const RadGgmlQ8_1& aq = AQ8[static_cast<std::size_t>(gm) * n_units + u0 + au];
-                #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) sA[ar][acol + j] = aq.q[j];
-                sDa[ar][au] = aq.d;
-            } else {
-                #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) sA[ar][acol + j] = 0;
-                sDa[ar][au] = 0.0f;
-            }
-        } else {
-            const uint32_t slab = tid >> 1;
-            const uint32_t row  = slab >> 1;
-            const uint32_t bu_a = slab & 1u;
-            const uint32_t hq   = tid & 1u;
-            const uint32_t col4 = (bu_a << 3) + (hq << 2);
-            const uint32_t gm   = m0 + row;
-            if (gm < M) {
-                const RadGgmlQ8_1& aq = AQ8[static_cast<std::size_t>(gm) * n_units + u0 + bu_a];
-                const uint32_t qbase = hq << 2;
-                sA[row][col4 + 0u] = aq.q[qbase + 0u];
-                sA[row][col4 + 1u] = aq.q[qbase + 1u];
-                sA[row][col4 + 2u] = aq.q[qbase + 2u];
-                sA[row][col4 + 3u] = aq.q[qbase + 3u];
-                if (hq == 0u) sDa[row][bu_a] = aq.d;
-            } else {
-                sA[row][col4 + 0u] = 0; sA[row][col4 + 1u] = 0;
-                sA[row][col4 + 2u] = 0; sA[row][col4 + 3u] = 0;
-                if (hq == 0u) sDa[row][bu_a] = 0.0f;
-            }
-        }
-
-        // 2. Load B[64 x 64] (8 threads/block = 100% coalesced 32B sectors across 4 passes!)
-        #pragma unroll
-        for (uint32_t s = 0u; s < 4u; ++s) {
-            const uint32_t bidx = s * 32u + bgrp;  // 0..127
-            const uint32_t br   = bidx >> 1;       // 0..63
-            const uint32_t bu   = bidx & 1u;       // 0..1
-            const uint32_t gn   = n0 + br;
-            if (gn < N) {
-                const uint8_t* bp = B + static_cast<std::size_t>(gn) * row_bytes +
-                                    static_cast<std::size_t>(u0 + bu) * 34u;
-                sB[br][(bu << 3) + bg] = static_cast<int32_t>(q6k_ld_u32_aligned2(bp + 2u + (bg << 2)));
-                if (bg == 0u) sDb[br][bu] = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
-            } else {
-                sB[br][(bu << 3) + bg] = 0;
-                if (bg == 0u) sDb[br][bu] = 0.0f;
-            }
-        }
-        __syncthreads();
-
-        // 3. INT8 Tensor Core m16n8k32 MMAs per warp
+    auto mma_stage = [&](uint32_t st) {
         #pragma unroll
         for (uint32_t kb = 0u; kb < 2u; ++kb) {
             const uint32_t kbase = kb << 3;
@@ -3837,20 +3780,20 @@ k_q8_0_cuda_int8_mma(const RadGgmlQ8_1* __restrict__ AQ8, const uint8_t* __restr
             for (uint32_t mt = 0u; mt < kMT; ++mt) {
                 const uint32_t r0 = wy * (16u * kMT) + mt * 16u + grp;
                 const uint32_t r1 = r0 + 8u;
-                a0[mt] = static_cast<uint32_t>(sA[r0][kbase + tig]);
-                a1[mt] = static_cast<uint32_t>(sA[r1][kbase + tig]);
-                a2[mt] = static_cast<uint32_t>(sA[r0][kbase + 4u + tig]);
-                a3[mt] = static_cast<uint32_t>(sA[r1][kbase + 4u + tig]);
-                da0[mt] = sDa[r0][kb];
-                da1[mt] = sDa[r1][kb];
+                a0[mt] = static_cast<uint32_t>(sA[st][r0][kbase + tig]);
+                a1[mt] = static_cast<uint32_t>(sA[st][r1][kbase + tig]);
+                a2[mt] = static_cast<uint32_t>(sA[st][r0][kbase + 4u + tig]);
+                a3[mt] = static_cast<uint32_t>(sA[st][r1][kbase + 4u + tig]);
+                da0[mt] = sDa[st][r0][kb];
+                da1[mt] = sDa[st][r1][kb];
             }
             #pragma unroll
             for (uint32_t nt = 0u; nt < 4u; ++nt) {
                 const uint32_t nbase = wx * 32u + nt * 8u;
-                const uint32_t b0 = static_cast<uint32_t>(sB[nbase + grp][kbase + tig]);
-                const uint32_t b1 = static_cast<uint32_t>(sB[nbase + grp][kbase + 4u + tig]);
-                const float db0 = sDb[nbase + tig * 2u + 0u][kb];
-                const float db1 = sDb[nbase + tig * 2u + 1u][kb];
+                const uint32_t b0 = static_cast<uint32_t>(sB[st][nbase + grp][kbase + tig]);
+                const uint32_t b1 = static_cast<uint32_t>(sB[st][nbase + grp][kbase + 4u + tig]);
+                const float db0 = sDb[st][nbase + tig * 2u + 0u][kb];
+                const float db1 = sDb[st][nbase + tig * 2u + 1u][kb];
                 #pragma unroll
                 for (uint32_t mt = 0u; mt < kMT; ++mt) {
                     int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
@@ -3868,7 +3811,111 @@ k_q8_0_cuda_int8_mma(const RadGgmlQ8_1* __restrict__ AQ8, const uint8_t* __restr
                 }
             }
         }
-        __syncthreads();
+    };
+
+    if (p_beg < p_end) {
+        // Prologue: load first K=64 tile into stage 0
+        {
+            const uint32_t u0 = p_beg << 1;
+            #pragma unroll
+            for (uint32_t s = 0u; s < kAPasses; ++s) {
+                const uint32_t aidx = s * 32u + bgrp;
+                const uint32_t ar   = aidx >> 1;
+                const uint32_t au   = aidx & 1u;
+                const uint32_t gm   = m0 + ar;
+                if (gm < M) {
+                    const RadGgmlQ8_1& aq = AQ8[static_cast<std::size_t>(gm) * n_units + u0 + au];
+                    sA[0][ar][(au << 3) + bg] = aq.q[bg];
+                    if (bg == 0u) sDa[0][ar][au] = aq.d;
+                } else {
+                    sA[0][ar][(au << 3) + bg] = 0;
+                    if (bg == 0u) sDa[0][ar][au] = 0.0f;
+                }
+            }
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t bidx = s * 32u + bgrp;
+                const uint32_t br   = bidx >> 1;
+                const uint32_t bu   = bidx & 1u;
+                const uint32_t gn   = n0 + br;
+                if (gn < N) {
+                    const uint8_t* bp = B + static_cast<std::size_t>(gn) * row_bytes +
+                                        static_cast<std::size_t>(u0 + bu) * 34u;
+                    sB[0][br][(bu << 3) + bg] = static_cast<int32_t>(q6k_ld_u32_aligned2(bp + 2u + (bg << 2)));
+                    if (bg == 0u) sDb[0][br][bu] = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
+                } else {
+                    sB[0][br][(bu << 3) + bg] = 0;
+                    if (bg == 0u) sDb[0][br][bu] = 0.0f;
+                }
+            }
+            __syncthreads();
+        }
+
+        // Software-pipelined main loop: prefetch next K=64 tile -> MMA on rd -> commit wr -> 1 barrier!
+        uint32_t rd = 0u;
+        for (uint32_t p = p_beg + 1u; p < p_end; ++p) {
+            const uint32_t wr = 1u - rd;
+            const uint32_t u0 = p << 1;
+
+            int32_t a_pre[kAPasses];
+            float   da_pre[kAPasses];
+            #pragma unroll
+            for (uint32_t s = 0u; s < kAPasses; ++s) {
+                const uint32_t aidx = s * 32u + bgrp;
+                const uint32_t ar   = aidx >> 1;
+                const uint32_t au   = aidx & 1u;
+                const uint32_t gm   = m0 + ar;
+                if (gm < M) {
+                    const RadGgmlQ8_1& aq = AQ8[static_cast<std::size_t>(gm) * n_units + u0 + au];
+                    a_pre[s] = aq.q[bg];
+                    da_pre[s] = (bg == 0u) ? aq.d : 0.0f;
+                } else {
+                    a_pre[s] = 0;
+                    da_pre[s] = 0.0f;
+                }
+            }
+            int32_t b_pre[4];
+            float   db_pre[4];
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t bidx = s * 32u + bgrp;
+                const uint32_t br   = bidx >> 1;
+                const uint32_t bu   = bidx & 1u;
+                const uint32_t gn   = n0 + br;
+                if (gn < N) {
+                    const uint8_t* bp = B + static_cast<std::size_t>(gn) * row_bytes +
+                                        static_cast<std::size_t>(u0 + bu) * 34u;
+                    b_pre[s] = static_cast<int32_t>(q6k_ld_u32_aligned2(bp + 2u + (bg << 2)));
+                    db_pre[s] = (bg == 0u) ? rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp)) : 0.0f;
+                } else {
+                    b_pre[s] = 0;
+                    db_pre[s] = 0.0f;
+                }
+            }
+
+            mma_stage(rd);
+
+            #pragma unroll
+            for (uint32_t s = 0u; s < kAPasses; ++s) {
+                const uint32_t aidx = s * 32u + bgrp;
+                const uint32_t ar   = aidx >> 1;
+                const uint32_t au   = aidx & 1u;
+                sA[wr][ar][(au << 3) + bg] = a_pre[s];
+                if (bg == 0u) sDa[wr][ar][au] = da_pre[s];
+            }
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t bidx = s * 32u + bgrp;
+                const uint32_t br   = bidx >> 1;
+                const uint32_t bu   = bidx & 1u;
+                sB[wr][br][(bu << 3) + bg] = b_pre[s];
+                if (bg == 0u) sDb[wr][br][bu] = db_pre[s];
+            }
+            __syncthreads();
+            rd = wr;
+        }
+        // Epilogue: final tile MMA
+        mma_stage(rd);
     }
 
     #pragma unroll

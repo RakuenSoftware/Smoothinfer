@@ -197,6 +197,12 @@ void test_tier_parsing_and_policy() {
             // At 32K SWA when budget is exceeded, must still fall back to Q8_INT4
             CHECK(qs_select_auto_kv_dtype(884ULL << 20, 819ULL << 20, 715ULL << 20, 789ULL << 20, 32768u, &reason, swa) == KVDType::Q8_INT4,
                   "auto swa 32K tight budget -> qs4");
+            // Pass 7: 32K SWA with low effective read (<=192 MiB) & ample budget (<=45%) upgrades to qs8
+            CHECK(qs_select_auto_kv_dtype(884ULL << 20, 819ULL << 20, 715ULL << 20, 2048ULL << 20, 32768u, &reason, swa) == KVDType::Q8_INT8 &&
+                  std::string_view(reason) == "swa_low_read_qs8", "auto swa_low_read_qs8 32K ample budget");
+            // Pass 7: ultra-sparse hybrid recurrent MoE (e.g. NemoChonk-95B 64K = 338 MiB) stays on qs8 at 64K
+            CHECK(qs_select_auto_kv_dtype(338 * MiB, 312 * MiB, 272 * MiB, 1024 * MiB, 65536u, &reason, hybrid_hints) == KVDType::Q8_INT8 &&
+                  std::string_view(reason) == "hybrid_small_kv_qs8", "auto hybrid_small_kv_qs8 64K NemoChonk");
         }
 }
 

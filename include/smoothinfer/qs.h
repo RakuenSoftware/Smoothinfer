@@ -336,7 +336,7 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
         if (out_reason) *out_reason = "mem_pressure_gt75pct";
         return KVDType::Q8_INT4;
     }
-    if (hints.is_hybrid_recurrent && kv_max_seq_len <= 32768u &&
+    if (hints.is_hybrid_recurrent && kv_max_seq_len <= 65536u &&
         kv_bytes_qs8 <= kHybridSmallKvThresh && kv_bytes_qs8 <= avail_kv_budget &&
         kv_bytes_qs8 * 100u <= avail_kv_budget * (hints.is_moe ? 55u : 65u)) {
         if (out_reason) *out_reason = "hybrid_small_kv_qs8";
@@ -366,11 +366,13 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
         if (out_reason) *out_reason = "ample_headroom_qs8";
         return KVDType::Q8_INT8;
     }
-    if (kv_max_seq_len <= 16384u && hints.eff_read_bytes_qs6 > 0u &&
+    if (((kv_max_seq_len <= 16384u && hints.eff_read_bytes_qs6 <= 256ULL * 1024ULL * 1024ULL &&
+          kv_bytes_qs8 * 100u <= avail_kv_budget * (hints.is_moe ? 40u : 60u)) ||
+         (kv_max_seq_len <= 32768u && hints.eff_read_bytes_qs6 <= 192ULL * 1024ULL * 1024ULL &&
+          kv_bytes_qs8 * 100u <= avail_kv_budget * (hints.is_moe ? 35u : 45u))) &&
+        hints.eff_read_bytes_qs6 > 0u &&
         hints.eff_read_bytes_qs6 * 2u <= kv_bytes_qs6 &&
-        hints.eff_read_bytes_qs6 <= 256ULL * 1024ULL * 1024ULL &&
-        kv_bytes_qs8 <= avail_kv_budget &&
-        kv_bytes_qs8 * 100u <= avail_kv_budget * (hints.is_moe ? 40u : 60u)) {
+        kv_bytes_qs8 <= avail_kv_budget) {
         if (out_reason) *out_reason = "swa_low_read_qs8";
         return KVDType::Q8_INT8;
     }
