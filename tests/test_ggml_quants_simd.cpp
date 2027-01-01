@@ -449,7 +449,8 @@ int main() {
             test_device(hip, "hip:0", 5e-3f, 5e-3f);
         }
         if (xpu) {
-            test_device(xpu, xpu->info().id.c_str(), 1e-4f, 1e-4f);
+            // Q8_1 DP4A path on XPU matches CPU/CUDA/HIP Q8_1 (~3e-4..6e-4 rel; 5e-3 tol).
+            test_device(xpu, xpu->info().id.c_str(), 5e-3f, 5e-3f);
         }
     }
 

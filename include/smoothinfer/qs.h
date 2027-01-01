@@ -279,14 +279,21 @@ struct QsAutoHints {
     bool high_sensitivity = false;
     bool is_moe = false;
     bool has_fast_int4_decode = false;
+    bool is_low_bw_backend = false;
+    bool is_hybrid_recurrent = false;
+    // SWA-capped effective per-token attention-read KV bytes for Q8_INT6 (0 -> use kv_bytes_qs6).
+    uint64_t eff_read_bytes_qs6 = 0u;
 };
 
 // Adaptive KV selector for QsTier::Auto across qs4 (Q8_INT4), qs6 (Q8_INT6), and qs8 (Q8_INT8).
 //   - High-sensitivity models (softcap / HD>=256): prefer qs8 up to 80% post-reserve budget (<=32K ctx),
 //     fall back to qs6 up to 92% budget, and only drop to qs4 if qs6 does not fit.
-//   - Standard models: pick qs8 up to 16K ctx when <=45% budget (faster prefill & decode AND
-//     lower KLD than qs6/i8); use balanced qs6 up to 75% budget; downshift to qs4 under tight
-//     memory pressure (>75% budget or zero headroom) or ultra-long context (>=32K & >512 MiB).
+//   - Hybrid-recurrent models (GDN/Mamba-2 + sparse attention): protect small KV caches (<=384 MiB)
+//     onto qs8 up to 32K ctx because few attention layers carry high semantic weight at low memory cost.
+//   - Standard models: pick qs8 at short/medium ctx when headroom is ample (faster AND lower KLD across
+//     CUDA/Vulkan/XPU/CPU); use SWA-aware effective attention-read footprint so sliding-window models
+//     don't drop to qs4 prematurely; downshift to qs4 under tight memory pressure, Blackwell SM120
+//     long-context E0M3 bandwidth, low-BW CPU/iGPU long context, or >=32K full-attention >512 MiB.
 inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
                                                  uint64_t kv_bytes_qs6,
                                                  uint64_t /*kv_bytes_qs4*/,
@@ -294,20 +301,26 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
                                                  uint32_t kv_max_seq_len,
                                                  const char** out_reason = nullptr,
                                                  QsAutoHints hints = {}) noexcept {
-    constexpr uint64_t kLongCtxKvThresh = 512ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kLongCtxKvThresh     = 512ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kFastInt4ReadThresh  = 384ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kLowBwLongReadThresh = 256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kHybridSmallKvThresh = 384ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMoeSmallKvThresh    = 256ULL * 1024ULL * 1024ULL;
     if (avail_kv_budget == 0u) {
         if (out_reason) *out_reason = "mem_pressure_no_headroom";
         return KVDType::Q8_INT4;
     }
-    constexpr uint64_t kMoeSmallKvThresh = 256ULL * 1024ULL * 1024ULL;
+    const uint64_t read_b6 = (hints.eff_read_bytes_qs6 > 0u) ? hints.eff_read_bytes_qs6 : kv_bytes_qs6;
     // MoE models evaluated post-trunk share remaining VRAM with hot expert cache; cap KV share tightly
-    // while still protecting small/hybrid KV caches (e.g. Qwen4-35B GDN+attn <= 256 MiB) from needless 4-bit drop.
+    // while still protecting small/hybrid KV caches (e.g. Qwen4-35B GDN+attn) from needless 4-bit drop.
     if (hints.high_sensitivity) {
         const uint64_t pct8 = hints.is_moe ? 40u : 80u;
         const uint64_t pct6 = hints.is_moe ? 65u : 92u;
+        const uint64_t small_cap = hints.is_hybrid_recurrent ? kHybridSmallKvThresh : kMoeSmallKvThresh;
         if (kv_max_seq_len <= 32768u && kv_bytes_qs8 <= avail_kv_budget &&
             (kv_bytes_qs8 * 100u <= avail_kv_budget * pct8 ||
-             (hints.is_moe && kv_bytes_qs8 <= kMoeSmallKvThresh && kv_bytes_qs8 * 100u <= avail_kv_budget * 80u))) {
+             ((hints.is_moe || hints.is_hybrid_recurrent) && kv_bytes_qs8 <= small_cap &&
+              kv_bytes_qs8 * 100u <= avail_kv_budget * 80u))) {
             if (out_reason) *out_reason = "high_sens_qs8";
             return KVDType::Q8_INT8;
         }
@@ -323,9 +336,28 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
         if (out_reason) *out_reason = "mem_pressure_gt75pct";
         return KVDType::Q8_INT4;
     }
-    if (kv_max_seq_len >= 32768u && kv_bytes_qs6 > kLongCtxKvThresh) {
+    if (hints.is_hybrid_recurrent && kv_max_seq_len <= 32768u &&
+        kv_bytes_qs8 <= kHybridSmallKvThresh && kv_bytes_qs8 <= avail_kv_budget &&
+        kv_bytes_qs8 * 100u <= avail_kv_budget * (hints.is_moe ? 55u : 65u)) {
+        if (out_reason) *out_reason = "hybrid_small_kv_qs8";
+        return KVDType::Q8_INT8;
+    }
+    if (hints.has_fast_int4_decode && kv_max_seq_len >= 24576u && read_b6 > kFastInt4ReadThresh) {
+        if (out_reason) *out_reason = "long_ctx_fast_int4_bw";
+        return KVDType::Q8_INT4;
+    }
+    if (hints.is_low_bw_backend && kv_max_seq_len >= 16384u && read_b6 > kLowBwLongReadThresh) {
+        if (out_reason) *out_reason = "low_bw_long_ctx_qs4";
+        return KVDType::Q8_INT4;
+    }
+    if (kv_max_seq_len >= 32768u && read_b6 > kLongCtxKvThresh) {
         if (out_reason) *out_reason = "long_ctx_bandwidth";
         return KVDType::Q8_INT4;
+    }
+    if (hints.is_low_bw_backend && kv_max_seq_len <= 8192u && kv_bytes_qs8 <= avail_kv_budget &&
+        kv_bytes_qs8 * 100u <= avail_kv_budget * (hints.is_moe ? 35u : 55u)) {
+        if (out_reason) *out_reason = "low_bw_short_ctx_qs8";
+        return KVDType::Q8_INT8;
     }
     const uint64_t pct8_std = hints.is_moe ? 25u : 45u;
     if (kv_max_seq_len <= 16384u && kv_bytes_qs8 <= avail_kv_budget &&

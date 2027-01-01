@@ -823,6 +823,24 @@ struct ModelLoader {
         return total;
     }
 
+    uint64_t est_effective_kv_read_bytes(KVDType dt, uint32_t kv_max) const {
+        uint64_t total = 0u;
+        const uint32_t n_slots = model->cfg_.has_loop() ? model->cfg_.num_layer_apps() : model->cfg_.num_layers;
+        for (uint32_t l = 0u; l < n_slots; ++l) {
+            const uint32_t phys = model->cfg_.has_loop() ? model->cfg_.app_to_phys_layer(l) : l;
+            const uint32_t src_l = model->cfg_.has_loop() ? l : model->cfg_.layer_kv_src(l);
+            if (model->cfg_.is_hy4_flash() || model->cfg_.is_gdn_layer(phys) ||
+                model->cfg_.layer_num_kv_heads(phys) == 0u || src_l != l) continue;
+            const uint32_t lw = model->cfg_.layer_window(phys);
+            const uint32_t eff_toks = (lw > 0u) ? std::min<uint32_t>(kv_max, lw) : kv_max;
+            const uint32_t lhd = model->cfg_.layer_hd(phys);
+            const uint64_t per_tok = static_cast<uint64_t>(model->cfg_.layer_num_kv_heads(phys)) *
+                (kv_k_head_stride_bytes(dt, lhd) + kv_v_head_stride_bytes(dt, lhd));
+            total += static_cast<uint64_t>(eff_toks) * per_tok;
+        }
+        return total;
+    }
+
     KVDType select_auto_kv_dtype_for_budget(uint32_t kv_max, bool post_weights) const {
         const uint64_t kv_b8 = est_kv_bytes_for_dtype(KVDType::Q8_INT8, kv_max);
         const uint64_t kv_b6 = est_kv_bytes_for_dtype(KVDType::Q8_INT6, kv_max);
@@ -883,24 +901,38 @@ struct ModelLoader {
             avail_kv_budget = (free_mem > need_weights) ? (free_mem - need_weights) : 0u;
         }
         uint32_t max_hd = cfg.head_dim;
+        uint32_t n_attn_layers = 0u, n_non_attn_layers = 0u;
         for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
             max_hd = std::max(max_hd, cfg.layer_hd(l));
+            if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u) ++n_non_attn_layers;
+            else ++n_attn_layers;
         }
         QsAutoHints hints{};
         hints.high_sensitivity = (cfg.attn_logit_softcapping > 0.0f) || (max_hd >= 256u);
         hints.is_moe = cfg.is_moe();
+        hints.is_hybrid_recurrent = (n_non_attn_layers > 0u && n_attn_layers > 0u);
+        hints.eff_read_bytes_qs6 = est_effective_kv_read_bytes(KVDType::Q8_INT6, kv_max);
         if (plan.embed_device) {
+            const auto& di = plan.embed_device->info();
             hints.has_fast_int4_decode = plan.embed_device->qs_caps().has_sm120_e0m3;
+            hints.is_low_bw_backend = (!emb_dev_is_gpu) || di.unified_memory ||
+                                      (di.bw_read_gbps > 0.0 && di.bw_read_gbps < 150.0);
+        } else {
+            hints.is_low_bw_backend = !emb_dev_is_gpu;
         }
         const char* auto_reason = "";
         const KVDType chosen = qs_select_auto_kv_dtype(kv_b8, kv_b6, kv_b4, avail_kv_budget, kv_max, &auto_reason, hints);
-        SI_LOG_INFO("qs_auto: selected %s (kv_max=%u, qs8=%.1f MiB, qs6=%.1f MiB, qs4=%.1f MiB, kv_budget=%.1f MiB, sens=%d, mode=%s, reason=%s)",
+        SI_LOG_INFO("qs_auto: selected %s (kv_max=%u, qs8=%.1f MiB, qs6=%.1f MiB, eff_read6=%.1f MiB, qs4=%.1f MiB, kv_budget=%.1f MiB, sens=%d, hybrid=%d, low_bw=%d, fast_i4=%d, mode=%s, reason=%s)",
                     kv_dtype_name(chosen), kv_max,
                     static_cast<double>(kv_b8) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b6) / (1024.0 * 1024.0),
+                    static_cast<double>(hints.eff_read_bytes_qs6) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b4) / (1024.0 * 1024.0),
                     static_cast<double>(avail_kv_budget) / (1024.0 * 1024.0),
                     hints.high_sensitivity ? 1 : 0,
+                    hints.is_hybrid_recurrent ? 1 : 0,
+                    hints.is_low_bw_backend ? 1 : 0,
+                    hints.has_fast_int4_decode ? 1 : 0,
                     post_weights ? "post_weights" : "pre_weights",
                     auto_reason);
         return chosen;

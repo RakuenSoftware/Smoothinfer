@@ -160,6 +160,32 @@ void test_tier_parsing_and_policy() {
           "hybrid MoE high-sensitivity small KV selects qs8 cleanly");
     CHECK(qs_select_auto_kv_dtype(1200 * MiB, 1100 * MiB, 960 * MiB, 2000 * MiB, 16384u, &rsn, moe_sens) == KVDType::Q8_INT6,
           "MoE preserves hot-expert VRAM by downshifting large KV from qs8 to qs6");
+
+    // Wave 5 QS-Auto multi-LLM & backend-aware tests:
+    // (a) Sliding-window model at 32K ctx: allocated KV is 2040 MiB, but SWA effective read is 340 MiB -> stay on qs6!
+    QsAutoHints swa_hints{};
+    swa_hints.eff_read_bytes_qs6 = 340 * MiB;
+    CHECK(qs_select_auto_kv_dtype(2200 * MiB, 2040 * MiB, 1780 * MiB, 10240 * MiB, 32768u, &rsn, swa_hints) == KVDType::Q8_INT6,
+          "SWA model at 32K with low effective read footprint stays on qs6 instead of false long_ctx_bandwidth");
+    // (b) Blackwell SM120 fast E0M3 INT4 decode at 24K ctx with large full-attention read footprint -> qs4
+    QsAutoHints sm120_hints{};
+    sm120_hints.has_fast_int4_decode = true;
+    sm120_hints.eff_read_bytes_qs6 = 1480 * MiB;
+    CHECK(qs_select_auto_kv_dtype(1600 * MiB, 1480 * MiB, 1290 * MiB, 8192 * MiB, 24576u, &rsn, sm120_hints) == KVDType::Q8_INT4,
+          "SM120 fast E0M3 decode downshifts to qs4 at >=24K ctx with large read footprint");
+    // (c) Low-BW CPU/iGPU: short ctx prefers qs8 (faster & lower KLD), long ctx >=16K >256 MiB downshifts to qs4
+    QsAutoHints lowbw_hints{};
+    lowbw_hints.is_low_bw_backend = true;
+    CHECK(qs_select_auto_kv_dtype(500 * MiB, 460 * MiB, 400 * MiB, 1000 * MiB, 4096u, &rsn, lowbw_hints) == KVDType::Q8_INT8,
+          "low-BW backend at short ctx prefers qs8 up to 55pct budget");
+    CHECK(qs_select_auto_kv_dtype(600 * MiB, 550 * MiB, 480 * MiB, 4096 * MiB, 16384u, &rsn, lowbw_hints) == KVDType::Q8_INT4,
+          "low-BW backend at >=16K ctx >256 MiB downshifts to qs4 for DRAM bandwidth");
+    // (d) Hybrid recurrent (Mamba-2 / GDN + sparse attn) small KV stays on qs8 up to 32K
+    QsAutoHints hybrid_hints{};
+    hybrid_hints.is_hybrid_recurrent = true;
+    hybrid_hints.is_moe = true;
+    CHECK(qs_select_auto_kv_dtype(280 * MiB, 258 * MiB, 224 * MiB, 1024 * MiB, 32768u, &rsn, hybrid_hints) == KVDType::Q8_INT8,
+          "hybrid recurrent MoE with small <=384 MiB KV stays on qs8 at 32K ctx");
 }
 
 void test_level_resolution_and_env_override() {

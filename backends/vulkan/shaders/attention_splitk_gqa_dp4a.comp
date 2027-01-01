@@ -233,21 +233,14 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
         }
         uint lo_off = kv_base_w + 1u + 2u * SC_W16;
         uint hi_off = lo_off + DAT_W4;
-        uint cols = (EPL == 2u) ? 2u : 4u;
-        int half_q = IS_INT5 ? 16 : 32;
         for (uint q = 0u; q < QWORDS; ++q) {
             uint d_base = d0 + q * 4u;
             uint lp = V[lo_off + (d_base >> 3u)] >> ((d_base & 7u) * 4u);
             uint hp = IS_INT5
                 ? (V[hi_off + (d_base >> 5u)] >> (d_base & 31u))
                 : (V[hi_off + (d_base >> 4u)] >> ((d_base & 15u) * 2u));
-            uint pk = 0u;
-            for (uint c = 0u; c < cols; ++c) {
-                uint lo4 = (lp >> (c * 4u)) & 0x0Fu;
-                uint hi  = IS_INT5 ? ((hp >> c) & 0x01u) : ((hp >> (c * 2u)) & 0x03u);
-                int qi   = int(lo4 | (hi << 4u)) - half_q;
-                pk |= (uint(qi) & 0xFFu) << (c * 8u);
-            }
+            uint pk = kv_int56_unpack4_swar(lp, hp, IS_INT5);
+            if (EPL == 2u) pk &= 0x0000FFFFu;
             s_V[dst_off + lane * QWORDS + q] = pk;
         }
     } else if (IS_INT4_V) {
@@ -492,6 +485,7 @@ void main() {
     float q0_f[IS_F16_K ? EPL : 1u], q1_f[(IS_F16_K && GQA_GT8 != 0u) ? EPL : 1u];
     float q0_sc = 0.0, q1_sc = 0.0;
     float o0[EPL], o1[EPL];
+    float z0_acc = 0.0, z1_acc = 0.0;
     float m0 = -3.402823466e+38, l0 = 0.0;
     float m1 = -3.402823466e+38, l1 = 0.0;
 
@@ -591,6 +585,7 @@ void main() {
                 l0 = fma(l0, a0, ls0);
                 m0 = mn0;
                 for (uint e = 0u; e < EPL; ++e) o0[e] *= a0;
+                if (IS_INT4_1P || IS_INT56) z0_acc *= a0;
             }
             if (GQA_GT8 != 0u && has_h1) {
                 float mn1 = max(m1, rmax1);
@@ -604,6 +599,7 @@ void main() {
                 l1 = fma(l1, a1, ls1);
                 m1 = mn1;
                 for (uint e = 0u; e < EPL; ++e) o1[e] *= a1;
+                if (IS_INT4_1P || IS_INT56) z1_acc *= a1;
             }
 
             // Phase 2: Exact integer n=2*E2M1 (or signed int8) x scaled prob (matches CUDA/HIP Split-K, zero prob quant error!)
@@ -613,8 +609,8 @@ void main() {
                 float c1 = (GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ve) : 0.0;
                 if (IS_INT4_1P) {
                     float ze = s_veff1[kt * EFF_COLS + eff_col];
-                    float z0 = p0_arr[kt] * ze;
-                    float z1 = (GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ze) : 0.0;
+                    z0_acc = fma(p0_arr[kt], ze, z0_acc);
+                    if (GQA_GT8 != 0u && has_h1) z1_acc = fma(p1_arr[kt], ze, z1_acc);
                     uint v_base = kt * WORDS_SV;
                     for (uint e = 0u; e < EPL; e += 2u) {
                         uint d = d0 + e;
@@ -623,11 +619,11 @@ void main() {
                         uint b0 = (s_V[v_base + dw] >> sh) & 0xFFu;
                         float f0a = float(kv_int4_sm_to_i32(b0));
                         float f0b = float(kv_int4_sm_to_i32(b0 >> 4u));
-                        o0[e + 0u] = fma(c0, f0a, o0[e + 0u] + z0);
-                        o0[e + 1u] = fma(c0, f0b, o0[e + 1u] + z0);
+                        o0[e + 0u] = fma(c0, f0a, o0[e + 0u]);
+                        o0[e + 1u] = fma(c0, f0b, o0[e + 1u]);
                         if (GQA_GT8 != 0u && has_h1) {
-                            o1[e + 0u] = fma(c1, f0a, o1[e + 0u] + z1);
-                            o1[e + 1u] = fma(c1, f0b, o1[e + 1u] + z1);
+                            o1[e + 0u] = fma(c1, f0a, o1[e + 0u]);
+                            o1[e + 1u] = fma(c1, f0b, o1[e + 1u]);
                         }
                     }
                 } else if (IS_INT4_V) {
@@ -664,28 +660,30 @@ void main() {
                         }
                     }
                 } else {
-                    float ze = IS_INT56 ? s_veff1[kt * EFF_COLS + eff_col] : 0.0;
-                    float z0 = IS_INT56 ? (p0_arr[kt] * ze) : 0.0;
-                    float z1 = (IS_INT56 && GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ze) : 0.0;
+                    if (IS_INT56) {
+                        float ze = s_veff1[kt * EFF_COLS + eff_col];
+                        z0_acc = fma(p0_arr[kt], ze, z0_acc);
+                        if (GQA_GT8 != 0u && has_h1) z1_acc = fma(p1_arr[kt], ze, z1_acc);
+                    }
                     uint v_off = kt * WORDS_SV + lane * QWORDS;
                     for (uint q = 0u; q < QWORDS; ++q) {
                         int vw = int(s_V[v_off + q]);
                         float v0 = float(bitfieldExtract(vw,  0, 8));
                         float v1 = float(bitfieldExtract(vw,  8, 8));
-                        o0[q * 4u + 0u] = fma(c0, v0, o0[q * 4u + 0u] + z0);
-                        o0[q * 4u + 1u] = fma(c0, v1, o0[q * 4u + 1u] + z0);
+                        o0[q * 4u + 0u] = fma(c0, v0, o0[q * 4u + 0u]);
+                        o0[q * 4u + 1u] = fma(c0, v1, o0[q * 4u + 1u]);
                         if (GQA_GT8 != 0u && has_h1) {
-                            o1[q * 4u + 0u] = fma(c1, v0, o1[q * 4u + 0u] + z1);
-                            o1[q * 4u + 1u] = fma(c1, v1, o1[q * 4u + 1u] + z1);
+                            o1[q * 4u + 0u] = fma(c1, v0, o1[q * 4u + 0u]);
+                            o1[q * 4u + 1u] = fma(c1, v1, o1[q * 4u + 1u]);
                         }
                         if (EPL != 2u) {
                             float v2 = float(bitfieldExtract(vw, 16, 8));
                             float v3 = float(bitfieldExtract(vw, 24, 8));
-                            o0[q * 4u + 2u] = fma(c0, v2, o0[q * 4u + 2u] + z0);
-                            o0[q * 4u + 3u] = fma(c0, v3, o0[q * 4u + 3u] + z0);
+                            o0[q * 4u + 2u] = fma(c0, v2, o0[q * 4u + 2u]);
+                            o0[q * 4u + 3u] = fma(c0, v3, o0[q * 4u + 3u]);
                             if (GQA_GT8 != 0u && has_h1) {
-                                o1[q * 4u + 2u] = fma(c1, v2, o1[q * 4u + 2u] + z1);
-                                o1[q * 4u + 3u] = fma(c1, v3, o1[q * 4u + 3u] + z1);
+                                o1[q * 4u + 2u] = fma(c1, v2, o1[q * 4u + 2u]);
+                                o1[q * 4u + 3u] = fma(c1, v3, o1[q * 4u + 3u]);
                             }
                         }
                     }
@@ -698,7 +696,7 @@ void main() {
     if (has_h0) {
         uint slot = slot_off + h0 * pc.num_splits + sp;
         uint po_base = slot * HD + d0;
-        for (uint e = 0u; e < EPL; ++e) PartialO[po_base + e] = o0[e];
+        for (uint e = 0u; e < EPL; ++e) PartialO[po_base + e] = (IS_INT4_1P || IS_INT56) ? (o0[e] + z0_acc) : o0[e];
         if (lane == 0u) {
             PartialML[slot * 2u + 0u] = (use_softcap || m0 < -1.0e30) ? m0 : (m0 * kLn2);
             PartialML[slot * 2u + 1u] = l0;
@@ -707,7 +705,7 @@ void main() {
     if (GQA_GT8 != 0u && has_h1) {
         uint slot = slot_off + h1 * pc.num_splits + sp;
         uint po_base = slot * HD + d0;
-        for (uint e = 0u; e < EPL; ++e) PartialO[po_base + e] = o1[e];
+        for (uint e = 0u; e < EPL; ++e) PartialO[po_base + e] = (IS_INT4_1P || IS_INT56) ? (o1[e] + z1_acc) : o1[e];
         if (lane == 0u) {
             PartialML[slot * 2u + 0u] = (use_softcap || m1 < -1.0e30) ? m1 : (m1 * kLn2);
             PartialML[slot * 2u + 1u] = l1;
