@@ -289,7 +289,7 @@ struct QsAutoHints {
 //   - High-sensitivity models (softcap / HD>=256): prefer qs8 up to 80% post-reserve budget (<=32K ctx),
 //     fall back to qs6 up to 92% budget, and only drop to qs4 if qs6 does not fit.
 //   - Hybrid-recurrent models (GDN/Mamba-2 + sparse attention): protect small KV caches (<=384 MiB)
-//     onto qs8 up to 32K ctx because few attention layers carry high semantic weight at low memory cost.
+//     onto qs8 up to 64K ctx because few attention layers carry high semantic weight at low memory cost.
 //   - Standard models: pick qs8 at short/medium ctx when headroom is ample (faster AND lower KLD across
 //     CUDA/Vulkan/XPU/CPU); use SWA-aware effective attention-read footprint so sliding-window models
 //     don't drop to qs4 prematurely; downshift to qs4 under tight memory pressure, Blackwell SM120
@@ -317,10 +317,15 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
         const uint64_t pct8 = hints.is_moe ? 40u : 80u;
         const uint64_t pct6 = hints.is_moe ? 65u : 92u;
         const uint64_t small_cap = hints.is_hybrid_recurrent ? kHybridSmallKvThresh : kMoeSmallKvThresh;
-        if (kv_max_seq_len <= 32768u && kv_bytes_qs8 <= avail_kv_budget &&
-            (kv_bytes_qs8 * 100u <= avail_kv_budget * pct8 ||
-             ((hints.is_moe || hints.is_hybrid_recurrent) && kv_bytes_qs8 <= small_cap &&
-              kv_bytes_qs8 * 100u <= avail_kv_budget * 80u))) {
+        const bool hybrid_small_64k = hints.is_hybrid_recurrent && kv_max_seq_len <= 65536u &&
+                                      kv_bytes_qs8 <= kHybridSmallKvThresh &&
+                                      kv_bytes_qs8 * 100u <= avail_kv_budget * 80u;
+        if (kv_bytes_qs8 <= avail_kv_budget &&
+            (hybrid_small_64k ||
+             (kv_max_seq_len <= 32768u &&
+              (kv_bytes_qs8 * 100u <= avail_kv_budget * pct8 ||
+               ((hints.is_moe || hints.is_hybrid_recurrent) && kv_bytes_qs8 <= small_cap &&
+                kv_bytes_qs8 * 100u <= avail_kv_budget * 80u))))) {
             if (out_reason) *out_reason = "high_sens_qs8";
             return KVDType::Q8_INT8;
         }

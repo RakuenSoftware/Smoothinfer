@@ -172,7 +172,7 @@ int main() {
     if (cpu_feat.has_avx512_vnni || cpu_feat.simd == si::cpu::SimdLevel::Avx2Fma || cpu_feat.simd == si::cpu::SimdLevel::Avx512F) {
         std::vector<si::BlockQ8_1> act_q8(K / 32);
         si::quantize_row_q8_1(act.data(), act_q8.data(), K);
-        for (si::DType dt : {si::DType::Q5_K, si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
+        for (si::DType dt : {si::DType::Q5_K, si::DType::IQ2_XXS, si::DType::IQ2_XS, si::DType::IQ2_S, si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
             auto weights = make_valid_ggml_matrix(dt, 4, K);
             const std::size_t row_bytes = si::dtype_nbytes(dt, K);
             float ref4[4] = {}, got1[4] = {}, got4[4] = {};
@@ -259,7 +259,7 @@ int main() {
                 si::quantize_row_q8_1(act16.data() + m * K, act16_q8.data() + m * (K / 32u), K);
                 a_rows16[m] = act16_q8.data() + m * (K / 32u);
             }
-            for (si::DType dt : {si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
+            for (si::DType dt : {si::DType::IQ2_XXS, si::DType::IQ2_XS, si::DType::IQ2_S, si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
                 auto weights = make_valid_ggml_matrix(dt, 4, K);
                 const std::size_t row_bytes = si::dtype_nbytes(dt, K);
                 float ref[kMaxM][4] = {};
@@ -3636,7 +3636,7 @@ int main() {
             si::quantize_row_q8_1(ax.data() + static_cast<std::size_t>(m) * K, aq.data() + static_cast<std::size_t>(m) * nb, K);
             arows[m] = aq.data() + static_cast<std::size_t>(m) * nb;
         }
-        for (si::DType dt : {si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
+        for (si::DType dt : {si::DType::IQ2_XXS, si::DType::IQ2_XS, si::DType::IQ2_S, si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
             auto w = make_valid_ggml_matrix(dt, 4u, K);
             const std::size_t rb = si::dtype_nbytes(dt, K);
             check(si::dtype_supports_q8_1_4x4(dt, K), "dtype_supports_q8_1_4x4");
@@ -4544,6 +4544,65 @@ int main() {
             }
         }
         std::printf("  [cpu mx4 mc=1..32 IQ3_XXS/IQ4_XS/MXFP4/Q8_0] parity OK\n");
+    }
+
+    // Verify Vulkan grouped & M=1 DP4A MoE for IQ2_XXS / IQ2_XS / IQ2_S vs CPU op_moe_fused_ffn
+    if (cpu && vk) {
+        struct VkIq2Case { si::DType gdt, udt, ddt; const char* tag; };
+        const VkIq2Case kCases[] = {
+            { si::DType::IQ2_XXS, si::DType::IQ2_XXS, si::DType::IQ2_XXS, "iq2_xxs" },
+            { si::DType::IQ2_XS,  si::DType::IQ2_XS,  si::DType::IQ2_S,   "iq2_xs/iq2_s" },
+        };
+        const uint32_t E = 8u, H = 256u, FF = 256u, TK = 2u;
+        for (const auto& c : kCases) {
+            auto wg = make_valid_ggml_matrix(c.gdt, E * FF, H);
+            auto wu = make_valid_ggml_matrix(c.udt, E * FF, H);
+            auto wd = make_valid_ggml_matrix(c.ddt, E * H, FF);
+            for (uint32_t M : {1u, 6u}) {
+                std::vector<float> hx(M * H), hrl(M * E), href(M * H, 0.0f), hgot(M * H, 0.0f);
+                for (uint32_t i = 0u; i < M * H; ++i) hx[i] = std::sin(static_cast<float>(i) * 0.071f) * 0.8f;
+                for (uint32_t i = 0u; i < M * E; ++i) hrl[i] = std::cos(static_cast<float>(i) * 0.37f);
+                auto cx = *cpu->allocate(hx.size() * sizeof(float));
+                auto crl = *cpu->allocate(hrl.size() * sizeof(float));
+                auto cg = *cpu->allocate(wg.size()); auto cu = *cpu->allocate(wu.size()); auto cd = *cpu->allocate(wd.size());
+                auto co = *cpu->allocate(href.size() * sizeof(float));
+                check(cpu->copy_to_device(*cx, 0, hx.data(), hx.size() * sizeof(float)).is_ok(), "vk iq2 cpu cx");
+                check(cpu->copy_to_device(*crl, 0, hrl.data(), hrl.size() * sizeof(float)).is_ok(), "vk iq2 cpu crl");
+                check(cpu->copy_to_device(*cg, 0, wg.data(), wg.size()).is_ok(), "vk iq2 cpu cg");
+                check(cpu->copy_to_device(*cu, 0, wu.data(), wu.size()).is_ok(), "vk iq2 cpu cu");
+                check(cpu->copy_to_device(*cd, 0, wd.data(), wd.size()).is_ok(), "vk iq2 cpu cd");
+                si::MoeFusedParams mp{};
+                mp.M = M; mp.H = H; mp.FF = FF; mp.num_experts = E; mp.top_k = TK;
+                mp.gate_dtype = c.gdt; mp.up_dtype = c.udt; mp.down_dtype = c.ddt;
+                mp.norm_topk_prob = true;
+                check(cpu->op_moe_fused_ffn(cpu->default_stream(), *cx, *crl, *cg, *cu, *cd, *co, mp).is_ok(), "vk iq2 cpu ref");
+                check(cpu->copy_from_device(href.data(), *co, 0, href.size() * sizeof(float)).is_ok(), "vk iq2 cpu d2h");
+
+                auto vx = *vk->allocate(hx.size() * sizeof(float));
+                auto vrl = *vk->allocate(hrl.size() * sizeof(float));
+                auto vg = *vk->allocate(wg.size()); auto vu = *vk->allocate(wu.size()); auto vd = *vk->allocate(wd.size());
+                auto vo = *vk->allocate(hgot.size() * sizeof(float));
+                check(vk->copy_to_device(*vx, 0, hx.data(), hx.size() * sizeof(float)).is_ok(), "vk iq2 vx");
+                check(vk->copy_to_device(*vrl, 0, hrl.data(), hrl.size() * sizeof(float)).is_ok(), "vk iq2 vrl");
+                check(vk->copy_to_device(*vg, 0, wg.data(), wg.size()).is_ok(), "vk iq2 vg");
+                check(vk->copy_to_device(*vu, 0, wu.data(), wu.size()).is_ok(), "vk iq2 vu");
+                check(vk->copy_to_device(*vd, 0, wd.data(), wd.size()).is_ok(), "vk iq2 vd");
+                auto st = vk->op_moe_fused_ffn(vk->default_stream(), *vx, *vrl, *vg, *vu, *vd, *vo, mp);
+                if (st.is_ok()) {
+                    check(vk->synchronize().is_ok(), "vk iq2 sync");
+                    check(vk->copy_from_device(hgot.data(), *vo, 0, hgot.size() * sizeof(float)).is_ok(), "vk iq2 d2h");
+                    double err2 = 0.0, ref2 = 0.0;
+                    for (std::size_t i = 0; i < href.size(); ++i) {
+                        const double d = static_cast<double>(hgot[i]) - static_cast<double>(href[i]);
+                        err2 += d * d;
+                        ref2 += static_cast<double>(href[i]) * static_cast<double>(href[i]);
+                    }
+                    const double rel = std::sqrt(err2 / std::max(ref2, 1e-12));
+                    std::printf("  [vulkan:0 op_moe_fused_ffn %s M=%u] rel_l2=%.3e\n", c.tag, M, rel);
+                    check(rel < 2e-2, "vk iq2 op_moe_fused_ffn parity vs cpu");
+                }
+            }
+        }
     }
 
     if (g_fail == 0) {

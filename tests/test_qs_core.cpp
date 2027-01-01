@@ -203,6 +203,12 @@ void test_tier_parsing_and_policy() {
             // Pass 7: ultra-sparse hybrid recurrent MoE (e.g. NemoChonk-95B 64K = 338 MiB) stays on qs8 at 64K
             CHECK(qs_select_auto_kv_dtype(338 * MiB, 312 * MiB, 272 * MiB, 1024 * MiB, 65536u, &reason, hybrid_hints) == KVDType::Q8_INT8 &&
                   std::string_view(reason) == "hybrid_small_kv_qs8", "auto hybrid_small_kv_qs8 64K NemoChonk");
+            // Pass 8: high-sensitivity hybrid-recurrent MoE (actual NemoChonk-95B sens=1 64K = 272 MiB) also keeps qs8 at 64K
+            QsAutoHints hs_hybrid = hybrid_hints;
+            hs_hybrid.high_sensitivity = true;
+            hs_hybrid.is_moe = true;
+            CHECK(qs_select_auto_kv_dtype(272 * MiB, 250 * MiB, 218 * MiB, 10613 * MiB, 65536u, &reason, hs_hybrid) == KVDType::Q8_INT8 &&
+                  std::string_view(reason) == "high_sens_qs8", "auto high_sens hybrid 64K NemoChonk -> qs8");
         }
 }
 

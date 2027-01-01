@@ -1124,7 +1124,7 @@ struct HybridMoeRunner {
                     const int p = std::atoi(v);
                     return std::max(0, std::min(60, p));
                 }
-                return (std::thread::hardware_concurrency() >= 10u) ? 35 : 25;
+                return (std::thread::hardware_concurrency() >= 10u) ? 45 : 30;
             }();
             cpu_eids.clear();
             gpu_eids.clear();

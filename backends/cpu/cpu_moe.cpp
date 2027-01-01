@@ -80,8 +80,9 @@ inline bool moe_uses_q8_act(DType dt, uint32_t k) noexcept {
     if (dt == DType::NVFP4) return (k & 63u) == 0u;
     if (dt == DType::MXFP4) return true;
     if (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K ||
-        dt == DType::Q5_K || dt == DType::Q6_K || dt == DType::IQ3_XXS ||
-        dt == DType::IQ4_XS) {
+        dt == DType::Q5_K || dt == DType::Q6_K ||
+        dt == DType::IQ2_XXS || dt == DType::IQ2_XS || dt == DType::IQ2_S ||
+        dt == DType::IQ3_XXS || dt == DType::IQ4_XS) {
         return (k % dtype_block_elements(dt)) == 0u;
     }
     return false;

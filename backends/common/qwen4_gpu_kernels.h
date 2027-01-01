@@ -4585,38 +4585,41 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
         s0 = sv.x; s1 = sv.y; s2 = sv.z; s3 = sv.w;
     }
 
-    constexpr uint32_t kChunkT = 4u;
+    constexpr uint32_t kChunkT = 8u;
     __shared__ alignas(16) float s_q[kChunkT][128];
     __shared__ alignas(16) float s_k[R_FIXED][kChunkT][128];
     __shared__ float s_v[R_FIXED][kChunkT][4];
     __shared__ float s_dec[kChunkT];
     __shared__ float s_beta[R_FIXED][kChunkT];
-    __shared__ float s_nq[kChunkT][4];
-    __shared__ float s_nk[R_FIXED][kChunkT][4];
 
     const bool has_decay = (AlphaSep != nullptr);
 
     for (uint32_t t0 = 0u; t0 < seq_len; t0 += kChunkT) {
         const uint32_t cnt = (seq_len - t0 < kChunkT) ? (seq_len - t0) : kChunkT;
-        for (uint32_t b = 0u; b < cnt; ++b) {
+        // Warp-parallel cooperative float4 load + single-pass L2-norm into SMEM (zero redundant rsqrtf/scales in recurrence!).
+        for (uint32_t b = warp; b < cnt; b += 4u) {
             const uint32_t t = t0 + b;
             const float* c_row = ConvOut + static_cast<std::size_t>(t) * conv_dim;
-            const float qv = c_row[kh * 128u + tid];
-            s_q[b][tid] = qv;
+            float4 qv = *reinterpret_cast<const float4*>(c_row + kh * 128u + k_off);
             if constexpr (FUSE_L2) {
-                const float qs = subwarp32_sum(qv * qv);
-                if (lane == 0u) s_nq[b][warp] = qs;
+                const float qss = subwarp32_allreduce_sum(
+                    fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w))));
+                const float inv_q = rsqrtf(qss + 1e-6f) * 0.08838834764831845f;
+                qv.x *= inv_q; qv.y *= inv_q; qv.z *= inv_q; qv.w *= inv_q;
             }
+            *reinterpret_cast<float4*>(&s_q[b][k_off]) = qv;
             #pragma unroll
             for (uint32_t r = 0u; r < R_FIXED; ++r) {
-                const float kv = c_row[(1u + r) * q_dim + kh * 128u + tid];
-                s_k[r][b][tid] = kv;
+                float4 kv = *reinterpret_cast<const float4*>(c_row + (1u + r) * q_dim + kh * 128u + k_off);
                 if constexpr (FUSE_L2) {
-                    const float ks = subwarp32_sum(kv * kv);
-                    if (lane == 0u) s_nk[r][b][warp] = ks;
+                    const float kss = subwarp32_allreduce_sum(
+                        fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w))));
+                    const float inv_k = rsqrtf(kss + 1e-6f);
+                    kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
                 }
-                if (tid < 4u) {
-                    s_v[r][b][tid] = c_row[(1u + R_FIXED) * q_dim + (r * n_v_heads + vh) * head_v_dim + v_base + tid];
+                *reinterpret_cast<float4*>(&s_k[r][b][k_off]) = kv;
+                if (lane < 4u) {
+                    s_v[r][b][lane] = c_row[(1u + R_FIXED) * q_dim + (r * n_v_heads + vh) * head_v_dim + v_base + lane];
                 }
             }
         }
@@ -4650,11 +4653,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
             #pragma unroll
             for (uint32_t r = 0u; r < R_FIXED; ++r) {
                 const float beta = s_beta[r][b];
-                float4 kv = *reinterpret_cast<const float4*>(&s_k[r][b][k_off]);
-                if constexpr (FUSE_L2) {
-                    const float inv_k = rsqrtf((s_nk[r][b][0] + s_nk[r][b][1] + s_nk[r][b][2] + s_nk[r][b][3]) + 1e-6f);
-                    kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
-                }
+                const float4 kv = *reinterpret_cast<const float4*>(&s_k[r][b][k_off]);
                 const float pred = subwarp32_allreduce_sum(fmaf(s0, kv.x, fmaf(s1, kv.y, fmaf(s2, kv.z, s3 * kv.w))));
                 const float delta = beta * (s_v[r][b][warp] - pred);
                 s0 = fmaf(delta, kv.x, s0);
@@ -4663,11 +4662,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
                 s3 = fmaf(delta, kv.w, s3);
             }
 
-            float4 q0 = *reinterpret_cast<const float4*>(&s_q[b][k_off]);
-            if constexpr (FUSE_L2) {
-                const float inv_q = rsqrtf((s_nq[b][0] + s_nq[b][1] + s_nq[b][2] + s_nq[b][3]) + 1e-6f) * 0.08838834764831845f;
-                q0.x *= inv_q; q0.y *= inv_q; q0.z *= inv_q; q0.w *= inv_q;
-            }
+            const float4 q0 = *reinterpret_cast<const float4*>(&s_q[b][k_off]);
             const float oh_val = subwarp32_sum(fmaf(s0, q0.x, fmaf(s1, q0.y, fmaf(s2, q0.z, s3 * q0.w))));
             if (lane == 0u) {
                 OutRaw[(static_cast<std::size_t>(t0 + b) * n_v_heads + vh) * head_v_dim + iv] = oh_val;

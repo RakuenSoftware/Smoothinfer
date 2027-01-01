@@ -534,8 +534,8 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         p.M <= max_sh_m &&
         shexp_up != nullptr && shexp_down != nullptr && p.shexp_ff > 0u &&
         has_moe_quant_ &&
-        is_quant_moe_dt(p.shexp_dtype, p.H) &&
-        is_quant_moe_dt(p.shexp_dtype, p.shexp_ff) &&
+        is_quant_moe_dt(p.shexp_dtype, p.H, has_dp4a_q8_) &&
+        is_quant_moe_dt(p.shexp_dtype, p.shexp_ff, has_dp4a_q8_) &&
         shexp_gate->size_bytes() < 0xFFFFFF00ULL &&
         shexp_up->size_bytes() < 0xFFFFFF00ULL &&
         shexp_down->size_bytes() < 0xFFFFFF00ULL);
@@ -547,9 +547,9 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
         (p.H & 63u) == 0u && (p.FF & 63u) == 0u;
     const bool quant_moe_ok = common_ok && has_moe_quant_ && !nvfp4_moe_ok &&
-        is_quant_moe_dt(p.gate_dtype, p.H) &&
-        is_quant_moe_dt(p.up_dtype, p.H) &&
-        is_quant_moe_dt(p.down_dtype, p.FF) &&
+        is_quant_moe_dt(p.gate_dtype, p.H, has_dp4a_q8_) &&
+        is_quant_moe_dt(p.up_dtype, p.H, has_dp4a_q8_) &&
+        is_quant_moe_dt(p.down_dtype, p.FF, has_dp4a_q8_) &&
         gate_exps.size_bytes() < 0xFFFFFF00ULL &&
         up_exps.size_bytes() < 0xFFFFFF00ULL &&
         down_exps.size_bytes() < 0xFFFFFF00ULL;
@@ -654,10 +654,10 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
     const uint32_t g_dt = shader_dtype_code(p.gate_dtype);
     const uint32_t u_dt = shader_dtype_code(p.up_dtype);
     const uint32_t d_dt = shader_dtype_code(p.down_dtype);
-    const bool use_dp4a_gu = has_dp4a_q8_ && is_quant_moe_dt(p.gate_dtype, p.H) && is_quant_moe_dt(p.up_dtype, p.H);
-    const bool use_dp4a_dn = has_dp4a_q8_ && is_quant_moe_dt(p.down_dtype, p.FF);
+    const bool use_dp4a_gu = has_dp4a_q8_ && is_quant_moe_dt(p.gate_dtype, p.H, true) && is_quant_moe_dt(p.up_dtype, p.H, true);
+    const bool use_dp4a_dn = has_dp4a_q8_ && is_quant_moe_dt(p.down_dtype, p.FF, true);
     const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ &&
-                             is_quant_moe_dt(p.shexp_dtype, p.H) && is_quant_moe_dt(p.shexp_dtype, p.shexp_ff);
+                             is_quant_moe_dt(p.shexp_dtype, p.H, true) && is_quant_moe_dt(p.shexp_dtype, p.shexp_ff, true);
     const bool use_grouped_dp4a = !disable_moe_group && has_moe_grouped_ && use_dp4a_gu && use_dp4a_dn && (p.M >= 4u);
 
     Status st = Status::ok();

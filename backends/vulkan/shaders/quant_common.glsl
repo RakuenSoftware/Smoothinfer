@@ -1763,6 +1763,9 @@ uint quant_row_bytes(uint dt, uint K) {
     if (dt == 6u)  return (K >> 8u) * 210u;  // Q6_K
     if (dt == 9u)  return (K >> 8u) * 176u;  // Q5_K
     if (dt == 16u) return (K >> 8u) * 136u;  // IQ4_XS
+    if (dt == 19u) return (K >> 8u) * 66u;   // IQ2_XXS
+    if (dt == 20u) return (K >> 8u) * 74u;   // IQ2_XS
+    if (dt == 21u) return (K >> 8u) * 82u;   // IQ2_S
     return (K >> 8u) * 98u;                  // IQ3_XXS (22u)
 }
 
@@ -1966,20 +1969,22 @@ void unpack_iq4_pair_dp4a(uint q, out uint wlo, out uint whi) {
     whi = (lo01_hi01 >> 16u) | (lo23_hi23 & 0xFFFF0000u);
 }
 
-#define SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(NEED_IQ3, NEED_IQ4, LANE, LY) \
-    if ((NEED_IQ3) || (NEED_IQ4)) { \
+#define SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(NEED_IQ3, NEED_KSIGN, NEED_IQ4, LANE, LY) \
+    if ((NEED_IQ3) || (NEED_KSIGN) || (NEED_IQ4)) { \
         uint _ltid = (LY) * gl_WorkGroupSize.x + (LANE); \
         uint _lwgn = gl_WorkGroupSize.x * gl_WorkGroupSize.y; \
-        for (uint _li = _ltid; _li < 256u; _li += _lwgn) { \
-            if (NEED_IQ3) sGrid[_li] = LUT[3616u + _li]; \
-            if (NEED_IQ4) sIq4Pair[_li] = LUT[8480u + _li]; \
+        if ((NEED_IQ3) || (NEED_IQ4)) { \
+            for (uint _li = _ltid; _li < 256u; _li += _lwgn) { \
+                if (NEED_IQ3) sGrid[_li] = LUT[3616u + _li]; \
+                if (NEED_IQ4) sIq4Pair[_li] = LUT[8480u + _li]; \
+            } \
         } \
-        if ((NEED_IQ3) && _ltid < 32u) sKsign[_ltid] = LUT[_ltid]; \
+        if ((NEED_KSIGN) && _ltid < 32u) sKsign[_ltid] = LUT[_ltid]; \
     }
 
-#define SI_LOAD_DP4A_MOE_LUTS(NEED_IQ3, NEED_IQ4, LANE, LY) \
-    if ((NEED_IQ3) || (NEED_IQ4)) { \
-        SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(NEED_IQ3, NEED_IQ4, LANE, LY); \
+#define SI_LOAD_DP4A_MOE_LUTS(NEED_IQ3, NEED_KSIGN, NEED_IQ4, LANE, LY) \
+    if ((NEED_IQ3) || (NEED_KSIGN) || (NEED_IQ4)) { \
+        SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(NEED_IQ3, NEED_KSIGN, NEED_IQ4, LANE, LY); \
         barrier(); \
     }
 
@@ -2007,6 +2012,102 @@ void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out 
                    grid_neg4_dp4a(sGrid[(q1 >> 8u) & 0xFFu], s2 >> 4u), \
                    grid_neg4_dp4a(sGrid[(q1 >> 16u) & 0xFFu], s3), \
                    grid_neg4_dp4a(sGrid[q1 >> 24u], s3 >> 4u)); \
+        return; \
+    } \
+    if (dt == 20u) { /* IQ2_XS: 74B / 256 (2-byte aligned, two 16-elem half-scales in ds/dm) */ \
+        uint _bo = row_base + (unit >> 3u) * 74u; \
+        uint _u  = unit & 7u; \
+        bool _a2 = ((_bo & 2u) != 0u); \
+        uint _dw = BUF[_bo >> 2u]; \
+        float _d = _a2 ? unpackHalf2x16(_dw).y : unpackHalf2x16(_dw).x; \
+        uint _so = _bo + 66u + _u; \
+        uint _sc = (BUF[_so >> 2u] >> ((_so & 3u) * 8u)) & 0xFFu; \
+        ds = _d * (0.5 + float(_sc & 0x0Fu)) * 0.25; \
+        dm = _d * (0.5 + float(_sc >> 4u)) * 0.25; \
+        uint _qi = (_bo + 2u + (_u << 3u)) >> 2u; \
+        uint _q01, _q23; \
+        if (_a2) { \
+            _q01 = BUF[_qi]; \
+            _q23 = BUF[_qi + 1u]; \
+        } else { \
+            uint _t0 = BUF[_qi], _t1 = BUF[_qi + 1u], _t2 = BUF[_qi + 2u]; \
+            _q01 = (_t0 >> 16u) | (_t1 << 16u); \
+            _q23 = (_t1 >> 16u) | (_t2 << 16u); \
+        } \
+        uint _qa = _q01 & 0xFFFFu, _qb = _q01 >> 16u; \
+        uint _qc = _q23 & 0xFFFFu, _qd = _q23 >> 16u; \
+        uint _ga = 544u + ((_qa & 511u) << 1u), _ka = _qa >> 9u; \
+        uint _gb = 544u + ((_qb & 511u) << 1u), _kb = _qb >> 9u; \
+        uint _gc = 544u + ((_qc & 511u) << 1u), _kc = _qc >> 9u; \
+        uint _gd = 544u + ((_qd & 511u) << 1u), _kd = _qd >> 9u; \
+        uint _sa = (sKsign[_ka >> 2u] >> ((_ka & 3u) * 8u)) & 0xFFu; \
+        uint _sb = (sKsign[_kb >> 2u] >> ((_kb & 3u) * 8u)) & 0xFFu; \
+        uint _sc2 = (sKsign[_kc >> 2u] >> ((_kc & 3u) * 8u)) & 0xFFu; \
+        uint _sd = (sKsign[_kd >> 2u] >> ((_kd & 3u) * 8u)) & 0xFFu; \
+        w0 = uvec4(grid_neg4_dp4a(LUT[_ga], _sa), grid_neg4_dp4a(LUT[_ga + 1u], _sa >> 4u), \
+                   grid_neg4_dp4a(LUT[_gb], _sb), grid_neg4_dp4a(LUT[_gb + 1u], _sb >> 4u)); \
+        w1 = uvec4(grid_neg4_dp4a(LUT[_gc], _sc2), grid_neg4_dp4a(LUT[_gc + 1u], _sc2 >> 4u), \
+                   grid_neg4_dp4a(LUT[_gd], _sd), grid_neg4_dp4a(LUT[_gd + 1u], _sd >> 4u)); \
+        return; \
+    } \
+    if (dt == 21u) { /* IQ2_S: 82B / 256 (2-byte aligned, two 16-elem half-scales in ds/dm) */ \
+        uint _bo = row_base + (unit >> 3u) * 82u; \
+        uint _u  = unit & 7u; \
+        bool _a2 = ((_bo & 2u) != 0u); \
+        uint _dw = BUF[_bo >> 2u]; \
+        float _d = _a2 ? unpackHalf2x16(_dw).y : unpackHalf2x16(_dw).x; \
+        uint _ho = _bo + 66u + _u; \
+        uint _qh = (BUF[_ho >> 2u] >> ((_ho & 3u) * 8u)) & 0xFFu; \
+        uint _so = _bo + 74u + _u; \
+        uint _sc = (BUF[_so >> 2u] >> ((_so & 3u) * 8u)) & 0xFFu; \
+        ds = _d * (0.5 + float(_sc & 0x0Fu)) * 0.25; \
+        dm = _d * (0.5 + float(_sc >> 4u)) * 0.25; \
+        uint _qi = (_bo + 2u + (_u << 2u)) >> 2u; \
+        uint _si = (_bo + 34u + (_u << 2u)) >> 2u; \
+        uint _ql = _a2 ? BUF[_qi] : ((BUF[_qi] >> 16u) | (BUF[_qi + 1u] << 16u)); \
+        uint _sg = _a2 ? BUF[_si] : ((BUF[_si] >> 16u) | (BUF[_si + 1u] << 16u)); \
+        uint _ga = 1568u + (((_ql & 0xFFu) | ((_qh << 8u) & 0x300u)) << 1u); \
+        uint _gb = 1568u + ((((_ql >> 8u) & 0xFFu) | ((_qh << 6u) & 0x300u)) << 1u); \
+        uint _gc = 1568u + ((((_ql >> 16u) & 0xFFu) | ((_qh << 4u) & 0x300u)) << 1u); \
+        uint _gd = 1568u + ((((_ql >> 24u) & 0xFFu) | ((_qh << 2u) & 0x300u)) << 1u); \
+        uint _sa = _sg & 0xFFu, _sb = (_sg >> 8u) & 0xFFu, _sc2 = (_sg >> 16u) & 0xFFu, _sd = _sg >> 24u; \
+        w0 = uvec4(grid_neg4_dp4a(LUT[_ga], _sa), grid_neg4_dp4a(LUT[_ga + 1u], _sa >> 4u), \
+                   grid_neg4_dp4a(LUT[_gb], _sb), grid_neg4_dp4a(LUT[_gb + 1u], _sb >> 4u)); \
+        w1 = uvec4(grid_neg4_dp4a(LUT[_gc], _sc2), grid_neg4_dp4a(LUT[_gc + 1u], _sc2 >> 4u), \
+                   grid_neg4_dp4a(LUT[_gd], _sd), grid_neg4_dp4a(LUT[_gd + 1u], _sd >> 4u)); \
+        return; \
+    } \
+    if (dt == 19u) { /* IQ2_XXS: 66B / 256 (2-byte aligned, single 32-elem scale in ds) */ \
+        uint _bo = row_base + (unit >> 3u) * 66u; \
+        uint _u  = unit & 7u; \
+        bool _a2 = ((_bo & 2u) != 0u); \
+        uint _dw = BUF[_bo >> 2u]; \
+        float _d = _a2 ? unpackHalf2x16(_dw).y : unpackHalf2x16(_dw).x; \
+        uint _qi = (_bo + 2u + (_u << 3u)) >> 2u; \
+        uint _q0, _q1; \
+        if (_a2) { \
+            _q0 = BUF[_qi]; \
+            _q1 = BUF[_qi + 1u]; \
+        } else { \
+            uint _t0 = BUF[_qi], _t1 = BUF[_qi + 1u], _t2 = BUF[_qi + 2u]; \
+            _q0 = (_t0 >> 16u) | (_t1 << 16u); \
+            _q1 = (_t1 >> 16u) | (_t2 << 16u); \
+        } \
+        ds = _d * (0.5 + float(_q1 >> 28u)) * 0.25; \
+        dm = 0.0; \
+        uint _ka = _q1 & 127u, _kb = (_q1 >> 7u) & 127u, _kc = (_q1 >> 14u) & 127u, _kd = (_q1 >> 21u) & 127u; \
+        uint _sa = (sKsign[_ka >> 2u] >> ((_ka & 3u) * 8u)) & 0xFFu; \
+        uint _sb = (sKsign[_kb >> 2u] >> ((_kb & 3u) * 8u)) & 0xFFu; \
+        uint _sc2 = (sKsign[_kc >> 2u] >> ((_kc & 3u) * 8u)) & 0xFFu; \
+        uint _sd = (sKsign[_kd >> 2u] >> ((_kd & 3u) * 8u)) & 0xFFu; \
+        uint _ga = 32u + ((_q0 & 0xFFu) << 1u); \
+        uint _gb = 32u + (((_q0 >> 8u) & 0xFFu) << 1u); \
+        uint _gc = 32u + (((_q0 >> 16u) & 0xFFu) << 1u); \
+        uint _gd = 32u + ((_q0 >> 24u) << 1u); \
+        w0 = uvec4(grid_neg4_dp4a(LUT[_ga], _sa), grid_neg4_dp4a(LUT[_ga + 1u], _sa >> 4u), \
+                   grid_neg4_dp4a(LUT[_gb], _sb), grid_neg4_dp4a(LUT[_gb + 1u], _sb >> 4u)); \
+        w1 = uvec4(grid_neg4_dp4a(LUT[_gc], _sc2), grid_neg4_dp4a(LUT[_gc + 1u], _sc2 >> 4u), \
+                   grid_neg4_dp4a(LUT[_gd], _sd), grid_neg4_dp4a(LUT[_gd + 1u], _sd >> 4u)); \
         return; \
     } \
     if (dt == 16u) { /* IQ4_XS: 136B / 256 (4-byte aligned) */ \
@@ -2066,7 +2167,7 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da,
     uvec4 _w0, _w1; \
     float _ds, _dm; \
     FN_NAME##_unpack(dt, row_base, unit, _w0, _w1, _ds, _dm); \
-    if (dt == 6u) { \
+    if (dt == 6u || dt == 20u || dt == 21u) { \
         return fma(float(dp4a_half(_w0, av0)), _ds * da, float(dp4a_half(_w1, av1)) * (_dm * da)); \
     } \
     if (dt == 5u || dt == 9u) { \
@@ -2101,7 +2202,7 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da,
 } while (false)
 
 #define SI_VK_DP4A_ACCUM_TERM(DT, W0, W1, DS, DM, X0, X1, DA, SA, ACC) do { \
-    if ((DT) == 6u) { \
+    if ((DT) == 6u || (DT) == 20u || (DT) == 21u) { \
         (ACC) = fma(float(dp4a_half((W0), (X0))), (DS) * (DA), \
                     fma(float(dp4a_half((W1), (X1))), (DM) * (DA), (ACC))); \
     } else if ((DT) == 5u || (DT) == 9u) { \

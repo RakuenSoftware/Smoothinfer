@@ -59,9 +59,10 @@ void main() {
         sTopW[tid] = (tid < cnt) ? TopW[sl] : 0.0;
     }
 
-    const bool need_iq3 = (down_dt == 22u);
-    const bool need_iq4 = (down_dt == 16u);
-    SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(need_iq3, need_iq4, lane, ly);
+    const bool need_iq3   = (down_dt == 22u);
+    const bool need_ksign = (down_dt == 19u || down_dt == 20u || down_dt == 22u);
+    const bool need_iq4   = (down_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(need_iq3, need_ksign, need_iq4, lane, ly);
     barrier();
 
     uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;

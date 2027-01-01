@@ -579,11 +579,12 @@ private:
 
     Status create_vk_buffer(std::size_t size, bool want_dmabuf, VkBuffer& out_buf, const char* err_ctx) const;
 
-    static bool is_quant_moe_dt(DType dt, uint32_t K) noexcept {
+    static bool is_quant_moe_dt(DType dt, uint32_t K, bool has_dp4a = false) noexcept {
         if (dt == DType::Q8_0) return (K & 31u) == 0u;
-        return (K & 255u) == 0u &&
-               (dt == DType::IQ3_XXS || dt == DType::IQ4_XS ||
-                dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K);
+        if ((K & 255u) != 0u) return false;
+        if (dt == DType::IQ3_XXS || dt == DType::IQ4_XS ||
+            dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K) return true;
+        return has_dp4a && (dt == DType::IQ2_XXS || dt == DType::IQ2_XS || dt == DType::IQ2_S);
     }
 
     Status quantize_buf_q8_1(const Buffer& src, std::size_t elems, BufferPtr& q8_buf, BufferPtr& d_buf);
