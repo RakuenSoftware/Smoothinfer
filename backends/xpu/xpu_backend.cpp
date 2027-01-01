@@ -478,7 +478,7 @@ inline void fwht_unrotate_xpu(float* x, uint32_t n) noexcept {
 }
 
 inline uint32_t kv_k_rht_block_xpu(uint32_t kv_dt) noexcept {
-    return (kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
+    return (kv_dt == 15u || kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
 }
 inline uint32_t kv_v_rht_block_xpu(uint32_t kv_dt) noexcept {
     if (kv_dt == 15u || kv_dt == 16u || kv_dt == 17u || kv_dt == 18u) return 16u;

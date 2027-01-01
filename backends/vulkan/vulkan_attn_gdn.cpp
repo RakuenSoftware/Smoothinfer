@@ -108,9 +108,10 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     const uint32_t min_kv0_v = (p.sliding_window > 0u && max_kv0_v > p.sliding_window) ? (max_kv0_v - p.sliding_window) : 0u;
     const uint32_t max_kva_v = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
     const bool dp4a_fused_reduce = is_fp_micro_v && has_splitk_gqa_dp4a_ && !can_wmma_v && hd_std_v && (max_kva_v > min_kv0_v);
+    const bool rht_fused_native  = dp4a_fused_reduce || can_wmma_v;
     struct RhtPush { uint32_t total_heads, head_dim, blk, fwd; };
     const Buffer* q_eff = &q;
-    if (do_k_rht && !dp4a_fused_reduce) {
+    if (do_k_rht && !rht_fused_native) {
         const uint32_t total_qh = p.seq_q * p.n_heads;
         const std::size_t need_b = static_cast<std::size_t>(total_qh) * p.head_dim * sizeof(float);
         if (Status st = ensure_buf(rht_q_buf_, need_b); !st) return st;
@@ -120,7 +121,7 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
         q_eff = rht_q_buf_.get();
     }
     if (Status st = op_attention_impl(*q_eff, k, v, out, p); !st) return st;
-    if (do_v_rht && !dp4a_fused_reduce) {
+    if (do_v_rht && !rht_fused_native) {
         const uint32_t total_oh = p.seq_q * p.n_heads;
         const RhtPush rpc{total_oh, p.head_dim, v_rht, 0u};
         if (Status st = dispatch_compute(pipe_rht_heads_, {&out, &out},

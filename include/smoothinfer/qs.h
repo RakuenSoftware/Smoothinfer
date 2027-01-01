@@ -299,20 +299,27 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
         if (out_reason) *out_reason = "mem_pressure_no_headroom";
         return KVDType::Q8_INT4;
     }
+    constexpr uint64_t kMoeSmallKvThresh = 256ULL * 1024ULL * 1024ULL;
+    // MoE models evaluated post-trunk share remaining VRAM with hot expert cache; cap KV share tightly
+    // while still protecting small/hybrid KV caches (e.g. Qwen4-35B GDN+attn <= 256 MiB) from needless 4-bit drop.
     if (hints.high_sensitivity) {
+        const uint64_t pct8 = hints.is_moe ? 40u : 80u;
+        const uint64_t pct6 = hints.is_moe ? 65u : 92u;
         if (kv_max_seq_len <= 32768u && kv_bytes_qs8 <= avail_kv_budget &&
-            (kv_bytes_qs8 * 100u <= avail_kv_budget * 80u)) {
+            (kv_bytes_qs8 * 100u <= avail_kv_budget * pct8 ||
+             (hints.is_moe && kv_bytes_qs8 <= kMoeSmallKvThresh && kv_bytes_qs8 * 100u <= avail_kv_budget * 80u))) {
             if (out_reason) *out_reason = "high_sens_qs8";
             return KVDType::Q8_INT8;
         }
-        if (kv_bytes_qs6 <= avail_kv_budget && (kv_bytes_qs6 * 100u <= avail_kv_budget * 92u)) {
+        if (kv_bytes_qs6 <= avail_kv_budget && (kv_bytes_qs6 * 100u <= avail_kv_budget * pct6)) {
             if (out_reason) *out_reason = "high_sens_qs6";
             return KVDType::Q8_INT6;
         }
         if (out_reason) *out_reason = "high_sens_mem_pressure_qs4";
         return KVDType::Q8_INT4;
     }
-    if (kv_bytes_qs6 > avail_kv_budget || (kv_bytes_qs6 * 100u > avail_kv_budget * 75u)) {
+    const uint64_t pct_p = hints.is_moe ? 55u : 75u;
+    if (kv_bytes_qs6 > avail_kv_budget || (kv_bytes_qs6 * 100u > avail_kv_budget * pct_p)) {
         if (out_reason) *out_reason = "mem_pressure_gt75pct";
         return KVDType::Q8_INT4;
     }
@@ -320,8 +327,10 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
         if (out_reason) *out_reason = "long_ctx_bandwidth";
         return KVDType::Q8_INT4;
     }
+    const uint64_t pct8_std = hints.is_moe ? 25u : 45u;
     if (kv_max_seq_len <= 16384u && kv_bytes_qs8 <= avail_kv_budget &&
-        (kv_bytes_qs8 * 100u <= avail_kv_budget * 45u)) {
+        (kv_bytes_qs8 * 100u <= avail_kv_budget * pct8_std ||
+         (hints.is_moe && kv_bytes_qs8 <= kMoeSmallKvThresh && kv_bytes_qs8 * 100u <= avail_kv_budget * 50u))) {
         if (out_reason) *out_reason = "ample_headroom_qs8";
         return KVDType::Q8_INT8;
     }

@@ -153,6 +153,13 @@ void test_tier_parsing_and_policy() {
           "high-sensitivity model guards at qs6 up to 92pct budget");
     CHECK(qs_select_auto_kv_dtype(980 * MiB, 940 * MiB, 820 * MiB, 1000 * MiB, 16384u, &rsn, sens) == KVDType::Q8_INT4,
           "high-sensitivity model falls back to qs4 only when qs6 > 92pct");
+    QsAutoHints moe_sens{};
+    moe_sens.high_sensitivity = true;
+    moe_sens.is_moe = true;
+    CHECK(qs_select_auto_kv_dtype(85 * MiB, 78 * MiB, 68 * MiB, 10000 * MiB, 8192u, &rsn, moe_sens) == KVDType::Q8_INT8,
+          "hybrid MoE high-sensitivity small KV selects qs8 cleanly");
+    CHECK(qs_select_auto_kv_dtype(1200 * MiB, 1100 * MiB, 960 * MiB, 2000 * MiB, 16384u, &rsn, moe_sens) == KVDType::Q8_INT6,
+          "MoE preserves hot-expert VRAM by downshifting large KV from qs8 to qs6");
 }
 
 void test_level_resolution_and_env_override() {

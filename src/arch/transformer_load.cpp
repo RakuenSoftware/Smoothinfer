@@ -966,7 +966,7 @@ struct ModelLoader {
             (cfg.is_moe() || cfg.is_hc() || !cfg.layer_is_gdn.empty() || cfg.arch == "museglimmer" || cfg.arch == "gemma4"));
         const bool can_defer_auto_kv =
             (qs_policy.tier == QsTier::Auto && !qs_policy.kv_explicit) &&
-            !cfg.is_moe() && !cfg.is_inkling2() && !cfg.is_hy4_flash() && !is_tp2_fast;
+            !cfg.is_inkling2() && !cfg.is_hy4_flash() && !is_tp2_fast;
 
         if (can_defer_auto_kv) {
             // Defer adaptive Auto KV tier selection & allocation until right after load_dense_trunk()

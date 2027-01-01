@@ -301,6 +301,7 @@ inline constexpr bool kv_dtype_is_mixed(KVDType dt) noexcept {
 // without cross-block smearing (verified 2x-4.65x KLD reduction across Llama/Muse/Gemma-4).
 inline constexpr uint32_t kv_k_rht_block(KVDType dt) noexcept {
     switch (dt) {
+        case KVDType::Q8_INT4:
         case KVDType::Q8_INT5:
         case KVDType::Q8_INT6:
         case KVDType::Q8_INT8: return 32u;

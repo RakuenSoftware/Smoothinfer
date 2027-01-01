@@ -42,6 +42,7 @@ layout(push_constant) uniform Push {
     uint  kv_dtype;
 } pc;
 
+#define SI_VK_FWHT_HELPERS
 #include "quant_common.glsl"
 
 const uint WG_Y      = gl_WorkGroupSize.y;                     // 4 (HD64/128/512-hi) or 8 (HD256/512-std)
@@ -322,6 +323,19 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
     }
 }
 
+const bool DO_K_RHT = (KV_DT == 15u || KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
+const uint V_RHT_BLK = (KV_DT == 15u || KV_DT == 16u || KV_DT == 17u || KV_DT == 18u) ? 16u
+                     : ((KV_DT == 19u || KV_DT == 20u) ? 32u : 0u);
+
+float rht32_lane_fwd(float v, uint d) {
+    if (sign_bit(d)) v = -v;
+    for (uint st = 1u; st < 32u; st <<= 1u) {
+        float o = subgroupShuffleXor(v, st);
+        v = ((d & st) != 0u) ? (o - v) : (v + o);
+    }
+    return v * 0.17677669529663688;
+}
+
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint warp = gl_LocalInvocationID.y;
@@ -348,8 +362,15 @@ void main() {
         if (tq < pc.seq_q && h < pc.n_heads) {
             uint q_base = (tq * pc.n_heads + h) * HD;
 #if SI_VK_HI_PREC_Q
+            float q_r[HD >> 5u];
             float am = 0.0;
-            for (uint d = lane; d < HD; d += 32u) am = max(am, abs(Q[q_base + d]));
+            for (uint b32 = 0u; b32 < (HD >> 5u); ++b32) {
+                uint d = (b32 << 5u) + lane;
+                float v = Q[q_base + d];
+                if (DO_K_RHT) v = rht32_lane_fwd(v, d);
+                q_r[b32] = v;
+                am = max(am, abs(v));
+            }
             am = subgroupMax(am);
             float qsc = am * (1.0 / 127.0);
             float inv = (qsc > 0.0) ? (1.0 / qsc) : 0.0;
@@ -357,7 +378,7 @@ void main() {
             if (lane == 0u) s_qsc[r] = qsc;
             for (uint b32 = 0u; b32 < (HD >> 5u); ++b32) {
                 uint d = (b32 << 5u) + lane;
-                float v = Q[q_base + d];
+                float v = q_r[b32];
                 int hi = clamp(int(round(v * inv)), -127, 127);
                 int lo = clamp(int(round((v - float(hi) * qsc) * inv_lo)), -127, 127);
                 uint hb = uint(hi) & 0xFFu;
@@ -378,6 +399,7 @@ void main() {
                 for (uint b32 = 0u; b32 < K_SC_BLKS; ++b32) {
                     uint d = (b32 << 5u) + lane;
                     float v = Q[q_base + d];
+                    if (DO_K_RHT) v = rht32_lane_fwd(v, d);
                     float am = subgroupMax(abs(v));
                     float qsc = am * (1.0 / 127.0);
                     float inv = (qsc > 0.0) ? (1.0 / qsc) : 0.0;
@@ -850,17 +872,39 @@ void main() {
         }
     }
 
-    // 6. Normalize and store O[BR][HD]
+    // 6. Normalize, fuse in-register O RHT-16/32 unrotate, and store O[BR][HD]
     for (uint e = 0u; e < 8u; ++e) {
+        if (V_RHT_BLK > 0u) {
+            for (uint nt = 0u; nt < OTILES; ++nt) {
+                float v = o_acc[nt][e];
+                for (uint st = 1u; st < 16u; st <<= 1u) {
+                    float o = subgroupShuffleXor(v, st);
+                    v = ((r16 & st) != 0u) ? (o - v) : (v + o);
+                }
+                o_acc[nt][e] = v;
+            }
+            if (V_RHT_BLK == 32u) {
+                for (uint nt = 0u; nt < OTILES; nt += 2u) {
+                    float u = o_acc[nt][e];
+                    float w = o_acc[nt + 1u][e];
+                    o_acc[nt][e]      = u + w;
+                    o_acc[nt + 1u][e] = u - w;
+                }
+            }
+        }
         uint r  = q_warp_base + 2u * e + hw;
         uint tq = q0 + (r >> G_SHIFT);
         uint h  = h_base + (r & G_MASK);
         if (tq < pc.seq_q && h < pc.n_heads) {
             float lv = s_l[r];
             float inv_l = (lv > 0.0) ? (1.0 / lv) : 0.0;
+            float inv_sq = (V_RHT_BLK == 16u) ? 0.25 : ((V_RHT_BLK == 32u) ? 0.17677669529663688 : 1.0);
             uint o_base = (tq * pc.n_heads + h) * HD;
             for (uint nt = 0u; nt < OTILES; ++nt) {
-                O[o_base + ((nt_base + nt) << 4u) + r16] = o_acc[nt][e] * inv_l;
+                uint d = ((nt_base + nt) << 4u) + r16;
+                float val = o_acc[nt][e] * inv_l;
+                if (V_RHT_BLK > 0u) val *= (sign_bit(d) ? -inv_sq : inv_sq);
+                O[o_base + d] = val;
             }
         }
     }
