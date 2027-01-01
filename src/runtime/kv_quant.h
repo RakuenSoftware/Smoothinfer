@@ -90,15 +90,15 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
         out = KVDType::F16_INT8;
         return true;
     }
-    if (s == "k4-int4" || s == "k4_int4" || s == "K4_INT4" || s == "K4-INT4" || s == "kpc4") {
+    if (s == "sk4" || s == "SK4" || s == "k4-int4" || s == "k4_int4" || s == "K4_INT4" || s == "K4-INT4" || s == "kpc4") {
         out = KVDType::K4_INT4;
         return true;
     }
-    if (s == "k5-int5" || s == "k5_int5" || s == "K5_INT5" || s == "K5-INT5" || s == "kpc5") {
+    if (s == "sk5" || s == "SK5" || s == "k5-int5" || s == "k5_int5" || s == "K5_INT5" || s == "K5-INT5" || s == "kpc5") {
         out = KVDType::K5_INT5;
         return true;
     }
-    if (s == "k6-int6" || s == "k6_int6" || s == "K6_INT6" || s == "K6-INT6" || s == "kpc6") {
+    if (s == "sk6" || s == "SK6" || s == "k6-int6" || s == "k6_int6" || s == "K6_INT6" || s == "K6-INT6" || s == "kpc6") {
         out = KVDType::K6_INT6;
         return true;
     }

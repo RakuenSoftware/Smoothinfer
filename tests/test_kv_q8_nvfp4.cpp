@@ -1194,9 +1194,9 @@ int main() {
     {
         struct KpcCase { si::KVDType dt; const char* name; uint32_t expected_b_hd; float attn_tol; };
         const KpcCase cases[] = {
-            {si::KVDType::K6_INT6, "k6-int6", 216u, 0.008f},
-            {si::KVDType::K5_INT5, "k5-int5", 184u, 0.008f},
-            {si::KVDType::K4_INT4, "k4-int4", 152u, 0.008f},
+            {si::KVDType::K6_INT6, "sk6", 216u, 0.008f},
+            {si::KVDType::K5_INT5, "sk5", 184u, 0.008f},
+            {si::KVDType::K4_INT4, "sk4", 152u, 0.008f},
         };
         for (const auto& tc : cases) {
             si::KVDType parsed{};
@@ -1337,7 +1337,7 @@ int main() {
                 }
             }
         }
-        std::printf("  [M10] KPC Paged-32 K + RHT-32 V (k4/k5/k6: 152/184/216 B/hd) multi-backend parity PASS\n");
+        std::printf("  [M10] KPC Paged-32 K + RHT-32 V (sk4/sk5/sk6: 152/184/216 B/hd) multi-backend parity PASS\n");
     }
 
     if (g_fail == 0) {

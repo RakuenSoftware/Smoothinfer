@@ -1134,7 +1134,7 @@ struct ModelLoader {
             ? (static_cast<double>(lplan.n_qs8) * 272.0 + static_cast<double>(lplan.n_qs6) * 216.0 +
                static_cast<double>(lplan.n_qs5) * 184.0 + static_cast<double>(lplan.n_qs4) * 152.0) / static_cast<double>(n_act)
             : 216.0;
-        SI_LOG_INFO("qs_auto: sensitivity-driven per-layer plan [qs8=%u, k6=%u, k5=%u, k4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB, qs8=%.1f, k6=%.1f, k4=%.1f, kv_budget=%.1f MiB, w_sampled=%u/%u, swa=%d, hybrid=%d, capped=%d, mode=%s)",
+        SI_LOG_INFO("qs_auto: sensitivity-driven per-layer plan [qs8=%u, sk6=%u, sk5=%u, sk4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB, qs8=%.1f, sk6=%.1f, sk4=%.1f, kv_budget=%.1f MiB, w_sampled=%u/%u, swa=%d, hybrid=%d, capped=%d, mode=%s)",
                     lplan.n_qs8, lplan.n_qs6, lplan.n_qs5, lplan.n_qs4, kv_dtype_name(lplan.representative), avg_b_hd,
                     static_cast<double>(lplan.total_bytes) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b8) / (1024.0 * 1024.0),

@@ -189,9 +189,9 @@ enum class KVDType : uint32_t {
     Q8_INT6        = 18, // Canonical qs6:  Q8_0 K (136B) + TightAff lo4+hi2 INT6 V (116B, beats I8 KLD) = 252 B/hd
     Q8_INT8        = 19, // Canonical qs8:  Q8_0 K (136B) + Planar block-32 Q8_0 INT8 V (136B) = 272 B/hd
     F16_INT8       = 20, // Canonical qs16: F16  K (256B) + Planar block-32 Q8_0 INT8 V (136B) = 392 B/hd
-    K4_INT4        = 21, // Paged-32 per-channel INT4 K (80B/hd)  + RHT-32 sym block-32 INT4 V (72B/hd)  = 152 B/hd
-    K5_INT5        = 22, // Paged-32 per-channel INT5 K (96B/hd)  + RHT-32 sym block-32 INT5 V (88B/hd)  = 184 B/hd
-    K6_INT6        = 23, // Paged-32 per-channel INT6 K (112B/hd) + RHT-32 sym block-32 INT6 V (104B/hd) = 216 B/hd
+    K4_INT4        = 21, // Canonical sk4: Paged-32 per-channel INT4 K (80B/hd)  + RHT-32 sym block-32 INT4 V (72B/hd)  = 152 B/hd
+    K5_INT5        = 22, // Canonical sk5: Paged-32 per-channel INT5 K (96B/hd)  + RHT-32 sym block-32 INT5 V (88B/hd)  = 184 B/hd
+    K6_INT6        = 23, // Canonical sk6: Paged-32 per-channel INT6 K (112B/hd) + RHT-32 sym block-32 INT6 V (104B/hd) = 216 B/hd
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -217,9 +217,9 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::Q8_INT6:        return "q8-int6";
         case KVDType::Q8_INT8:        return "q8-int8";
         case KVDType::F16_INT8:       return "f16-int8";
-        case KVDType::K4_INT4:        return "k4-int4";
-        case KVDType::K5_INT5:        return "k5-int5";
-        case KVDType::K6_INT6:        return "k6-int6";
+        case KVDType::K4_INT4:        return "sk4";
+        case KVDType::K5_INT5:        return "sk5";
+        case KVDType::K6_INT6:        return "sk6";
     }
     return "unknown";
 }

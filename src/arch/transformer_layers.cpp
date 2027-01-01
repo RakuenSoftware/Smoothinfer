@@ -1605,7 +1605,7 @@ struct StandardAttnRunner {
                         }
                         const uint32_t tot_a = c8 + c6 + c5 + c4;
                         const double avg_b = (tot_a > 0u) ? (c8 * 272.0 + c6 * 216.0 + c5 * 184.0 + c4 * 152.0) / static_cast<double>(tot_a) : 216.0;
-                        SI_LOG_INFO("qs_auto_live: adapted %u layer(s) -> final [qs8=%u, k6=%u, k5=%u, k4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB)",
+                        SI_LOG_INFO("qs_auto_live: adapted %u layer(s) -> final [qs8=%u, sk6=%u, sk5=%u, sk4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB)",
                                     self.qs_auto_live_adapted_count_, c8, c6, c5, c4,
                                     kv_dtype_name(self.kv_cache_.kv_dtype()), avg_b,
                                     static_cast<double>(self.kv_cache_.total_kv_bytes()) / (1024.0 * 1024.0));

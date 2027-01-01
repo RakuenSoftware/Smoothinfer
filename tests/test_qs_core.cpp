@@ -55,6 +55,9 @@ void test_tier_parsing_and_policy() {
     CHECK(parse_qs_tier("qs6", t) && t == QsTier::QS6, "parse qs6");
     CHECK(parse_qs_tier("qs8", t) && t == QsTier::QS8, "parse qs8");
     CHECK(parse_qs_tier("qs16", t) && t == QsTier::QS16, "parse qs16");
+    CHECK(parse_qs_tier("sk4", t) && t == QsTier::SK4, "parse sk4");
+    CHECK(parse_qs_tier("sk5", t) && t == QsTier::SK5, "parse sk5");
+    CHECK(parse_qs_tier("sk6", t) && t == QsTier::SK6, "parse sk6");
     CHECK(parse_qs_tier("auto", t) && t == QsTier::Auto, "parse auto");
     CHECK(parse_qs_tier("QS-AUTO", t) && t == QsTier::Auto, "parse QS-AUTO");
     CHECK(parse_qs_tier("qs_auto", t) && t == QsTier::Auto, "parse qs_auto");
@@ -94,8 +97,8 @@ void test_tier_parsing_and_policy() {
           "qs8 defaults (q8-int8 + L3)");
     CHECK(p_qs16.kv_dtype == KVDType::F16_INT8 && p_qs16.act_levels == QsActLevels::L3,
           "qs16 defaults (f16-int8 + L3)");
-    CHECK(p_auto.kv_dtype == KVDType::Q8_INT6 && p_auto.act_levels == QsActLevels::Auto,
-          "auto defaults (q8-int6 + Auto)");
+    CHECK(p_auto.kv_dtype == KVDType::K6_INT6 && p_auto.act_levels == QsActLevels::Auto,
+          "auto defaults (sk6 + Auto)");
     CHECK(p_ovr.kv_dtype == KVDType::F16_INT8 && p_ovr.act_levels == QsActLevels::Auto && p_ovr.kv_explicit,
           "explicit kv override precedence");
 
@@ -243,18 +246,18 @@ void test_tier_parsing_and_policy() {
             }
             const auto plan_ample = qs_plan_auto_layer_kv_dtypes(dense32, 4096u * MiB, 4096u);
             CHECK(plan_ample.n_qs8 > 0u && plan_ample.n_qs6 > 0u && plan_ample.n_qs5 == 0u && plan_ample.n_qs4 == 0u,
-                  "per-layer QS-Auto allocates across {qs8, k6-int6} under ample VRAM");
+                  "per-layer QS-Auto allocates across {qs8, sk6} under ample VRAM");
             CHECK(plan_ample.layer_dtypes[0] == KVDType::Q8_INT8 && plan_ample.layer_dtypes[31] == KVDType::Q8_INT8,
                   "boundary sink/readout layers get qs8");
             CHECK(plan_ample.layer_dtypes[14] == KVDType::Q8_INT8,
                   "high-outlier/high-gain interior layer gets promoted to qs8 purely from weight sensitivity");
             CHECK(plan_ample.layer_dtypes[24] == KVDType::K6_INT6,
-                  "smooth low-sensitivity deep layer uses k6-int6 under ample VRAM");
+                  "smooth low-sensitivity deep layer uses sk6 under ample VRAM");
             CHECK(plan_ample.layer_dtypes[29] == KVDType::Q8_INT8 && plan_ample.layer_dtypes[30] == KVDType::Q8_INT8,
                   "readout-zone layers (frac >= 0.90) stay protected at qs8 under ample VRAM");
             const auto plan_mod = qs_plan_auto_layer_kv_dtypes(dense32, 102u * MiB, 4096u);
             CHECK(plan_mod.budget_capped && plan_mod.total_bytes <= 102u * MiB && plan_mod.n_qs5 > 0u && plan_mod.n_qs4 == 0u,
-                  "moderate budget cap water-fills lowest-sensitivity layers into k5-int5 without touching k4-int4");
+                  "moderate budget cap water-fills lowest-sensitivity layers into sk5 without touching sk4");
             const auto plan_tight = qs_plan_auto_layer_kv_dtypes(dense32, 86u * MiB, 4096u);
             CHECK(plan_tight.budget_capped && plan_tight.total_bytes <= 86u * MiB && plan_tight.n_qs4 > 0u,
                   "per-layer QS-Auto steps down qs8->k6->k5->k4 under tight memory budget cap");
@@ -280,14 +283,14 @@ void test_tier_parsing_and_policy() {
             const auto plan_swa = qs_plan_auto_layer_kv_dtypes(swa16, 4096u * MiB, 16384u);
             CHECK(plan_swa.layer_dtypes[7] == KVDType::Q8_INT8 && plan_swa.layer_dtypes[11] == KVDType::Q8_INT8,
                   "SWA global layers receive qs8");
-            CHECK(plan_swa.n_qs6 > 0u && plan_swa.n_qs5 == 0u, "SWA local smooth layers use k6-int6 under ample budget");
+            CHECK(plan_swa.n_qs6 > 0u && plan_swa.n_qs5 == 0u, "SWA local smooth layers use sk6 under ample budget");
 
             CHECK(plan_ample.layer_dtypes[30] == KVDType::K6_INT6 || plan_ample.layer_dtypes[30] == KVDType::Q8_INT8,
                   "penultimate readout layer avoids deep-layer penalty");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::K4_INT4, KVDType::K4_INT4, 0.090f, 0.130f, 0.72f, true, false) == KVDType::K6_INT6,
-                  "live V spike promotes k4-int4 -> k6-int6 on KPC ladder");
+                  "live V spike promotes sk4 -> sk6 on KPC ladder");
             CHECK(qs_adapt_layer_kv_dtype_from_live_v(KVDType::Q8_INT8, KVDType::K4_INT4, 0.050f, 0.062f, 0.26f, true, true) == KVDType::K6_INT6,
-                  "live V smooth unprotected qs8 demotes to k6-int6 when min_dt is KPC");
+                  "live V smooth unprotected qs8 demotes to sk6 when min_dt is KPC");
             CHECK(qs_layer_can_adapt_live(KVDType::Q8_INT8, KVDType::Q8_INT8, true, true, true) == false,
                   "locked qs8 anchor skips GPU live-probe sync completely");
             CHECK(qs_layer_can_adapt_live(KVDType::Q8_INT4, KVDType::Q8_INT4, false, false, false) == false,
@@ -523,7 +526,7 @@ void test_live_devices_and_nvfp4_gemm_switching() {
         }
     }
 
-    const QsTier tiers[] = {QsTier::QS4, QsTier::QS5, QsTier::QS6, QsTier::QS8, QsTier::QS16, QsTier::Auto};
+    const QsTier tiers[] = {QsTier::SK4, QsTier::SK5, QsTier::SK6, QsTier::QS4, QsTier::QS5, QsTier::QS6, QsTier::QS8, QsTier::QS16, QsTier::Auto};
 
     for (Device* dev : devs) {
         if (!dev) continue;

@@ -32,7 +32,10 @@ enum class QsTier : uint8_t {
     QS5  = 6, // Compact 8b/5b tier:      Q8_INT5 KV (236 B/hd, -10.6% vs I8) + adaptive L2/L3 activations
     QS6  = 7, // Balanced 8b/6b tier:     Q8_INT6 KV (252 B/hd, -4.5% vs I8, beats I8 KLD) + adaptive L2/L3
     QS8  = 8, // Full-fidelity 8b/8b:     Q8_INT8 KV (272 B/hd, planar Q8_0 K/V) + L3 activations
-    QS16 = 9, // Reference 16b/8b tier:   F16_INT8 KV (392 B/hd, FP16 K + planar Q8_0 V) + L3 activations
+    QS16 = 9,  // Reference 16b/8b tier:   F16_INT8 KV (392 B/hd, FP16 K + planar Q8_0 V) + L3 activations
+    SK4  = 10, // Ultra-compact 4b/4b:     sk4 (K4_INT4, 152 B/hd, -44.1% vs qs8) + L2 activations
+    SK5  = 11, // Compact 5b/5b tier:      sk5 (K5_INT5, 184 B/hd, -32.4% vs qs8) + adaptive L2/L3
+    SK6  = 12, // Balanced 6b/6b tier:     sk6 (K6_INT6, 216 B/hd, -20.6% vs qs8) + adaptive L2/L3
 };
 
 enum class QsGemmRole : uint8_t {
@@ -135,6 +138,9 @@ inline constexpr const char* qs_tier_name(QsTier t) noexcept {
         case QsTier::QS6:  return "qs6";
         case QsTier::QS8:  return "qs8";
         case QsTier::QS16: return "qs16";
+        case QsTier::SK4:  return "sk4";
+        case QsTier::SK5:  return "sk5";
+        case QsTier::SK6:  return "sk6";
     }
     return "unknown";
 }
@@ -173,9 +179,9 @@ inline constexpr const char* qs_kv_codec_name(QsKvCodec c) noexcept {
         case QsKvCodec::TightAffInt5:    return "int5-tightaff";
         case QsKvCodec::TightAffInt6:    return "int6-tightaff";
         case QsKvCodec::BlockQ8Int8:     return "int8-blk32";
-        case QsKvCodec::PagedKpcInt4:    return "kpc4-rht32";
-        case QsKvCodec::PagedKpcInt5:    return "kpc5-rht32";
-        case QsKvCodec::PagedKpcInt6:    return "kpc6-rht32";
+        case QsKvCodec::PagedKpcInt4:    return "sk4-rht32";
+        case QsKvCodec::PagedKpcInt5:    return "sk5-rht32";
+        case QsKvCodec::PagedKpcInt6:    return "sk6-rht32";
     }
     return "unknown";
 }
@@ -216,6 +222,9 @@ inline bool parse_qs_tier(std::string_view s, QsTier& out) noexcept {
     if (eq_ci(s, "qs6") || eq_ci(s, "6"))    { out = QsTier::QS6; return true; }
     if (eq_ci(s, "qs8") || eq_ci(s, "8"))    { out = QsTier::QS8; return true; }
     if (eq_ci(s, "qs16") || eq_ci(s, "16"))  { out = QsTier::QS16; return true; }
+    if (eq_ci(s, "sk4"))                     { out = QsTier::SK4;  return true; }
+    if (eq_ci(s, "sk5"))                     { out = QsTier::SK5;  return true; }
+    if (eq_ci(s, "sk6"))                     { out = QsTier::SK6;  return true; }
     if (eq_ci(s, "auto") || eq_ci(s, "qs-auto") || eq_ci(s, "qs_auto")) {
         out = QsTier::Auto;
         return true;
@@ -234,7 +243,10 @@ inline constexpr KVDType qs_tier_default_kv_dtype(QsTier tier) noexcept {
         case QsTier::QS6:  return KVDType::Q8_INT6;
         case QsTier::QS8:  return KVDType::Q8_INT8;
         case QsTier::QS16: return KVDType::F16_INT8;
-        case QsTier::Auto: return KVDType::Q8_INT6;
+        case QsTier::SK4:  return KVDType::K4_INT4;
+        case QsTier::SK5:  return KVDType::K5_INT5;
+        case QsTier::SK6:  return KVDType::K6_INT6;
+        case QsTier::Auto: return KVDType::K6_INT6;
     }
     return KVDType::F32;
 }
@@ -250,6 +262,9 @@ inline constexpr QsActLevels qs_tier_default_act_levels(QsTier tier) noexcept {
         case QsTier::QS6:  return QsActLevels::Auto;
         case QsTier::QS8:  return QsActLevels::L3;
         case QsTier::QS16: return QsActLevels::L3;
+        case QsTier::SK4:  return QsActLevels::L2;
+        case QsTier::SK5:  return QsActLevels::Auto;
+        case QsTier::SK6:  return QsActLevels::Auto;
         case QsTier::Auto: return QsActLevels::Auto;
     }
     return QsActLevels::Default;
@@ -767,8 +782,8 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
         out.layer_scores[i] = score;
 
         // 4-tier convex rate-distortion assignment on the KPC paged-32 ladder:
-        //   qs8 (Q8_INT8, 272 B/hd) -> k6-int6 (K6_INT6, 216 B/hd, -20.6%) ->
-        //   k5-int5 (K5_INT5, 184 B/hd, -32.4%) -> k4-int4 (K4_INT4, 152 B/hd, -44.1%).
+        //   qs8 (Q8_INT8, 272 B/hd) -> sk6 (K6_INT6, 216 B/hd, -20.6%) ->
+        //   sk5 (K5_INT5, 184 B/hd, -32.4%) -> sk4 (K4_INT4, 152 B/hd, -44.1%).
         // Under unconstrained memory, allocate across {Q8_INT8, K6_INT6} (~30-40% critical/early/global/readout
         // layers on Q8_INT8, ~60-70% interior/SWA layers on K6_INT6 -> ~233 B/hd, -14% vs qs8 & -54% vs fp16)
         // delivering major real B/hd savings while matching or beating qs6 in KLD.
