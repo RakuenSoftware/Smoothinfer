@@ -53,21 +53,27 @@ uint q4_q0, q4_q1, q4_q2, q4_q3, q4_q4, q4_q5, q4_q6, q4_q7;
 float q6_d;
 uint q6_s0, q6_s1, q6_s2, q6_s3;
 
+// Prefetch Q4_K weights BEFORE wmma_step (0 extra VGPRs: q4_q0..7 & q4_h0..3 are dead at even u / u==0!)
+void prefetch_b_q4k(uint k0, uint n_g, bool n_ok, uint nb256) {
+    if (!n_ok || B_DTYPE != 5u) return;
+    uint blk = k0 >> 8u;
+    uint u   = (k0 >> 5u) & 7u;
+    uint bw  = (n_g * nb256 + blk) * 36u;
+    if (u == 0u) {
+        q4_h0 = B[bw + 0u]; q4_h1 = B[bw + 1u]; q4_h2 = B[bw + 2u]; q4_h3 = B[bw + 3u];
+    }
+    if ((u & 1u) == 0u) {
+        uint qw = bw + 4u + (u >> 1u) * 8u;
+        q4_q0 = B[qw + 0u]; q4_q1 = B[qw + 1u]; q4_q2 = B[qw + 2u]; q4_q3 = B[qw + 3u];
+        q4_q4 = B[qw + 4u]; q4_q5 = B[qw + 5u]; q4_q6 = B[qw + 6u]; q4_q7 = B[qw + 7u];
+    }
+}
+
 void dequant_store_b(uint k0, uint n_g, bool n_ok, uint sb_dst, uint nb32, uint nb256) {
     if (!n_ok) {
         for (uint i = 0u; i < 16u; ++i) sB[sb_dst + i] = 0u;
     } else if (B_DTYPE == 5u) {
-        uint blk = k0 >> 8u;
-        uint u   = (k0 >> 5u) & 7u;
-        uint bw  = (n_g * nb256 + blk) * 36u;
-        if (u == 0u) {
-            q4_h0 = B[bw + 0u]; q4_h1 = B[bw + 1u]; q4_h2 = B[bw + 2u]; q4_h3 = B[bw + 3u];
-        }
-        if ((u & 1u) == 0u) {
-            uint qw = bw + 4u + (u >> 1u) * 8u;
-            q4_q0 = B[qw + 0u]; q4_q1 = B[qw + 1u]; q4_q2 = B[qw + 2u]; q4_q3 = B[qw + 3u];
-            q4_q4 = B[qw + 4u]; q4_q5 = B[qw + 5u]; q4_q6 = B[qw + 6u]; q4_q7 = B[qw + 7u];
-        }
+        uint u = (k0 >> 5u) & 7u;
         vec2 dd = unpackHalf2x16(q4_h0);
         uint sc, mn;
         get_scale_min_k4_words(u, q4_h1, q4_h2, q4_h3, sc, mn);
@@ -233,6 +239,7 @@ void main() {
     } else {
         for (uint i = 0u; i < 8u; ++i) sA[sa_base + i] = 0u;
     }
+    prefetch_b_q4k(0u, n_g, n_ok, nb256);
     dequant_store_b(0u, n_g, n_ok, sb_base, nb32, nb256);
     barrier();
 
@@ -248,6 +255,7 @@ void main() {
             next_a0 = A16[a_idx];
             next_a1 = A16[a_idx + 1u];
         }
+        prefetch_b_q4k(k0, n_g, n_ok, nb256);
 
         wmma_step(rd * SA_BUF_STRIDE, rd * SB_BUF_STRIDE,
                   sa_m0_base, sa_m1_base, sb_n0_base, sb_n1_base, sb_n2_base, sb_n3_base,
