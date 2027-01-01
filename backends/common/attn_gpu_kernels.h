@@ -10251,12 +10251,19 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
             const uint32_t pb3 = fa2_pack_f2_to_h2(pr1[3][0] * kPScale, pr1[3][1] * kPScale);
             #pragma unroll
             for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                uint32_t b0, b1, b2, b3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint32_t d_ld_row = (d_tile_base + nt) * 8u + (lane & 7u);
+                const uint32_t v_ld_col = ((lane >> 3u) << 2u) ^ ((d_ld_row & 6u) << 1u);
+                fa2_ldmatrix_x4(b0, b1, b2, b3, &s_VT_f16[d_ld_row][v_ld_col]);
+#else
                 const uint32_t d_col = (d_tile_base + nt) * 8u + grp;
                 const uint32_t swz   = (d_col & 6u) << 1u;
-                const uint32_t b0 = s_VT_f16[d_col][tig ^ swz];
-                const uint32_t b1 = s_VT_f16[d_col][(4u + tig) ^ swz];
-                const uint32_t b2 = s_VT_f16[d_col][(8u + tig) ^ swz];
-                const uint32_t b3 = s_VT_f16[d_col][(12u + tig) ^ swz];
+                b0 = s_VT_f16[d_col][tig ^ swz];
+                b1 = s_VT_f16[d_col][(4u + tig) ^ swz];
+                b2 = s_VT_f16[d_col][(8u + tig) ^ swz];
+                b3 = s_VT_f16[d_col][(12u + tig) ^ swz];
+#endif
                 if constexpr (kTileF16Acc) {
                     uint32_t h01 = 0u, h23 = 0u;
                     fa2_mma_m16n8k16_f16(h01, h23, pa0, pa1, pa2, pa3, b0, b1);

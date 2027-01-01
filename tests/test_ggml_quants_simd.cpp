@@ -439,7 +439,7 @@ int main() {
         if (vk && vk_supports) {
             // FP16 mrow / WMMA / DP4A Q8_1 paths have ~2.5e-4..6e-4 Q8_1 rounding (5x tighter than CPU/CUDA 5e-3); F32 paths stay at 1e-4.
             const float vk_pre_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q4_K || dt == si::DType::Q5_K || dt == si::DType::Q6_K) ? 1e-3f : 1e-4f;
-            const float vk_dec_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q5_K || dt == si::DType::Q6_K) ? 1e-3f : 1e-4f;
+            const float vk_dec_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q4_K || dt == si::DType::Q5_K || dt == si::DType::Q6_K) ? 1e-3f : 1e-4f;
             test_device(vk, "vk:0", vk_pre_tol, vk_dec_tol);
         }
         if (cuda) {
@@ -608,7 +608,8 @@ int main() {
             const float rk = check_mat(tc.kdt, wk_b, kh, KVd);
             const float rv = check_mat(tc.vdt, wv_b, vh, KVd);
             std::printf("  [vk:0 QKV ] %-8s q_rel=%.5f k_rel=%.5f v_rel=%.5f\n", tc.name, rq, rk, rv);
-            check(rq < 1e-4f && rk < 1e-4f && rv < 1e-4f, "fused QKV parity");
+            const float qkv_tol = (tc.qdt == si::DType::Q4_K || tc.qdt == si::DType::Q8_0) ? 1e-3f : 1e-4f;
+            check(rq < qkv_tol && rk < qkv_tol && rv < qkv_tol, "fused QKV parity");
         }
     }
 

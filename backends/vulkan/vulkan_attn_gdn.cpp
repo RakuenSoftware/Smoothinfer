@@ -107,7 +107,10 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     const uint32_t max_kv0_v = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
     const uint32_t min_kv0_v = (p.sliding_window > 0u && max_kv0_v > p.sliding_window) ? (max_kv0_v - p.sliding_window) : 0u;
     const uint32_t max_kva_v = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
-    const bool dp4a_fused_reduce = is_fp_micro_v && has_splitk_gqa_dp4a_ && !can_wmma_v && hd_std_v && (max_kva_v > min_kv0_v);
+    const bool qs_slm_dt_v = (kv_dt_v == 15u || kv_dt_v == 17u || kv_dt_v == 18u || kv_dt_v == 19u || kv_dt_v == 20u);
+    const bool can_qs_slm_v = has_attn_prefill_qs_ && !can_wmma_v && p.seq_q >= 16u &&
+                              (p.head_dim == 64u || p.head_dim == 128u) && qs_slm_dt_v;
+    const bool dp4a_fused_reduce = is_fp_micro_v && has_splitk_gqa_dp4a_ && !can_wmma_v && !can_qs_slm_v && hd_std_v && (max_kva_v > min_kv0_v);
     const bool rht_fused_native  = dp4a_fused_reduce || can_wmma_v;
     struct RhtPush { uint32_t total_heads, head_dim, blk, fwd; };
     const Buffer* q_eff = &q;
@@ -143,6 +146,23 @@ Status VulkanDevice::op_attention_impl(const Buffer& q, const Buffer& k, const B
     const bool can_wmma_i8 = (p.seq_q >= 16u) && is_fp_micro &&
                              (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
                              has_attn_wmma_i8_[hi_fp][hp_fp];
+    const bool qs_slm_dt = (kv_dt == 15u || kv_dt == 17u || kv_dt == 18u || kv_dt == 19u || kv_dt == 20u);
+    if (has_attn_prefill_qs_ && !can_wmma_i8 && p.seq_q >= 16u &&
+        (p.head_dim == 64u || p.head_dim == 128u) && qs_slm_dt) {
+        const uint32_t hi = (p.head_dim == 64u) ? 0u : 1u;
+        const uint32_t mi = (kv_dt == 19u) ? 0u : ((kv_dt == 18u) ? 1u : ((kv_dt == 15u) ? 2u : ((kv_dt == 17u) ? 3u : 4u)));
+        struct PushQs {
+            uint32_t seq_q, seq_kv, n_heads, n_kv_heads, head_dim, pos_offset;
+            float scale;
+            uint32_t causal, sliding_window;
+            float logit_softcap;
+            uint32_t kv_dtype;
+        } qpc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
+              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
+        const uint32_t gx = (p.seq_q + attn_prefill_qs_br_ - 1u) / attn_prefill_qs_br_;
+        return dispatch_compute(pipe_attention_prefill_qs_[hi][mi], {&q, &k, &v, &out},
+                                &qpc, sizeof(qpc), gx, p.n_heads, 1, 1u << 3);
+    }
     if (is_fp_micro && has_splitk_gqa_dp4a_ && !can_wmma_i8 &&
         (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u)) {
         const uint32_t max_kv0 = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
