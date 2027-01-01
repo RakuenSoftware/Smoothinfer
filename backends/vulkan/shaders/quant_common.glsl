@@ -360,7 +360,7 @@ void fwht_shared(uint tid, uint n) {
 }
 
 uint kv_k_rht_block(uint kv_dt) {
-    return (kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
+    return (kv_dt == 15u || kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
 }
 uint kv_v_rht_block(uint kv_dt) {
     if (kv_dt == 15u || kv_dt == 16u || kv_dt == 17u || kv_dt == 18u) return 16u;

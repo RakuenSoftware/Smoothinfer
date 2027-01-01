@@ -378,6 +378,34 @@ __device__ __forceinline__ bool sm120_rht_sign_bit(uint32_t d) {
     return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u;
 }
 
+__device__ __forceinline__ void sm120_rht32_reg_fwd4(float q[4], uint32_t d0) {
+#if defined(__CUDACC__)
+    #pragma unroll
+    for (uint32_t e = 0u; e < 4u; ++e) {
+        if (sm120_rht_sign_bit(d0 + e)) q[e] = -q[e];
+    }
+    {
+        float a0 = q[0] + q[1], a1 = q[0] - q[1];
+        float a2 = q[2] + q[3], a3 = q[2] - q[3];
+        q[0] = a0 + a2; q[1] = a1 + a3; q[2] = a0 - a2; q[3] = a1 - a3;
+    }
+    #pragma unroll
+    for (uint32_t st = 4u; st < 32u; st <<= 1u) {
+        const int xm = static_cast<int>(st >> 2u);
+        const bool hi = (d0 & st) != 0u;
+        #pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, q[e], xm);
+            q[e] = hi ? (o - q[e]) : (q[e] + o);
+        }
+    }
+    #pragma unroll
+    for (uint32_t e = 0u; e < 4u; ++e) q[e] *= 0.17677669529663688f;
+#else
+    (void)q; (void)d0;
+#endif
+}
+
 template <uint32_t NTILES, uint32_t ROW_STRIDE = 4u, bool DO_R1 = (ROW_STRIDE == 4u)>
 __device__ __forceinline__ void sm120_rht16_mma_epilogue_inv(float o_acc[NTILES][ROW_STRIDE],
                                                              uint32_t d_tile_base, uint32_t tig) {
@@ -606,11 +634,16 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                 if constexpr (kWords >= 32u) {
                     float q_tmp[HD >> 5u];
                     #pragma unroll
-                    for (uint32_t s = 0u; s < (HD >> 5u); ++s) {
-                        const uint32_t d = (lane << 2u) + (s >> 2u) * 128u + (s & 3u);
-                        const float v = qp[d];
-                        q_tmp[s] = v;
-                        amax = fmaxf(amax, fabsf(v));
+                    for (uint32_t b = 0u; b < (kWords >> 5u); ++b) {
+                        const uint32_t d_base = (b * 32u + lane) << 2u;
+                        const float4 f4 = *reinterpret_cast<const float4*>(qp + d_base);
+                        q_tmp[b * 4u + 0u] = f4.x; q_tmp[b * 4u + 1u] = f4.y;
+                        q_tmp[b * 4u + 2u] = f4.z; q_tmp[b * 4u + 3u] = f4.w;
+                        if constexpr (E0M3_MODE == 3) {
+                            sm120_rht32_reg_fwd4(&q_tmp[b * 4u], d_base);
+                        }
+                        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(q_tmp[b * 4u + 0u]), fabsf(q_tmp[b * 4u + 1u])),
+                                                 fmaxf(fabsf(q_tmp[b * 4u + 2u]), fabsf(q_tmp[b * 4u + 3u]))));
                     }
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
@@ -643,6 +676,13 @@ sm120_prefill_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                     float4 f4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (lane < kWords) {
                         f4 = *reinterpret_cast<const float4*>(qp + (lane << 2u));
+                    }
+                    if constexpr (E0M3_MODE == 3) {
+                        float q4[4] = {f4.x, f4.y, f4.z, f4.w};
+                        sm120_rht32_reg_fwd4(q4, lane << 2u);
+                        f4 = make_float4(q4[0], q4[1], q4[2], q4[3]);
+                    }
+                    if (lane < kWords) {
                         amax = fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f4.z), fabsf(f4.w)));
                     }
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
@@ -2592,9 +2632,20 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
             if (rv) {
                 const float* qp = Q + (static_cast<std::size_t>(tq) * n_heads + h) * HD;
                 float amax = 0.0f;
-                for (uint32_t w = lane; w < kWords; w += 32u) {
-                    const float4 f4 = *reinterpret_cast<const float4*>(qp + (w << 2u));
-                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f4.z), fabsf(f4.w))));
+                constexpr uint32_t kQReps = (kWords + 31u) >> 5u;
+                float q_rot[kQReps][4];
+                #pragma unroll
+                for (uint32_t rep = 0u; rep < kQReps; ++rep) {
+                    const uint32_t w = rep * 32u + lane;
+                    float4 f4 = (w < kWords) ? *reinterpret_cast<const float4*>(qp + (w << 2u)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    q_rot[rep][0] = f4.x; q_rot[rep][1] = f4.y; q_rot[rep][2] = f4.z; q_rot[rep][3] = f4.w;
+                    if constexpr (E0M3_MODE == 3) {
+                        sm120_rht32_reg_fwd4(q_rot[rep], w << 2u);
+                    }
+                    if (w < kWords) {
+                        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(q_rot[rep][0]), fabsf(q_rot[rep][1])),
+                                                 fmaxf(fabsf(q_rot[rep][2]), fabsf(q_rot[rep][3]))));
+                    }
                 }
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
@@ -2604,9 +2655,11 @@ sm120_decode_body(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                 const float q_sc = amax * (1.0f / 127.0f);
                 const float inv  = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
                 if (lane == 0u) s_qsc[r] = q_sc;
-                for (uint32_t w = lane; w < kWords; w += 32u) {
-                    const float4 f4 = *reinterpret_cast<const float4*>(qp + (w << 2u));
-                    const float s0 = f4.x * inv, s1 = f4.y * inv, s2 = f4.z * inv, s3 = f4.w * inv;
+                #pragma unroll
+                for (uint32_t rep = 0u; rep < kQReps; ++rep) {
+                    const uint32_t w = rep * 32u + lane;
+                    if (w >= kWords) continue;
+                    const float s0 = q_rot[rep][0] * inv, s1 = q_rot[rep][1] * inv, s2 = q_rot[rep][2] * inv, s3 = q_rot[rep][3] * inv;
                     const int q0i = max(-127, min(127, __float2int_rn(s0)));
                     const int q1i = max(-127, min(127, __float2int_rn(s1)));
                     const int q2i = max(-127, min(127, __float2int_rn(s2)));

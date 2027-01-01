@@ -1478,7 +1478,8 @@ static inline void attention_accum_v_int4_1p_avx512(float* __restrict o_vec,
     const __m128i lut_e0m3 = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 0, -1, -2, -3, -4, -5, -6, -7);
     const __m128i m_lo     = _mm_set1_epi8(0x0F);
     __m512 o_acc[32];
-    for (uint32_t b = 0u; b < n16; ++b) o_acc[b] = _mm512_setzero_ps();
+    float z_acc[32];
+    for (uint32_t b = 0u; b < n16; ++b) { o_acc[b] = _mm512_setzero_ps(); z_acc[b] = 0.0f; }
 
     const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
     const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
@@ -1487,6 +1488,7 @@ static inline void attention_accum_v_int4_1p_avx512(float* __restrict o_vec,
         std::memcpy(&g, vp, sizeof(float));
         const float w_tok = scores[tk] * inv * g;
         if (w_tok <= 0.0f) continue;
+        const float w_z7 = w_tok * 7.0f;
         const uint8_t* s0_p = vp + 4u;
         const uint8_t* zc_p = s0_p + sc_b16;
         const uint8_t* p0_p = zc_p + sc_b16;
@@ -1495,12 +1497,13 @@ static inline void attention_accum_v_int4_1p_avx512(float* __restrict o_vec,
             const __m128i nb0 = _mm_unpacklo_epi8(_mm_and_si128(r0, m_lo), _mm_and_si128(_mm_srli_epi16(r0, 4), m_lo));
             const __m512i i0  = _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut_e0m3, nb0));
             const float e0    = w_tok * cpu_kv_fp8_e4m3_pos_to_f32(s0_p[b]);
-            const float z0    = w_tok * 7.0f * cpu_kv_fp8_e4m3_signed_to_f32(zc_p[b]);
-            o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(e0),
-                                       _mm512_add_ps(o_acc[b], _mm512_set1_ps(z0)));
+            z_acc[b]         += w_z7 * cpu_kv_fp8_e4m3_signed_to_f32(zc_p[b]);
+            o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(e0), o_acc[b]);
         }
     }
-    for (uint32_t b = 0u; b < n16; ++b) _mm512_storeu_ps(o_vec + b * 16u, o_acc[b]);
+    for (uint32_t b = 0u; b < n16; ++b) {
+        _mm512_storeu_ps(o_vec + b * 16u, _mm512_add_ps(o_acc[b], _mm512_set1_ps(z_acc[b])));
+    }
 }
 
 template <int BITS>
@@ -1523,7 +1526,8 @@ static inline void attention_accum_v_int56_avx512(float* __restrict o_vec,
     const __m512i v_m1    = _mm512_set1_epi32(1);
     const __m512i v_m3    = _mm512_set1_epi32(3);
     __m512 o_acc[32];
-    for (uint32_t b = 0u; b < n16; ++b) o_acc[b] = _mm512_setzero_ps();
+    float z_acc[32];
+    for (uint32_t b = 0u; b < n16; ++b) { o_acc[b] = _mm512_setzero_ps(); z_acc[b] = 0.0f; }
 
     const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
     const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
@@ -1541,6 +1545,7 @@ static inline void attention_accum_v_int56_avx512(float* __restrict o_vec,
         for (uint32_t b = 0u; b < n16; ++b) {
             const float sc = gs_step * static_cast<float>(su_p[b]);
             const float z_eff = gz_step * static_cast<float>(zi_p[b]) + 0.5f * sc;
+            z_acc[b] += w_tok * z_eff;
             const __m128i r0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(lo_p + b * 8u));
             const __m128i nb = _mm_unpacklo_epi8(_mm_and_si128(r0, m_lo), _mm_and_si128(_mm_srli_epi16(r0, 4), m_lo));
             const __m512i lo32 = _mm512_cvtepu8_epi32(nb);
@@ -1555,11 +1560,12 @@ static inline void attention_accum_v_int56_avx512(float* __restrict o_vec,
                 hi32 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int32_t>(h32)), v_sh6), v_m3);
             }
             const __m512i qi = _mm512_sub_epi32(_mm512_or_si512(lo32, _mm512_slli_epi32(hi32, 4)), v_half);
-            o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(qi), _mm512_set1_ps(w_tok * sc),
-                                       _mm512_add_ps(o_acc[b], _mm512_set1_ps(w_tok * z_eff)));
+            o_acc[b] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(qi), _mm512_set1_ps(w_tok * sc), o_acc[b]);
         }
     }
-    for (uint32_t b = 0u; b < n16; ++b) _mm512_storeu_ps(o_vec + b * 16u, o_acc[b]);
+    for (uint32_t b = 0u; b < n16; ++b) {
+        _mm512_storeu_ps(o_vec + b * 16u, _mm512_add_ps(o_acc[b], _mm512_set1_ps(z_acc[b])));
+    }
 }
 
 __attribute__((target("avx512f,avx512bw,avx512vl,fma")))

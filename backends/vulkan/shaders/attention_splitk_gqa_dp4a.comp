@@ -376,7 +376,7 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     }
 }
 
-const bool DO_K_RHT = (KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
+const bool DO_K_RHT = (KV_DT == 15u || KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
 const uint kRhtSigns[16] = uint[16](
     0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
     0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,

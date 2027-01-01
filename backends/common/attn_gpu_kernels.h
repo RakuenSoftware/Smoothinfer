@@ -45,7 +45,7 @@ __device__ __forceinline__ void kv_fwht_shared(float* s_vec, uint32_t tid, uint3
 }
 
 __host__ __device__ __forceinline__ constexpr uint32_t kv_k_rht_block_dev(uint32_t kv_dt) {
-    return (kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
+    return (kv_dt == 15u || kv_dt == 17u || kv_dt == 18u || kv_dt == 19u) ? 32u : 0u;
 }
 
 __host__ __device__ __forceinline__ constexpr uint32_t kv_v_rht_block_dev(uint32_t kv_dt) {
@@ -8589,7 +8589,6 @@ constexpr std::size_t fa2_i8_tc_dyn_smem() noexcept {
     constexpr uint32_t kBr       = (HD == 512u) ? 32u : 128u;
     constexpr bool     kUseF16Pv = (KV_DT >= 15u && KV_DT <= 20u);
     constexpr bool     kIsF16K   = (KV_DT == 12u || KV_DT == 14u || KV_DT == 16u || KV_DT == 20u);
-    constexpr bool     kUsePer32Q = (!HI_PREC_Q && kUseF16Pv && !kIsF16K);
     constexpr uint32_t kLdmB     = kUseF16Pv ? HD : (HD + 16u);
     constexpr uint32_t kQPlanes  = HI_PREC_Q ? 2u : 1u;
     constexpr bool     kAliasSvt = kUseF16Pv && (kIsF16K || HD >= 256u);
@@ -8762,31 +8761,35 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
             const uint32_t col1 = col0 + 1u;
             if constexpr (kIsQ8Blk32V) {
                 for (uint32_t w = lane; w < kWords; w += 32u) {
-                    const uint32_t b32 = w >> 3u;
+                    const uint32_t b32  = w >> 3u;
                     const uint32_t sw_i = b32 >> 1u;
                     const uint32_t sh_s = (b32 & 1u) * 16u;
-                    float sc[4];
-                    uint32_t vw[4];
-                    #pragma unroll
-                    for (uint32_t t = 0u; t < 4u; ++t) {
-                        if (vv_f[t]) {
-                            const uint32_t sw = __ldg(V + vb_f[t] + sw_i);
-                            sc[t] = kv_f16_to_f32(static_cast<uint16_t>((sw >> sh_s) & 0xFFFFu));
-                            vw[t] = __ldg(V + vb_f[t] + kKScW9 + w);
-                        } else {
-                            sc[t] = 0.0f; vw[t] = 0u;
-                        }
-                    }
+                    const uint32_t s0 = vv_f[0] ? ((__ldg(V + vb_f[0] + sw_i) >> sh_s) & 0xFFFFu) : 0u;
+                    const uint32_t s1 = vv_f[1] ? ((__ldg(V + vb_f[1] + sw_i) >> sh_s) & 0xFFFFu) : 0u;
+                    const uint32_t s2 = vv_f[2] ? ((__ldg(V + vb_f[2] + sw_i) >> sh_s) & 0xFFFFu) : 0u;
+                    const uint32_t s3 = vv_f[3] ? ((__ldg(V + vb_f[3] + sw_i) >> sh_s) & 0xFFFFu) : 0u;
+                    const uint32_t sc01_u = s0 | (s1 << 16u);
+                    const uint32_t sc23_u = s2 | (s3 << 16u);
+                    const half2 sc01 = *reinterpret_cast<const half2*>(&sc01_u);
+                    const half2 sc23 = *reinterpret_cast<const half2*>(&sc23_u);
+                    const uint32_t vw0 = vv_f[0] ? __ldg(V + vb_f[0] + kKScW9 + w) : 0u;
+                    const uint32_t vw1 = vv_f[1] ? __ldg(V + vb_f[1] + kKScW9 + w) : 0u;
+                    const uint32_t vw2 = vv_f[2] ? __ldg(V + vb_f[2] + kKScW9 + w) : 0u;
+                    const uint32_t vw3 = vv_f[3] ? __ldg(V + vb_f[3] + kKScW9 + w) : 0u;
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         const uint32_t d_row = (w << 2u) + j;
                         const uint32_t swz   = (d_row & 6u) << 1u;
-                        const float f0 = static_cast<float>(static_cast<int8_t>((vw[0] >> (j * 8u)) & 0xFFu)) * sc[0];
-                        const float f1 = static_cast<float>(static_cast<int8_t>((vw[1] >> (j * 8u)) & 0xFFu)) * sc[1];
-                        const float f2 = static_cast<float>(static_cast<int8_t>((vw[2] >> (j * 8u)) & 0xFFu)) * sc[2];
-                        const float f3 = static_cast<float>(static_cast<int8_t>((vw[3] >> (j * 8u)) & 0xFFu)) * sc[3];
-                        s_VT_f16[d_row][col0 ^ swz] = fa2_pack_f2_to_h2(f0, f1);
-                        s_VT_f16[d_row][col1 ^ swz] = fa2_pack_f2_to_h2(f2, f3);
+                        const half2 q01 = __halves2half2(
+                            __int2half_rn(static_cast<int>(static_cast<int8_t>((vw0 >> (j * 8u)) & 0xFFu))),
+                            __int2half_rn(static_cast<int>(static_cast<int8_t>((vw1 >> (j * 8u)) & 0xFFu))));
+                        const half2 q23 = __halves2half2(
+                            __int2half_rn(static_cast<int>(static_cast<int8_t>((vw2 >> (j * 8u)) & 0xFFu))),
+                            __int2half_rn(static_cast<int>(static_cast<int8_t>((vw3 >> (j * 8u)) & 0xFFu))));
+                        const half2 h01 = __hmul2(q01, sc01);
+                        const half2 h23 = __hmul2(q23, sc23);
+                        s_VT_f16[d_row][col0 ^ swz] = *reinterpret_cast<const uint32_t*>(&h01);
+                        s_VT_f16[d_row][col1 ^ swz] = *reinterpret_cast<const uint32_t*>(&h23);
                     }
                 }
             } else if constexpr (kIsInt56) {
@@ -8855,7 +8858,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                     const uint32_t dw  = w >> 1u;
                     const uint32_t sh  = (w & 1u) * 16u;
                     float sc[4], ze[4];
-                    uint32_t vw[4];
+                    uint32_t nib[4];
                     #pragma unroll
                     for (uint32_t t = 0u; t < 4u; ++t) {
                         if (vv_f[t]) {
@@ -8863,19 +8866,19 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                             const uint32_t zw = __ldg(V + vb_f[t] + 1u + kScW + b_w);
                             sc[t] = gv[t] * kv_fp8_e4m3_pos_to_f32((sw >> b_s) & 0xFFu);
                             ze[t] = gv[t] * 7.0f * kv_fp8_e4m3_signed_to_f32((zw >> b_s) & 0xFFu);
-                            vw[t] = kv_int4_sm4_to_i8x4(__ldg(V + vb_f[t] + p0_off + dw) >> sh);
+                            nib[t] = __ldg(V + vb_f[t] + p0_off + dw) >> sh;
                         } else {
-                            sc[t] = 0.0f; ze[t] = 0.0f; vw[t] = 0u;
+                            sc[t] = 0.0f; ze[t] = 0.0f; nib[t] = 0u;
                         }
                     }
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         const uint32_t d_row = (w << 2u) + j;
                         const uint32_t swz   = (d_row & 6u) << 1u;
-                        const float f0 = fmaf(static_cast<float>(static_cast<int8_t>((vw[0] >> (j * 8u)) & 0xFFu)), sc[0], ze[0]);
-                        const float f1 = fmaf(static_cast<float>(static_cast<int8_t>((vw[1] >> (j * 8u)) & 0xFFu)), sc[1], ze[1]);
-                        const float f2 = fmaf(static_cast<float>(static_cast<int8_t>((vw[2] >> (j * 8u)) & 0xFFu)), sc[2], ze[2]);
-                        const float f3 = fmaf(static_cast<float>(static_cast<int8_t>((vw[3] >> (j * 8u)) & 0xFFu)), sc[3], ze[3]);
+                        const float f0 = fmaf(static_cast<float>(kv_int4_sm_to_i32(nib[0] >> (j * 4u))), sc[0], ze[0]);
+                        const float f1 = fmaf(static_cast<float>(kv_int4_sm_to_i32(nib[1] >> (j * 4u))), sc[1], ze[1]);
+                        const float f2 = fmaf(static_cast<float>(kv_int4_sm_to_i32(nib[2] >> (j * 4u))), sc[2], ze[2]);
+                        const float f3 = fmaf(static_cast<float>(kv_int4_sm_to_i32(nib[3] >> (j * 4u))), sc[3], ze[3]);
                         s_VT_f16[d_row][col0 ^ swz] = fa2_pack_f2_to_h2(f0, f1);
                         s_VT_f16[d_row][col1 ^ swz] = fa2_pack_f2_to_h2(f2, f3);
                     }
@@ -8883,6 +8886,10 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
             }
         }
     };
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    const bool use_softcap = (logit_softcap > 0.0f);
+    const float scale_eff = use_softcap ? scale : (scale * kLog2E);
 
     // 1. Load & quantize Q[kBr][HD] -> s_Q (+ optional X08 15-bit residual s_Q_lo or per-32 block scales)!
     for (uint32_t r = warp; r < kBr; r += 8u) {
@@ -8908,7 +8915,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                         am32 = fmaxf(am32, __shfl_xor_sync(0xFFFFFFFFu, am32, 1));
                         const float q_sc = am32 * (1.0f / 127.0f);
                         const float inv  = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
-                        if ((lane & 7u) == 0u) s_qsc[r][(b << 2u) + (lane >> 3u)] = q_sc;
+                        if ((lane & 7u) == 0u) s_qsc[r][(b << 2u) + (lane >> 3u)] = q_sc * scale_eff;
                         uint32_t pk = 0u;
                         #pragma unroll
                         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -8930,7 +8937,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                     const float q_sc = am32 * (1.0f / 127.0f);
                     const float inv  = (q_sc > 0.0f) ? (1.0f / q_sc) : 0.0f;
                     if (lane < kWords) {
-                        if ((lane & 7u) == 0u) s_qsc[r][lane >> 3u] = q_sc;
+                        if ((lane & 7u) == 0u) s_qsc[r][lane >> 3u] = q_sc * scale_eff;
                         uint32_t pk = 0u;
                         #pragma unroll
                         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -9060,23 +9067,8 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     const uint32_t min_kv0      = (sliding_window > 0u && max_kv0 > sliding_window) ? (max_kv0 - sliding_window) : 0u;
     const uint32_t min_kv1      = (sliding_window > 0u && max_kv1 > sliding_window) ? (max_kv1 - sliding_window) : 0u;
 
-    constexpr float kLog2E = 1.4426950408889634f;
-    const bool use_softcap = (logit_softcap > 0.0f);
-    const float scale_eff = use_softcap ? scale : (scale * kLog2E);
     const float qsc0_s = kUsePer32Q ? 1.0f : (s_qsc[r0_w][0u] * scale_eff);
     const float qsc1_s = kUsePer32Q ? 1.0f : (s_qsc[r1_w][0u] * scale_eff);
-    constexpr uint32_t kKkStepCntPre = kSplitD4 ? 4u : (HD >> 5u);
-    const uint32_t kk_beg_pre = kSplitD4 ? (warp_d * 128u) : 0u;
-    float qsc0_b32[kKkStepCntPre];
-    float qsc1_b32[kKkStepCntPre];
-    if constexpr (kUsePer32Q) {
-        #pragma unroll
-        for (uint32_t kks = 0u; kks < kKkStepCntPre; ++kks) {
-            const uint32_t b32 = (kk_beg_pre >> 5u) + kks;
-            qsc0_b32[kks] = s_qsc[r0_w][b32] * scale_eff;
-            qsc1_b32[kks] = s_qsc[r1_w][b32] * scale_eff;
-        }
-    }
 
     const uint32_t a_ld_row     = m_base_w + (lane & 15u);
     const uint32_t a_ld_col_off = (lane >> 4u) << 4u;        // 0 or 16 bytes
@@ -9681,6 +9673,8 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                 fa2_ldmatrix_x4(a0l, a1l, a2l, a3l, &s_Q_lo[a_ld_row][a_col_swz]);
             }
             const uint32_t b32 = kk >> 5u;
+            const float q0s = kUsePer32Q ? s_qsc[r0_w][b32] : 0.0f;
+            const float q1s = kUsePer32Q ? s_qsc[r1_w][b32] : 0.0f;
             #pragma unroll
             for (uint32_t nt = 0u; nt < 4u; ++nt) {
                 const uint32_t k_row = nt * 8u + k_ld_off;
@@ -9693,8 +9687,6 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                     const uint32_t c0 = nt * 8u + (tig << 1u);
                     const float ks0 = s_ksc[c0][b32];
                     const float ks1 = s_ksc[c0 + 1u][b32];
-                    const float q0s = qsc0_b32[kks];
-                    const float q1s = qsc1_b32[kks];
                     sf_acc[nt][0] = fmaf(static_cast<float>(sb[0]), q0s * ks0, sf_acc[nt][0]);
                     sf_acc[nt][1] = fmaf(static_cast<float>(sb[1]), q0s * ks1, sf_acc[nt][1]);
                     sf_acc[nt][2] = fmaf(static_cast<float>(sb[2]), q1s * ks0, sf_acc[nt][2]);
