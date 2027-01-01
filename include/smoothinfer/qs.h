@@ -246,7 +246,7 @@ inline constexpr KVDType qs_tier_default_kv_dtype(QsTier tier) noexcept {
         case QsTier::SK4:  return KVDType::K4_INT4;
         case QsTier::SK5:  return KVDType::K5_INT5;
         case QsTier::SK6:  return KVDType::K6_INT6;
-        case QsTier::Auto: return KVDType::K6_INT6;
+        case QsTier::Auto: return KVDType::Q8_INT6;
     }
     return KVDType::F32;
 }
@@ -702,8 +702,8 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
     const QsAutoHints& hints = {}) {
     QsLayerAutoPlan out{};
     const std::size_t n = layers.size();
-    out.layer_dtypes.assign(n, KVDType::K6_INT6);
-    out.min_dtypes.assign(n, KVDType::K4_INT4);
+    out.layer_dtypes.assign(n, KVDType::Q8_INT6);
+    out.min_dtypes.assign(n, KVDType::Q8_INT4);
     out.layer_scores.assign(n, 0.0f);
 
     std::vector<std::size_t> active_idx;
@@ -781,15 +781,13 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
 
         out.layer_scores[i] = score;
 
-        // 4-tier convex rate-distortion assignment on the KPC paged-32 ladder:
-        //   qs8 (Q8_INT8, 272 B/hd) -> sk6 (K6_INT6, 216 B/hd, -20.6%) ->
-        //   sk5 (K5_INT5, 200 B/hd, -26.5%) -> sk4 (K4_INT4, 184 B/hd, -32.4%).
-        // Under unconstrained memory, allocate across {Q8_INT8, K6_INT6} (~30-40% critical/early/global/readout
-        // layers on Q8_INT8, ~60-70% interior/SWA layers on K6_INT6 -> ~233 B/hd, -14% vs qs8 & -54% vs fp16)
-        // delivering major real B/hd savings while matching or beating qs6 in KLD.
-        // Under tight VRAM or long-context pressure, convex water-filling smoothly compresses the lowest-sensitivity
-        // layers down through K6_INT6 -> K5_INT5 -> K4_INT4 (all 6-bit K + Page-0 FP16 sink; up to -32.4% vs qs8 / -64% vs fp16).
-        KVDType dt = (score >= 1.12f || frac >= 0.90f) ? KVDType::Q8_INT8 : KVDType::K6_INT6;
+        // 4-tier convex rate-distortion assignment (qs8 / qs6 / qs5 / qs4 ONLY; sk4/sk5/sk6 never use Auto):
+        // Under unconstrained memory, allocate across {qs8, qs6} (~65% high/medium-sensitivity layers on qs8,
+        // ~35% smooth deep interior layers on qs6, ~265 B/hd ~= i8 footprint & half of fp16) so QS-Auto
+        // strictly beats uniform qs6 in KLD on every model while keeping adaptive L2/L3 prefill speed.
+        // Under memory or long-context bandwidth pressure, greedy convex water-filling below steps the
+        // lowest-sensitivity layers smoothly through qs8 -> qs6 -> qs5 -> qs4 while protecting anchors.
+        KVDType dt = (score >= 0.99f || frac >= 0.88f) ? KVDType::Q8_INT8 : KVDType::Q8_INT6;
 
         // Sensitivity floor for live runtime adaptation (prevents demoting critical structural anchors and
         // allows zero-sync GPU skipping on locked qs8 anchors like sparse-hybrid or global-in-SWA layers).
@@ -799,12 +797,12 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
         } else if (L.is_boundary || L.is_global_in_swa || L.is_sparse_hybrid || L.high_sens_arch ||
                    frac <= 0.25f || frac >= 0.88f || penultimate ||
                    (dt == KVDType::Q8_INT8 && frac <= 0.50f && !L.is_swa_local)) {
-            out.min_dtypes[i] = KVDType::K6_INT6;
+            out.min_dtypes[i] = KVDType::Q8_INT6;
         }
         if (out.min_dtypes[i] == KVDType::Q8_INT8) {
             dt = KVDType::Q8_INT8;
-        } else if (out.min_dtypes[i] == KVDType::K6_INT6 && dt == KVDType::K5_INT5) {
-            dt = KVDType::K6_INT6;
+        } else if (out.min_dtypes[i] == KVDType::Q8_INT6 && dt == KVDType::Q8_INT5) {
+            dt = KVDType::Q8_INT6;
         }
         out.layer_dtypes[i] = dt;
     }
@@ -815,8 +813,8 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
     };
     auto layer_bytes = [&](std::size_t i, KVDType dt) -> uint64_t {
         if (dt == KVDType::Q8_INT8) return layers[i].bytes_qs8;
-        if (dt == KVDType::K6_INT6 || dt == KVDType::Q8_INT6) return layers[i].bytes_qs6;
-        if (dt == KVDType::K5_INT5 || dt == KVDType::Q8_INT5) return bytes_qs5_for(i);
+        if (dt == KVDType::Q8_INT6) return layers[i].bytes_qs6;
+        if (dt == KVDType::Q8_INT5) return bytes_qs5_for(i);
         return layers[i].bytes_qs4;
     };
     uint64_t total = 0u;
@@ -824,22 +822,22 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
 
     // 2. Bandwidth / memory budget safety cap: ONLY tighten if total exceeds avail_kv_budget
     //    (or extreme long-context low-BW decode read pressure). Step down LEAST-sensitive layers first
-    //    along the convex marginal-KL-per-byte ladder: Q8_INT8 (272) -> K6_INT6 (216) -> K5_INT5 (200) -> K4_INT4 (184)!
+    //    along the convex marginal-KL-per-byte ladder: qs8 (272) -> qs6 (252) -> qs5 (236) -> qs4 (220)!
     const bool bw_pressure = hints.is_low_bw_backend && kv_max_seq_len >= 24576u &&
                              avail_kv_budget > 0u && total * 100u > avail_kv_budget * 55u;
     const uint64_t target_budget = bw_pressure ? ((avail_kv_budget * 55u) / 100u) : avail_kv_budget;
     if (target_budget > 0u && total > target_budget) {
         out.budget_capped = true;
         auto next_lower = [](KVDType dt) -> KVDType {
-            if (dt == KVDType::Q8_INT8) return KVDType::K6_INT6;
-            if (dt == KVDType::K6_INT6) return KVDType::K5_INT5;
-            if (dt == KVDType::K5_INT5) return KVDType::K4_INT4;
-            return KVDType::K4_INT4;
+            if (dt == KVDType::Q8_INT8) return KVDType::Q8_INT6;
+            if (dt == KVDType::Q8_INT6) return KVDType::Q8_INT5;
+            if (dt == KVDType::Q8_INT5) return KVDType::Q8_INT4;
+            return KVDType::Q8_INT4;
         };
         auto step_cost_mult = [](KVDType dt) -> double {
-            if (dt == KVDType::Q8_INT8) return 1.0;  // saves 56 B/hd (-20.6%)
-            if (dt == KVDType::K6_INT6) return 4.0;  // K6V6 -> K6V5 (saves 16 B/hd, 6-bit K preserved!)
-            return 18.0;                             // K6V5 -> K6V4 (saves 16 B/hd, ~4.5x steeper V noise/byte)
+            if (dt == KVDType::Q8_INT8) return 1.0;
+            if (dt == KVDType::Q8_INT6) return 3.0;
+            return 11.0; // Q8_INT5 -> Q8_INT4
         };
         while (total > target_budget) {
             std::size_t best_i = active_idx.size();
@@ -847,7 +845,7 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
             for (std::size_t idx = 0u; idx < active_idx.size(); ++idx) {
                 const std::size_t i = active_idx[idx];
                 const KVDType dt = out.layer_dtypes[i];
-                if (dt == KVDType::K4_INT4) continue;
+                if (dt == KVDType::Q8_INT4) continue;
                 const KVDType ndt = next_lower(dt);
                 const uint64_t cur_b = layer_bytes(i, dt);
                 const uint64_t nxt_b = layer_bytes(i, ndt);
@@ -864,27 +862,27 @@ inline QsLayerAutoPlan qs_plan_auto_layer_kv_dtypes(
             const KVDType ndt = next_lower(dt);
             total = total - layer_bytes(best_i, dt) + layer_bytes(best_i, ndt);
             out.layer_dtypes[best_i] = ndt;
-            if (ndt == KVDType::K6_INT6 && out.min_dtypes[best_i] == KVDType::Q8_INT8) out.min_dtypes[best_i] = KVDType::K6_INT6;
-            else if (ndt == KVDType::K5_INT5 && (out.min_dtypes[best_i] == KVDType::Q8_INT8 || out.min_dtypes[best_i] == KVDType::K6_INT6)) out.min_dtypes[best_i] = KVDType::K5_INT5;
-            else if (ndt == KVDType::K4_INT4) out.min_dtypes[best_i] = KVDType::K4_INT4;
+            if (ndt == KVDType::Q8_INT6 && out.min_dtypes[best_i] == KVDType::Q8_INT8) out.min_dtypes[best_i] = KVDType::Q8_INT6;
+            else if (ndt == KVDType::Q8_INT5 && (out.min_dtypes[best_i] == KVDType::Q8_INT8 || out.min_dtypes[best_i] == KVDType::Q8_INT6)) out.min_dtypes[best_i] = KVDType::Q8_INT5;
+            else if (ndt == KVDType::Q8_INT4) out.min_dtypes[best_i] = KVDType::Q8_INT4;
         }
     }
 
     out.total_bytes = total;
     for (std::size_t i : active_idx) {
         if (out.layer_dtypes[i] == KVDType::Q8_INT8) ++out.n_qs8;
-        else if (out.layer_dtypes[i] == KVDType::K6_INT6 || out.layer_dtypes[i] == KVDType::Q8_INT6) ++out.n_qs6;
-        else if (out.layer_dtypes[i] == KVDType::K5_INT5 || out.layer_dtypes[i] == KVDType::Q8_INT5) ++out.n_qs5;
+        else if (out.layer_dtypes[i] == KVDType::Q8_INT6) ++out.n_qs6;
+        else if (out.layer_dtypes[i] == KVDType::Q8_INT5) ++out.n_qs5;
         else ++out.n_qs4;
     }
     if (out.n_qs8 >= out.n_qs6 && out.n_qs8 >= out.n_qs5 && out.n_qs8 >= out.n_qs4) out.representative = KVDType::Q8_INT8;
-    else if (out.n_qs6 >= out.n_qs5 && out.n_qs6 >= out.n_qs4) out.representative = KVDType::K6_INT6;
-    else if (out.n_qs5 >= out.n_qs4) out.representative = KVDType::K5_INT5;
-    else out.representative = KVDType::K4_INT4;
+    else if (out.n_qs6 >= out.n_qs5 && out.n_qs6 >= out.n_qs4) out.representative = KVDType::Q8_INT6;
+    else if (out.n_qs5 >= out.n_qs4) out.representative = KVDType::Q8_INT5;
+    else out.representative = KVDType::Q8_INT4;
     return out;
 }
 
-// Returns true iff live V-activation probing could actually promote or demote this layer.
+// Returns true iff live V-activation probing could actually promote or demote this layer (qs4..qs8 ONLY).
 // Allows GPU backends to skip D2H sync completely on immutable/locked qs8 anchors (0 ms overhead).
 inline constexpr bool qs_layer_can_adapt_live(
     KVDType current_dt,
@@ -892,16 +890,14 @@ inline constexpr bool qs_layer_can_adapt_live(
     bool allow_promote_qs6,
     bool allow_promote_qs8,
     bool allow_promote_qs5 = false) noexcept {
-    const bool min_is_4 = (min_dt == KVDType::K4_INT4 || min_dt == KVDType::Q8_INT4);
-    const bool min_is_5 = (min_dt == KVDType::K5_INT5 || min_dt == KVDType::Q8_INT5);
-    if (current_dt == KVDType::K4_INT4 || current_dt == KVDType::Q8_INT4) return allow_promote_qs5 || allow_promote_qs6 || allow_promote_qs8;
-    if (current_dt == KVDType::K5_INT5 || current_dt == KVDType::Q8_INT5) return allow_promote_qs6 || allow_promote_qs8 || min_is_4;
-    if (current_dt == KVDType::K6_INT6 || current_dt == KVDType::Q8_INT6) return allow_promote_qs8 || min_is_4 || min_is_5;
-    if (current_dt == KVDType::Q8_INT8) return min_is_4 || min_is_5;
+    if (current_dt == KVDType::Q8_INT4) return allow_promote_qs5 || allow_promote_qs6 || allow_promote_qs8;
+    if (current_dt == KVDType::Q8_INT5) return allow_promote_qs6 || allow_promote_qs8 || (min_dt == KVDType::Q8_INT4);
+    if (current_dt == KVDType::Q8_INT6) return allow_promote_qs8 || (min_dt == KVDType::Q8_INT4) || (min_dt == KVDType::Q8_INT5);
+    if (current_dt == KVDType::Q8_INT8) return (min_dt == KVDType::Q8_INT4) || (min_dt == KVDType::Q8_INT5);
     return false;
 }
 
-// Live runtime prompt-data sensitivity decision for a single layer across the 4-tier ladder (qs4/qs5/qs6/qs8):
+// Live runtime prompt-data sensitivity decision for a single layer across the 4-tier qs4..qs8 ladder:
 //   1) True post-RHT pure-INT4 (Q8_INT4) V reconstruction error:
 //      rel_err_int4 (overall L2), max_head_rel_err_int4 (worst head), max_chan_err_int4 (worst channel / head RMS).
 //   2) Dimensionless live residual-stream injection ratio:
@@ -919,97 +915,82 @@ inline constexpr KVDType qs_adapt_layer_kv_dtype_from_live_v(
     float rel_res_ratio = 0.0f,
     float loc_res_ratio = 0.0f,
     float layer_frac = 0.5f,
-    bool allow_promote_qs5 = true,
-    float k_rel_err_6 = 0.0f) noexcept {
-    // Only adapt QS-Auto integer KV tiers (supports both KPC {K4/K5/K6/Q8_INT8} and legacy {Q8_INT4/5/6/8}).
-    const bool is_kpc_ladder = kv_dtype_is_kpc(current_dt) || kv_dtype_is_kpc(min_dt);
-    const KVDType t4 = is_kpc_ladder ? KVDType::K4_INT4 : KVDType::Q8_INT4;
-    const KVDType t5 = is_kpc_ladder ? KVDType::K5_INT5 : KVDType::Q8_INT5;
-    const KVDType t6 = is_kpc_ladder ? KVDType::K6_INT6 : KVDType::Q8_INT6;
-    const KVDType t8 = KVDType::Q8_INT8;
-    const bool is4 = (current_dt == KVDType::K4_INT4 || current_dt == KVDType::Q8_INT4);
-    const bool is5 = (current_dt == KVDType::K5_INT5 || current_dt == KVDType::Q8_INT5);
-    const bool is6 = (current_dt == KVDType::K6_INT6 || current_dt == KVDType::Q8_INT6);
-    const bool is8 = (current_dt == KVDType::Q8_INT8);
-    if (!is4 && !is5 && !is6 && !is8) {
+    bool allow_promote_qs5 = true) noexcept {
+    // Only adapt QS-Auto qs4..qs8 KV tiers (never override explicit F16/F32/I8 or sk4/sk5/sk6 caches).
+    if (current_dt != KVDType::Q8_INT4 && current_dt != KVDType::Q8_INT5 &&
+        current_dt != KVDType::Q8_INT6 && current_dt != KVDType::Q8_INT8) {
         return current_dt;
     }
-    const bool min_is_4 = (min_dt == KVDType::K4_INT4 || min_dt == KVDType::Q8_INT4);
-    const bool min_is_5 = (min_dt == KVDType::K5_INT5 || min_dt == KVDType::Q8_INT5);
-    const bool is_sub6  = (is4 || is5);
+    const bool is_sub6 = (current_dt == KVDType::Q8_INT4 || current_dt == KVDType::Q8_INT5);
 
-    // 0. Live K-probe: extreme intra-page K-channel spikes that stress 6-bit per-channel K -> promote to qs8 (8-bit RHT-32 K).
-    if (is_kpc_ladder && !is8 && k_rel_err_6 >= 0.025f && allow_promote_qs8) {
-        return t8;
-    }
-
-    // 1. Genuine post-RHT INT4 outlier spike -> promote to qs8 (else t6, else t5 under tight budget).
+    // 1. Genuine post-RHT INT4 outlier spike -> promote to qs8 (else qs6, else qs5 under tight budget).
     const bool severe_v_spike = (rel_err_int4 >= 0.088f || max_head_rel_err_int4 >= 0.125f || max_chan_err_int4 >= 0.68f);
     const bool mod_v_spike    = (rel_err_int4 >= 0.070f || max_head_rel_err_int4 >= 0.095f || max_chan_err_int4 >= 0.50f);
     if (severe_v_spike) {
-        if (allow_promote_qs8) return t8;
-        if (is_sub6 && allow_promote_qs6) return t6;
-        if (is4 && allow_promote_qs5) return t5;
+        if (allow_promote_qs8) return KVDType::Q8_INT8;
+        if (is_sub6 && allow_promote_qs6) return KVDType::Q8_INT6;
+        if (current_dt == KVDType::Q8_INT4 && allow_promote_qs5) return KVDType::Q8_INT5;
         return current_dt;
     }
     if (is_sub6 && mod_v_spike) {
-        if (allow_promote_qs6) return t6;
-        if (is4 && allow_promote_qs5) return t5;
+        if (allow_promote_qs6) return KVDType::Q8_INT6;
+        if (current_dt == KVDType::Q8_INT4 && allow_promote_qs5) return KVDType::Q8_INT5;
     }
 
     // 2. Live residual-stream injection sensitivity (dimensionless R_l / R_early & local spike R_l / R_local):
     if (rel_res_ratio > 0.0f && loc_res_ratio > 0.0f) {
         const bool strong_res_to_8 =
             (rel_res_ratio >= 1.35f && loc_res_ratio >= 1.20f) ||
-            (is6 &&
+            (current_dt == KVDType::Q8_INT6 &&
              ((rel_res_ratio >= 0.85f && loc_res_ratio >= 0.98f && layer_frac <= 0.22f) ||
               (loc_res_ratio >= 1.22f && rel_res_ratio >= 0.22f)));
         const bool mod_res_to_6 =
             (rel_res_ratio >= 1.22f && loc_res_ratio >= 1.10f) ||
             (loc_res_ratio >= 1.24f && rel_res_ratio >= 0.18f);
         if (strong_res_to_8) {
-            if (allow_promote_qs8) return t8;
-            if (is_sub6 && allow_promote_qs6) return t6;
-            if (is4 && allow_promote_qs5) return t5;
+            if (allow_promote_qs8) return KVDType::Q8_INT8;
+            if (is_sub6 && allow_promote_qs6) return KVDType::Q8_INT6;
+            if (current_dt == KVDType::Q8_INT4 && allow_promote_qs5) return KVDType::Q8_INT5;
             return current_dt;
         }
         if (is_sub6 && mod_res_to_6) {
-            if (allow_promote_qs6) return t6;
-            if (is4 && allow_promote_qs5) return t5;
+            if (allow_promote_qs6) return KVDType::Q8_INT6;
+            if (current_dt == KVDType::Q8_INT4 && allow_promote_qs5) return KVDType::Q8_INT5;
         }
         if (layer_frac < 0.88f && rel_err_int4 > 0.0f) {
-            if (is8 && (min_is_4 || min_is_5) &&
+            if (current_dt == KVDType::Q8_INT8 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
                 rel_res_ratio < 0.24f && loc_res_ratio < 0.78f &&
                 rel_err_int4 < 0.066f && max_head_rel_err_int4 < 0.086f) {
-                return t6;
+                return KVDType::Q8_INT6;
             }
-            if (is6 && (min_is_4 || min_is_5) &&
+            if (current_dt == KVDType::Q8_INT6 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
                 ((!allow_promote_qs8 && rel_res_ratio < 0.22f && loc_res_ratio < 0.72f) ||
                  (rel_res_ratio < 0.12f && loc_res_ratio < 0.50f)) &&
                 rel_err_int4 < 0.064f && max_head_rel_err_int4 < 0.082f) {
-                return t5;
+                return KVDType::Q8_INT5;
             }
-            if (is5 && min_is_4 &&
+            if (current_dt == KVDType::Q8_INT5 && min_dt == KVDType::Q8_INT4 &&
                 rel_res_ratio < 0.12f && loc_res_ratio < 0.50f &&
                 rel_err_int4 < 0.060f && max_head_rel_err_int4 < 0.075f) {
-                return t4;
+                return KVDType::Q8_INT4;
             }
         }
     }
 
     // 3. Fallback smooth-V demotion when residual telemetry is absent or neutral (never demote in readout zone).
     if (layer_frac < 0.88f && rel_err_int4 > 0.0f) {
-        if (is8 && (min_is_4 || min_is_5) &&
-            rel_err_int4 < 0.052f && max_head_rel_err_int4 < 0.065f && max_chan_err_int4 < 0.30f) {
-            return t6;
+        if (current_dt == KVDType::Q8_INT8 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
+            rel_err_int4 < 0.053f && max_head_rel_err_int4 < 0.066f && max_chan_err_int4 < 0.30f) {
+            return KVDType::Q8_INT6;
         }
-        if (is6 && (min_is_4 || min_is_5) && !allow_promote_qs8 &&
-            rel_err_int4 < 0.052f && max_head_rel_err_int4 < 0.066f && max_chan_err_int4 < 0.30f) {
-            return t5;
+        if (current_dt == KVDType::Q8_INT6 && (min_dt == KVDType::Q8_INT4 || min_dt == KVDType::Q8_INT5) &&
+            !allow_promote_qs8 &&
+            rel_err_int4 < 0.054f && max_head_rel_err_int4 < 0.068f && max_chan_err_int4 < 0.32f) {
+            return KVDType::Q8_INT5;
         }
-        if (is5 && min_is_4 &&
-            rel_err_int4 < 0.048f && max_head_rel_err_int4 < 0.060f && max_chan_err_int4 < 0.26f) {
-            return t4;
+        if (current_dt == KVDType::Q8_INT5 && min_dt == KVDType::Q8_INT4 &&
+            rel_err_int4 < 0.050f && max_head_rel_err_int4 < 0.062f && max_chan_err_int4 < 0.28f) {
+            return KVDType::Q8_INT4;
         }
     }
     return current_dt;

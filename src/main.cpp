@@ -109,7 +109,7 @@ void print_usage() {
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
         << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4, q8-nvfp4, f16-nvfp4, q8-int4, q8-int5, q8-int6, q8-int8, f16-int8, f16-int4, sk4, sk5, sk6, q8-int4-2p, f16-int4-2p, q8-int4-j2p, f16-int4-j2p (default: f32)\n"
-        << "  --qs <tier>           Quality/speed preset: sk4 (184B), sk5 (200B), sk6 (216B), qs4 (220B), qs5 (236B), qs6 (252B), qs8 (272B), qs16 (392B), auto (adaptive sk4/sk5/sk6/qs8 + L2/L3)\n"
+        << "  --qs <tier>           Quality/speed preset: sk4 (184B), sk5 (200B), sk6 (216B), qs4 (220B), qs5 (236B), qs6 (252B), qs8 (272B), qs16 (392B), auto (adaptive qs4/qs5/qs6/qs8 + L2/L3)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
