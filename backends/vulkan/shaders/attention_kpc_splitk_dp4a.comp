@@ -1,0 +1,327 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+
+// Hardware Wave32 DP4A Cooperative-SMEM Split-K GQA Decode for sk4/sk5/sk6 (HD <= 256).
+// - All 4 subgroups (128 threads, 4 Q heads/WG) cooperatively load each 6-bit K page ONCE into s_Ku[64][32].
+// - Hoists base_s = sum(Q*zp) + per-32-ch int8 q_eff = Q*sc -> 32 dotPacked4x8EXT per 32-tok page!
+// - Cooperatively loads & transposes 4/5/6-bit RHT-32 V into s_VT[8][256] -> 32 dotPacked4x8EXT per page!
+// - Page-0 FP16 BOS sink isolation + strictly uniform barriers!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint  K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint  V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPartialO  { float PartialO[]; };
+layout(set = 0, binding = 4) writeonly buffer BufPartialML { float PartialML[]; };
+
+layout(push_constant) uniform Push {
+    uint min_kv;
+    uint max_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    float scale;
+    float logit_softcap;
+    uint kv_dtype;
+    uint sliding_window;
+    uint causal;
+    uint seq_kv;
+} pc;
+
+shared float s_zp[256];
+shared float s_sc[256];
+shared uint  s_Ku[64][32];   // [c4][t]: 4 channels packed u8 (0..63), stride-1 across lane=t!
+shared uint  s_VT[8][256];   // [t4][d]: 4 tokens packed s8 (u-kHalf), stride-1 across lane=d&31!
+shared uint  s_qe[4][64];    // q_hi (reused as s_pw[4][8] during V!)
+shared uint  s_qe_lo[4][64]; // q_lo (15-bit FP16-exact q_eff under channel outliers!)
+shared float s_qsc[4][8];
+shared float s_vsc[32][8];
+shared float s_w[4][32];
+
+#include "quant_common.glsl"
+
+void main() {
+    uint gqa = pc.n_heads / pc.n_kv_heads;
+    uint grps_per_kvh = (gqa + 3u) >> 2u;
+    uint kv_h = gl_WorkGroupID.x / grps_per_kvh;
+    uint grp  = gl_WorkGroupID.x % grps_per_kvh;
+    uint sp   = gl_WorkGroupID.y;
+    uint qi   = gl_WorkGroupID.z;
+    if (kv_h >= pc.n_kv_heads || sp >= pc.num_splits) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint tid  = ly * 32u + lane;
+    uint gh   = grp * 4u + ly;
+    bool h_valid = (gh < gqa);
+    uint h    = kv_h * gqa + gh;
+    uint hd   = pc.head_dim;
+
+    uint max_kv = pc.max_kv;
+    uint min_kv = pc.min_kv;
+    if (qi > 0u && pc.causal != 0u) {
+        max_kv = min(pc.seq_kv, max_kv + qi);
+        min_kv = (pc.sliding_window > 0u && max_kv > pc.sliding_window) ? (max_kv - pc.sliding_window) : 0u;
+    }
+
+    uint slot_idx = (qi * pc.n_heads + h) * pc.num_splits + sp;
+    uint p_start = (max_kv > min_kv) ? ((min_kv == 0u) ? 0u : (((min_kv - 1u) >> 5u) + 1u)) : 0u;
+    uint p_end   = (max_kv > min_kv) ? (((max_kv <= 1u) ? 0u : (((max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
+    uint n_pages = (p_end > p_start) ? (p_end - p_start) : 0u;
+    uint pages_per_sp = (n_pages + pc.num_splits - 1u) / pc.num_splits;
+    uint sp_p0 = p_start + sp * pages_per_sp;
+    uint sp_p1 = min(p_end, sp_p0 + pages_per_sp);
+
+    if (sp_p0 >= sp_p1) {
+        if (h_valid && lane == 0u) {
+            PartialML[slot_idx * 2u + 0u] = -3.402823466e+38;
+            PartialML[slot_idx * 2u + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint q_base = (qi * pc.n_heads + h) * hd;
+    uint n_b32  = (hd + 31u) >> 5u;
+    uint hd4    = hd >> 2u;
+    uint hd2    = hd >> 1u;
+
+    float q_reg[8];
+    float o_reg[8];
+    for (uint b = 0u; b < n_b32; ++b) {
+        uint d = (b << 5u) + lane;
+        q_reg[b] = (h_valid && d < hd) ? (Q[q_base + d] * pc.scale) : 0.0;
+        o_reg[b] = 0.0;
+    }
+
+    uint v_bits = (pc.kv_dtype == 21u) ? 4u : ((pc.kv_dtype == 22u) ? 5u : 6u);
+    int  kHalf  = 1 << int(v_bits - 1u);
+    uint pg_words = hd * 7u;
+    uint h_words_v = kv_head_words(pc.kv_dtype, hd);
+    uint v_sc_w    = (((n_b32 * 2u) + 3u) >> 2u);
+    uint v_lo_w    = ((((hd + 1u) >> 1u) + 3u) >> 2u);
+    uint lane_b4   = lane & ~3u;
+    uint ch4       = lane & 3u;
+
+    float m_run = -3.402823466e+38;
+    float l_run = 0.0;
+
+    for (uint pg = sp_p0; pg < sp_p1; ++pg) {
+        uint pt0    = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+        uint pg_len = (pg == 0u) ? 1u : 32u;
+        uint tile_n = min(pg_len, max_kv - pt0);
+        uint pg_base = (pg * pc.n_kv_heads + kv_h) * pg_words;
+        uint lo_base = pg_base + hd;
+        uint hi_base = pg_base + hd * 5u;
+
+        // 1. Cooperative K page load -> s_zp, s_sc, and (pg > 0) s_Ku[c4][t]
+        for (uint p = tid; p < hd2; p += 128u) {
+            vec2 zp2 = unpackHalf2x16(K[pg_base + p]);
+            s_zp[p * 2u + 0u] = zp2.x;
+            s_zp[p * 2u + 1u] = zp2.y;
+            if (pg > 0u) {
+                vec2 sc2 = unpackHalf2x16(K[pg_base + hd2 + p]);
+                s_sc[p * 2u + 0u] = sc2.x;
+                s_sc[p * 2u + 1u] = sc2.y;
+            } else {
+                s_sc[p * 2u + 0u] = 0.0;
+                s_sc[p * 2u + 1u] = 0.0;
+            }
+        }
+        if (pg > 0u) {
+            for (uint g_i = tid; g_i < hd * 2u; g_i += 128u) {
+                uint tmp  = g_i >> 2u;
+                uint c4   = tmp % hd4;
+                uint half_i = tmp / hd4;
+                uint d    = (c4 << 2u) + ch4;
+                uint lo0  = K[lo_base + d * 4u + half_i * 2u + 0u];
+                uint lo1  = K[lo_base + d * 4u + half_i * 2u + 1u];
+                uint hi   = K[hi_base + d * 2u + half_i];
+                for (uint q4 = 0u; q4 < 4u; ++q4) {
+                    uint lw = (q4 < 2u) ? (lo0 >> (q4 * 16u)) : (lo1 >> ((q4 - 2u) * 16u));
+                    uint hw = hi >> (q4 * 8u);
+                    uint u0 = ( lw        & 0xFu) | (((hw      ) & 3u) << 4u);
+                    uint u1 = ((lw >> 4u) & 0xFu) | (((hw >> 2u) & 3u) << 4u);
+                    uint u2 = ((lw >> 8u) & 0xFu) | (((hw >> 4u) & 3u) << 4u);
+                    uint u3 = ((lw >> 12u)& 0xFu) | (((hw >> 6u) & 3u) << 4u);
+                    uint u4 = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
+                    uint w0 = subgroupShuffle(u4, lane_b4 + 0u);
+                    uint w1 = subgroupShuffle(u4, lane_b4 + 1u);
+                    uint w2 = subgroupShuffle(u4, lane_b4 + 2u);
+                    uint w3 = subgroupShuffle(u4, lane_b4 + 3u);
+                    uint sh = ch4 * 8u;
+                    uint col = ((w0 >> sh) & 0xFFu)
+                             | (((w1 >> sh) & 0xFFu) << 8u)
+                             | (((w2 >> sh) & 0xFFu) << 16u)
+                             | (((w3 >> sh) & 0xFFu) << 24u);
+                    s_Ku[c4][half_i * 16u + q4 * 4u + ch4] = col;
+                }
+            }
+        }
+        barrier();
+
+        // 2. Per-subgroup hoisted base_s + DP4A Q@K^T + online softmax
+        float base_s = 0.0;
+        for (uint b = 0u; b < n_b32; ++b) {
+            base_s = fma(q_reg[b], s_zp[(b << 5u) + lane], base_s);
+        }
+        base_s = subgroupAdd(base_s);
+
+        float sc_t = base_s;
+        if (pg > 0u) {
+            for (uint b = 0u; b < n_b32; ++b) {
+                float qe = q_reg[b] * s_sc[(b << 5u) + lane];
+                float am = subgroupMax(abs(qe));
+                float qsc = am * (1.0 / 127.0);
+                float inv = (qsc > 0.0) ? (1.0 / qsc) : 0.0;
+                int qhi = clamp(int(round(qe * inv)), -127, 127);
+                int qlo = clamp(int(round((qe - float(qhi) * qsc) * (inv * 128.0))), -127, 127);
+                uint hb = uint(qhi) & 0xFFu;
+                uint lb = uint(qlo) & 0xFFu;
+                uint pkh = hb
+                         | (subgroupShuffle(hb, lane_b4 + 1u) << 8u)
+                         | (subgroupShuffle(hb, lane_b4 + 2u) << 16u)
+                         | (subgroupShuffle(hb, lane_b4 + 3u) << 24u);
+                uint pkl = lb
+                         | (subgroupShuffle(lb, lane_b4 + 1u) << 8u)
+                         | (subgroupShuffle(lb, lane_b4 + 2u) << 16u)
+                         | (subgroupShuffle(lb, lane_b4 + 3u) << 24u);
+                if (ch4 == 0u) {
+                    s_qe[ly][(b << 3u) + (lane >> 2u)] = pkh;
+                    s_qe_lo[ly][(b << 3u) + (lane >> 2u)] = pkl;
+                }
+                if (lane == 0u) s_qsc[ly][b] = qsc;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint b = 0u; b < n_b32; ++b) {
+                int acc_h = 0;
+                int acc_l = 0;
+                uint c_base = b << 3u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    int ku = int(s_Ku[c_base + j][lane]);
+                    acc_h += dotPacked4x8EXT(int(s_qe[ly][c_base + j]), ku);
+                    acc_l += dotPacked4x8EXT(int(s_qe_lo[ly][c_base + j]), ku);
+                }
+                sc_t = fma(float(acc_h) + float(acc_l) * (1.0 / 128.0), s_qsc[ly][b], sc_t);
+            }
+        }
+
+        uint t_lane = pt0 + lane;
+        bool valid = h_valid && (lane < pg_len) && (t_lane >= min_kv) && (t_lane < max_kv);
+        float sg = valid ? ((pc.logit_softcap > 0.0) ? pc.logit_softcap * tanh(sc_t / pc.logit_softcap) : sc_t) : -3.402823466e+38;
+        float mp = subgroupMax(sg);
+        bool has_mp = (mp > -1.0e30);
+        float m_new = has_mp ? max(m_run, mp) : m_run;
+        float alpha = (has_mp && m_run > -1.0e30) ? exp(m_run - m_new) : (has_mp ? 0.0 : 1.0);
+        float wt    = (has_mp && valid && sg > -1.0e30) ? exp(sg - m_new) : 0.0;
+        if (has_mp && alpha != 1.0) {
+            for (uint b = 0u; b < n_b32; ++b) o_reg[b] *= alpha;
+        }
+        if (has_mp) m_run = m_new;
+        float ls = subgroupAdd(wt);
+        if (has_mp) l_run = fma(l_run, alpha, ls);
+        s_w[ly][lane] = wt;
+
+        // 3. Cooperative V tile load -> s_VT[8][hd] & s_vsc[32][n_b32]
+        for (uint idx = tid; idx < 32u * n_b32; idx += 128u) {
+            uint s = idx / n_b32;
+            uint b = idx % n_b32;
+            if (s < tile_n) {
+                uint vp = ((pt0 + s) * pc.n_kv_heads + kv_h) * h_words_v;
+                uint sw = V[vp + (b >> 1u)];
+                s_vsc[s][b] = unpackHalf2x16((sw >> ((b & 1u) * 16u)) & 0xFFFFu).x;
+            } else {
+                s_vsc[s][b] = 0.0;
+            }
+        }
+        for (uint idx = tid; idx < 8u * hd4; idx += 128u) {
+            uint t4 = idx / hd4;
+            uint w  = idx % hd4;
+            uint kt0 = t4 << 2u;
+            uint d_base = w << 2u;
+            uint vw[4] = uint[4](0u, 0u, 0u, 0u);
+            for (uint t = 0u; t < 4u; ++t) {
+                if (kt0 + t < tile_n) {
+                    uint vp    = ((pt0 + kt0 + t) * pc.n_kv_heads + kv_h) * h_words_v;
+                    uint vlo_b = vp + v_sc_w;
+                    uint vhi_b = vlo_b + v_lo_w;
+                    uint lp = V[vlo_b + (w >> 1u)] >> ((w & 1u) * 16u);
+                    uint hp = 0u;
+                    if (v_bits == 5u)      hp = V[vhi_b + (w >> 3u)] >> ((w & 7u) * 4u);
+                    else if (v_bits == 6u) hp = V[vhi_b + (w >> 2u)] >> ((w & 3u) * 8u);
+                    uint pk = 0u;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint uv = (lp >> (j * 4u)) & 0x0Fu;
+                        if (v_bits == 5u)      uv |= ((hp >> j) & 1u) << 4u;
+                        else if (v_bits == 6u) uv |= ((hp >> (j * 2u)) & 3u) << 4u;
+                        pk |= (uint(int(uv) - kHalf) & 0xFFu) << (j * 8u);
+                    }
+                    vw[t] = pk;
+                }
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                uint sh = j * 8u;
+                s_VT[t4][d_base + j] = ((vw[0] >> sh) & 0xFFu)
+                                     | (((vw[1] >> sh) & 0xFFu) << 8u)
+                                     | (((vw[2] >> sh) & 0xFFu) << 16u)
+                                     | (((vw[3] >> sh) & 0xFFu) << 24u);
+            }
+        }
+        barrier();
+
+        // 4. Per-subgroup DP4A P@V accumulation (using signed [0..127] dotPacked4x8EXT, 0 bank conflicts!)
+        uint n_t4 = (tile_n + 3u) >> 2u;
+        float w_my = s_w[ly][lane];
+        for (uint b = 0u; b < n_b32; ++b) {
+            float we = w_my * s_vsc[lane][b];
+            float wm = subgroupMax(we);
+            if (wm > 0.0) {
+                float wsc = wm * (1.0 / 127.0);
+                float inv = 127.0 / wm;
+                int whi = clamp(int(round(we * inv)), 0, 127);
+                int wlo = clamp(int(round((we - float(whi) * wsc) * (inv * 128.0))), -127, 127);
+                uint hb = uint(whi) & 0xFFu;
+                uint lb = uint(wlo) & 0xFFu;
+                uint pkh = hb
+                         | (subgroupShuffle(hb, lane_b4 + 1u) << 8u)
+                         | (subgroupShuffle(hb, lane_b4 + 2u) << 16u)
+                         | (subgroupShuffle(hb, lane_b4 + 3u) << 24u);
+                uint pkl = lb
+                         | (subgroupShuffle(lb, lane_b4 + 1u) << 8u)
+                         | (subgroupShuffle(lb, lane_b4 + 2u) << 16u)
+                         | (subgroupShuffle(lb, lane_b4 + 3u) << 24u);
+                if (ch4 == 0u) {
+                    s_qe[ly][lane >> 2u] = pkh;
+                    s_qe_lo[ly][lane >> 2u] = pkl;
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                int acc_h = 0;
+                int acc_l = 0;
+                uint d = (b << 5u) + lane;
+                for (uint t4 = 0u; t4 < n_t4; ++t4) {
+                    int vt = int(s_VT[t4][d]);
+                    acc_h += dotPacked4x8EXT(int(s_qe[ly][t4]), vt);
+                    acc_l += dotPacked4x8EXT(int(s_qe_lo[ly][t4]), vt);
+                }
+                o_reg[b] = fma(float(acc_h) + float(acc_l) * (1.0 / 128.0), wsc, o_reg[b]);
+            }
+        }
+        barrier();
+    }
+
+    if (h_valid) {
+        if (lane == 0u) {
+            PartialML[slot_idx * 2u + 0u] = (l_run > 0.0) ? m_run : -3.402823466e+38;
+            PartialML[slot_idx * 2u + 1u] = l_run;
+        }
+        uint po_base = slot_idx * hd;
+        for (uint b = 0u; b < n_b32; ++b) {
+            uint d = (b << 5u) + lane;
+            if (d < hd) PartialO[po_base + d] = o_reg[b];
+        }
+    }
+}

@@ -992,6 +992,7 @@ private:
     std::vector<uint8_t> qs_auto_layer_live_probed_;
     uint32_t             qs_auto_last_active_slot_ = 0u;
     uint32_t             qs_auto_live_adapted_count_ = 0u;
+    float                qs_auto_last_h_rms_ = 0.0f;
     bool                 qs_auto_any_adaptable_ = false;
     ExecStats stats_{};
     MoeHeatTracker moe_heat_{};

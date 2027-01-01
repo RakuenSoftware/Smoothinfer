@@ -119,6 +119,16 @@ uint kv_head_words(uint dt, uint hd) {
         return sc_w + ((hd + 3u) >> 2u);
     }
     if (dt == 20u) return hd >> 1u;
+    if (dt == 21u || dt == 22u || dt == 23u) {
+        uint sc_w = ((((hd + 31u) >> 5u) * 2u) + 3u) >> 2u;
+        if (dt == 21u) return sc_w + lo_w;
+        if (dt == 22u) {
+            uint hi1_w = (((hd + 7u) >> 3u) + 3u) >> 2u;
+            return sc_w + lo_w + hi1_w;
+        }
+        uint hi2_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
+        return sc_w + lo_w + hi2_w;
+    }
     uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
     return 1u + lo_w + hi_w;
 }
@@ -364,7 +374,7 @@ uint kv_k_rht_block(uint kv_dt) {
 }
 uint kv_v_rht_block(uint kv_dt) {
     if (kv_dt == 15u || kv_dt == 16u || kv_dt == 17u || kv_dt == 18u) return 16u;
-    if (kv_dt == 19u || kv_dt == 20u) return 32u;
+    if (kv_dt == 19u || kv_dt == 20u || kv_dt == 21u || kv_dt == 22u || kv_dt == 23u) return 32u;
     return 0u;
 }
 

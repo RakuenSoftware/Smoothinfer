@@ -2075,7 +2075,8 @@ public:
                                     Buffer& k_dst, Buffer& v_dst,
                                     const QkNormRopeParams& p, KVDType kv_dtype) override {
         const uint32_t kv_dt = static_cast<uint32_t>(kv_dtype);
-        if (kv_dt == 3u || kv_dt == 4u || p.head_dim > 512u) {
+        const bool is_kpc_m1 = (kv_dt >= 21u && kv_dt <= 23u && p.tokens == 1u);
+        if (kv_dt == 3u || kv_dt == 4u || (kv_dt >= 21u && !is_kpc_m1) || p.head_dim > 512u) {
             return Status::unimplemented("hip op_qk_norm_rope_kv_store: unsupported kv_dtype/head_dim");
         }
         if (p.tokens == 0u || p.head_dim == 0u || (p.n_q_heads + p.n_kv_heads) == 0u) return Status::ok();
@@ -2109,6 +2110,9 @@ public:
             case 18u: launch_qk_kv_hip.template operator()<18>(); break;
             case 19u: launch_qk_kv_hip.template operator()<19>(); break;
             case 20u: launch_qk_kv_hip.template operator()<20>(); break;
+            case 21u: launch_qk_kv_hip.template operator()<21>(); break;
+            case 22u: launch_qk_kv_hip.template operator()<22>(); break;
+            case 23u: launch_qk_kv_hip.template operator()<23>(); break;
             default:
                 hipLaunchKernelGGL(si::gpu::k_qk_norm_rope_kv_store,
                                    dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
@@ -2133,6 +2137,28 @@ public:
         if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
         preq_invalidate(k_dst.native_handle()); preq_invalidate(v_dst.native_handle());
         (void)hipSetDevice(dev_id_);
+        if (kv_dtype_is_kpc(p.kv_dtype)) {
+            const uint32_t* pos_ptr = capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr;
+            const uint32_t num_pages = pos_ptr
+                ? ((p.seq_q == 1u) ? 1u : (kv_kpc_num_pages(p.seq_q) + 1u))
+                : (kv_kpc_tok_page(p.dst_pos_offset + p.seq_q - 1u) - kv_kpc_tok_page(p.dst_pos_offset) + 1u);
+            hipLaunchKernelGGL(si::gpu::k_kv_store_kpc_k,
+                               dim3(num_pages, p.n_kv_heads), dim3(128u), 0, stream_->handle(),
+                               static_cast<const float*>(k_src.native_handle()),
+                               static_cast<uint8_t*>(k_dst.native_handle()),
+                               p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
+            auto launch_v = [&]<uint32_t VBITS>() {
+                hipLaunchKernelGGL((si::gpu::k_kv_store_kpc_v<VBITS>),
+                                   dim3(p.seq_q * p.n_kv_heads), dim3(64u), 0, stream_->handle(),
+                                   static_cast<const float*>(v_src.native_handle()),
+                                   static_cast<uint32_t*>(v_dst.native_handle()),
+                                   p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
+            };
+            if      (p.kv_dtype == KVDType::K4_INT4) launch_v.template operator()<4u>();
+            else if (p.kv_dtype == KVDType::K5_INT5) launch_v.template operator()<5u>();
+            else                                     launch_v.template operator()<6u>();
+            return check_launch();
+        }
         hipLaunchKernelGGL(si::gpu::k_kv_store,
                            dim3(p.seq_q * p.n_kv_heads, 2u), dim3(64u), 0, stream_->handle(),
                            static_cast<const float*>(k_src.native_handle()),
@@ -2160,7 +2186,7 @@ public:
         const bool hip_dec_native = (p.seq_q >= 1u && p.seq_q <= 16u) && (p.seq_q == 1u || p.causal) &&
                                     hd_std_h && (gqa_h >= 1u && gqa_h <= 16u) &&
                                     (kv_dt_h >= 15u && kv_dt_h <= 20u);
-        if ((!do_k_rht && !do_v_rht) || hip_dec_native) {
+        if ((!do_k_rht && !do_v_rht) || hip_dec_native || kv_dtype_is_kpc(p.kv_dtype)) {
             return op_attention_impl(q, k, v, out, p);
         }
         (void)hipSetDevice(dev_id_);
@@ -2208,6 +2234,88 @@ public:
         const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
         const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
         (void)hipSetDevice(dev_id_);
+
+        if (kv_dtype_is_kpc(p.kv_dtype)) {
+            const uint32_t gqa = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 0u;
+            const bool hd_std = (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u);
+            if (p.seq_q <= 16u && (p.seq_q == 1u || p.causal) && hd_std && gqa >= 1u && gqa <= 16u) {
+                const std::size_t max_po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * p.head_dim * sizeof(float);
+                const std::size_t max_ml_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * 2u * sizeof(float);
+                if (!splitk_po_ || splitk_po_->size_bytes() < max_po_bytes) {
+                    auto bo = allocate(max_po_bytes, MemDomain::DeviceLocal);
+                    if (!bo) return bo.status();
+                    splitk_po_ = std::move(*bo);
+                }
+                if (!splitk_ml_ || splitk_ml_->size_bytes() < max_ml_bytes) {
+                    auto bm = allocate(max_ml_bytes, MemDomain::DeviceLocal);
+                    if (!bm) return bm.status();
+                    splitk_ml_ = std::move(*bm);
+                }
+                const uint32_t max_kv = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+                const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
+                const uint32_t span_max = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
+                const uint32_t span = (span_max > min_kv) ? (span_max - min_kv) : 0u;
+                const uint32_t max_sp = (p.n_kv_heads > 4u) ? 8u : 16u;
+                const uint32_t n_pages_est = std::max<uint32_t>(1u, kv_kpc_num_pages(span));
+                const uint32_t num_splits = capturing_graph_
+                    ? max_sp
+                    : std::max<uint32_t>(1u, std::min<uint32_t>(max_sp, (n_pages_est + 7u) >> 3u));
+                const uint32_t kpc_vbits = kv_kpc_v_bits(p.kv_dtype);
+                auto launch_dec = [&]<uint32_t HD_V>() {
+                    auto go = [&]<bool GT8, uint32_t NW>() {
+                        hipLaunchKernelGGL((si::gpu::k_attention_kpc_decode_splitk<HD_V, GT8, NW>),
+                                           dim3(p.n_kv_heads, num_splits, p.seq_q), dim3(NW * 32u), 0, stream_->handle(),
+                                           static_cast<const float*>(q.native_handle()),
+                                           static_cast<const uint8_t*>(k.native_handle()),
+                                           static_cast<const uint32_t*>(v.native_handle()),
+                                           static_cast<float*>(splitk_po_->native_handle()),
+                                           static_cast<float*>(splitk_ml_->native_handle()),
+                                           min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
+                                           scale, p.logit_softcap, p.sliding_window, kpc_vbits,
+                                           capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
+                    };
+                    if (gqa > 8u) go.template operator()<true, 8u>();
+                    else          go.template operator()<false, 8u>();
+                };
+                if      (p.head_dim == 64u)  launch_dec.template operator()<64u>();
+                else if (p.head_dim == 128u) launch_dec.template operator()<128u>();
+                else if (p.head_dim == 256u) launch_dec.template operator()<256u>();
+                else                         launch_dec.template operator()<512u>();
+                if (Status sb = check_launch(); !sb) return sb;
+                const uint32_t red_blk = std::min<uint32_t>(256u, std::max<uint32_t>(64u, p.head_dim));
+                hipLaunchKernelGGL(si::gpu::k_attention_reduce,
+                                   dim3(p.n_heads, p.seq_q), dim3(red_blk), 0, stream_->handle(),
+                                   static_cast<const float*>(splitk_po_->native_handle()),
+                                   static_cast<const float*>(splitk_ml_->native_handle()),
+                                   static_cast<float*>(out.native_handle()),
+                                   p.n_heads, p.head_dim, num_splits, kv_dt | 0x10000u);
+                if (Status rst = check_launch(); !rst) return rst;
+                if (p.out_gate) {
+                    return op_sigmoid_mul(*stream_, *p.out_gate, out,
+                                          {.rows = p.seq_q, .cols = p.n_heads * p.head_dim, .emit_f16_preq = p.emit_f16_preq});
+                }
+                return Status::ok();
+            }
+            auto launch_f32 = [&]<uint32_t BITS_V>() {
+                hipLaunchKernelGGL((si::gpu::k_attention_kpc_prefill_f32<BITS_V>),
+                                   dim3(p.seq_q, p.n_heads), dim3(32u), 0, stream_->handle(),
+                                   static_cast<const float*>(q.native_handle()),
+                                   static_cast<const uint8_t*>(k.native_handle()),
+                                   static_cast<const uint32_t*>(v.native_handle()),
+                                   static_cast<float*>(out.native_handle()),
+                                   p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim,
+                                   p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+            };
+            if      (p.kv_dtype == KVDType::K4_INT4) launch_f32.template operator()<4u>();
+            else if (p.kv_dtype == KVDType::K5_INT5) launch_f32.template operator()<5u>();
+            else                                     launch_f32.template operator()<6u>();
+            if (Status sb = check_launch(); !sb) return sb;
+            if (p.out_gate) {
+                return op_sigmoid_mul(*stream_, *p.out_gate, out,
+                                      {.rows = p.seq_q, .cols = p.n_heads * p.head_dim, .emit_f16_preq = p.emit_f16_preq});
+            }
+            return Status::ok();
+        }
 
         if (p.seq_q <= 16u) {
             const std::size_t max_po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * p.head_dim * sizeof(float);

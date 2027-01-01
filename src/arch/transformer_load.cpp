@@ -816,9 +816,13 @@ struct ModelLoader {
             if (model->cfg_.is_hy4_flash() || model->cfg_.is_gdn_layer(phys) ||
                 model->cfg_.layer_num_kv_heads(phys) == 0u || src_l != l) continue;
             const uint32_t lhd = model->cfg_.layer_hd(phys);
-            const uint64_t per_tok = static_cast<uint64_t>(model->cfg_.layer_num_kv_heads(phys)) *
-                (kv_k_head_stride_bytes(dt, lhd) + kv_v_head_stride_bytes(dt, lhd));
-            total += kv_toks * per_tok;
+            const uint32_t lkvh = model->cfg_.layer_num_kv_heads(phys);
+            if (kv_dtype_is_kpc(dt)) {
+                total += static_cast<uint64_t>(kv_kpc_num_pages(static_cast<uint32_t>(kv_toks))) * lkvh * kv_kpc_page_head_bytes(dt, lhd) +
+                         kv_toks * lkvh * kv_v_head_stride_bytes(dt, lhd);
+            } else {
+                total += kv_toks * lkvh * (kv_k_head_stride_bytes(dt, lhd) + kv_v_head_stride_bytes(dt, lhd));
+            }
         }
         return total;
     }
@@ -968,8 +972,8 @@ struct ModelLoader {
 
     AutoKvSelection select_auto_kv_plan_for_budget(uint32_t kv_max, bool post_weights) const {
         const uint64_t kv_b8 = est_kv_bytes_for_dtype(KVDType::Q8_INT8, kv_max);
-        const uint64_t kv_b6 = est_kv_bytes_for_dtype(KVDType::Q8_INT6, kv_max);
-        const uint64_t kv_b4 = est_kv_bytes_for_dtype(KVDType::Q8_INT4, kv_max);
+        const uint64_t kv_b6 = est_kv_bytes_for_dtype(KVDType::K6_INT6, kv_max);
+        const uint64_t kv_b4 = est_kv_bytes_for_dtype(KVDType::K4_INT4, kv_max);
         uint64_t free_mem = 0u, total_mem = 0u;
         if (emb_dev_is_gpu) {
             for (Device* d : plan.active_devices) {
@@ -1036,7 +1040,7 @@ struct ModelLoader {
         hints.high_sensitivity = (cfg.attn_logit_softcapping > 0.0f) || (max_hd >= 256u);
         hints.is_moe = cfg.is_moe();
         hints.is_hybrid_recurrent = (n_non_attn_layers > 0u && n_attn_layers > 0u);
-        hints.eff_read_bytes_qs6 = est_effective_kv_read_bytes(KVDType::Q8_INT6, kv_max);
+        hints.eff_read_bytes_qs6 = est_effective_kv_read_bytes(KVDType::K6_INT6, kv_max);
         if (plan.embed_device) {
             const auto& di = plan.embed_device->info();
             hints.has_fast_int4_decode = plan.embed_device->qs_caps().has_sm120_e0m3;
@@ -1085,10 +1089,11 @@ struct ModelLoader {
             lin[l].is_sparse_hybrid = hints.is_hybrid_recurrent;
             lin[l].high_sens_arch   = (cfg.attn_logit_softcapping > 0.0f) || (lhd >= 256u);
             lin[l].gqa_fanout       = (lkvh > 0u) ? (cfg.num_heads / lkvh) : 1u;
+            const uint64_t kpc_k_b  = static_cast<uint64_t>(kv_kpc_num_pages(static_cast<uint32_t>(kv_toks))) * lkvh * kv_kpc_page_head_bytes(KVDType::K6_INT6, lhd);
             lin[l].bytes_qs8        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT8, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT8, lhd));
-            lin[l].bytes_qs6        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT6, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT6, lhd));
-            lin[l].bytes_qs5        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT5, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT5, lhd));
-            lin[l].bytes_qs4        = kv_toks * lkvh * (kv_k_head_stride_bytes(KVDType::Q8_INT4, lhd) + kv_v_head_stride_bytes(KVDType::Q8_INT4, lhd));
+            lin[l].bytes_qs6        = kpc_k_b + kv_toks * lkvh * kv_v_head_stride_bytes(KVDType::K6_INT6, lhd);
+            lin[l].bytes_qs5        = kpc_k_b + kv_toks * lkvh * kv_v_head_stride_bytes(KVDType::K5_INT5, lhd);
+            lin[l].bytes_qs4        = kpc_k_b + kv_toks * lkvh * kv_v_head_stride_bytes(KVDType::K4_INT4, lhd);
 
             const std::string g_pre  = "blk." + std::to_string(phys) + ".";
             const std::string h_pre  = "model.layers." + std::to_string(phys) + ".";
@@ -1130,10 +1135,10 @@ struct ModelLoader {
         }
         const uint32_t n_act = lplan.n_qs8 + lplan.n_qs6 + lplan.n_qs5 + lplan.n_qs4;
         const double avg_b_hd = (n_act > 0u)
-            ? (static_cast<double>(lplan.n_qs8) * 272.0 + static_cast<double>(lplan.n_qs6) * 252.0 +
-               static_cast<double>(lplan.n_qs5) * 236.0 + static_cast<double>(lplan.n_qs4) * 220.0) / static_cast<double>(n_act)
-            : 252.0;
-        SI_LOG_INFO("qs_auto: sensitivity-driven per-layer plan [qs8=%u, qs6=%u, qs5=%u, qs4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB, qs8=%.1f, qs6=%.1f, qs4=%.1f, kv_budget=%.1f MiB, w_sampled=%u/%u, swa=%d, hybrid=%d, capped=%d, mode=%s)",
+            ? (static_cast<double>(lplan.n_qs8) * 272.0 + static_cast<double>(lplan.n_qs6) * 216.0 +
+               static_cast<double>(lplan.n_qs5) * 200.0 + static_cast<double>(lplan.n_qs4) * 184.0) / static_cast<double>(n_act)
+            : 216.0;
+        SI_LOG_INFO("qs_auto: sensitivity-driven per-layer plan [qs8=%u, sk6=%u, sk5=%u, sk4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB, qs8=%.1f, sk6=%.1f, sk4=%.1f, kv_budget=%.1f MiB, w_sampled=%u/%u, swa=%d, hybrid=%d, capped=%d, mode=%s)",
                     lplan.n_qs8, lplan.n_qs6, lplan.n_qs5, lplan.n_qs4, kv_dtype_name(lplan.representative), avg_b_hd,
                     static_cast<double>(lplan.total_bytes) / (1024.0 * 1024.0),
                     static_cast<double>(kv_b8) / (1024.0 * 1024.0),
@@ -1173,6 +1178,7 @@ struct ModelLoader {
         model->qs_auto_live_res_ratios_.assign(layer_kv_dtypes.size(), 0.0f);
         model->qs_auto_layer_live_probed_.assign(layer_kv_dtypes.size(), 0u);
         model->qs_auto_live_adapted_count_ = 0u;
+        model->qs_auto_last_h_rms_ = 0.0f;
         model->qs_auto_last_active_slot_ = 0u;
         model->qs_auto_any_adaptable_ = false;
         for (std::size_t i = 0u; i < layer_kv_dtypes.size(); ++i) {

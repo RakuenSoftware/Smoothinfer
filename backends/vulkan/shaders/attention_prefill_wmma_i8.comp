@@ -59,12 +59,13 @@ const bool IS_INT5       = (KV_DT == 17u);
 const bool IS_INT6       = (KV_DT == 18u);
 const bool IS_INT56      = (IS_INT5 || IS_INT6);
 const bool IS_Q8_BLK32_V = (KV_DT == 19u || KV_DT == 20u);
+const bool IS_KPC        = (KV_DT == 21u || KV_DT == 22u || KV_DT == 23u);
 const uint K_DT      = IS_F16_K ? 1u : (IS_Q8_K ? 9u : KV_DT);
 const uint V_DT      = (KV_DT == 9u) ? 5u
                      : (IS_INT4_1P ? 15u : (IS_INT4_2P ? 11u : (IS_INT4_J2P ? 13u
                      : (IS_INT5 ? 17u : (IS_INT6 ? 18u : (IS_Q8_BLK32_V ? 9u : KV_DT))))));
-const bool K_BLK32   = (KV_DT >= 6u && KV_DT <= 9u) || IS_INT4_V || IS_INT56 || IS_Q8_BLK32_V;
-const bool V_BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u || IS_Q8_BLK32_V);
+const bool K_BLK32   = (KV_DT >= 6u && KV_DT <= 9u) || IS_INT4_V || IS_INT56 || IS_Q8_BLK32_V || IS_KPC;
+const bool V_BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u || IS_Q8_BLK32_V || IS_KPC);
 const uint DAT_W4    = HD >> 3u;
 const uint HD_U32    = HD >> 2u;                               // 16, 32, 64, 128
 const uint QTILES    = HD >> 4u;                               // 4, 8, 16, 32
@@ -266,6 +267,44 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
             uint dat = base_w + sc_w9 + (blk << 3u);
             w0 = V[dat + 0u]; w1 = V[dat + 1u]; w2 = V[dat + 2u]; w3 = V[dat + 3u];
             w4 = V[dat + 4u]; w5 = V[dat + 5u]; w6 = V[dat + 6u]; w7 = V[dat + 7u];
+        } else if (V_DT == 21u || V_DT == 22u || V_DT == 23u) {
+            uint nblk32 = (HD + 31u) >> 5u;
+            uint v_sc_w = ((nblk32 * 2u) + 3u) >> 2u;
+            uint v_lo_w = (((HD + 1u) >> 1u) + 3u) >> 2u;
+            vec2 h2 = unpackHalf2x16(V[base_w + (blk >> 1u)]);
+            sc = ((blk & 1u) == 0u) ? h2.x : h2.y;
+            uint vlo_b = base_w + v_sc_w + (blk << 2u);
+            uint l0 = V[vlo_b + 0u], l1 = V[vlo_b + 1u], l2 = V[vlo_b + 2u], l3 = V[vlo_b + 3u];
+            if (V_DT == 21u) {
+                // Borrow-free SWAR u4 -> s8 (u - 8) across 4 bytes:
+                uint m8 = 0x80808080u, s8 = 0x08080808u;
+                uint u0 = (l0 & 0xFu) | (((l0>>4u)&0xFu)<<8u) | (((l0>>8u)&0xFu)<<16u) | (((l0>>12u)&0xFu)<<24u);
+                uint u1 = ((l0>>16u)&0xFu) | (((l0>>20u)&0xFu)<<8u) | (((l0>>24u)&0xFu)<<16u) | (((l0>>28u)&0xFu)<<24u);
+                uint u2 = (l1 & 0xFu) | (((l1>>4u)&0xFu)<<8u) | (((l1>>8u)&0xFu)<<16u) | (((l1>>12u)&0xFu)<<24u);
+                uint u3 = ((l1>>16u)&0xFu) | (((l1>>20u)&0xFu)<<8u) | (((l1>>24u)&0xFu)<<16u) | (((l1>>28u)&0xFu)<<24u);
+                uint u4 = (l2 & 0xFu) | (((l2>>4u)&0xFu)<<8u) | (((l2>>8u)&0xFu)<<16u) | (((l2>>12u)&0xFu)<<24u);
+                uint u5 = ((l2>>16u)&0xFu) | (((l2>>20u)&0xFu)<<8u) | (((l2>>24u)&0xFu)<<16u) | (((l2>>28u)&0xFu)<<24u);
+                uint u6 = (l3 & 0xFu) | (((l3>>4u)&0xFu)<<8u) | (((l3>>8u)&0xFu)<<16u) | (((l3>>12u)&0xFu)<<24u);
+                uint u7 = ((l3>>16u)&0xFu) | (((l3>>20u)&0xFu)<<8u) | (((l3>>24u)&0xFu)<<16u) | (((l3>>28u)&0xFu)<<24u);
+                w0 = ((u0 | m8) - s8) ^ m8; w1 = ((u1 | m8) - s8) ^ m8;
+                w2 = ((u2 | m8) - s8) ^ m8; w3 = ((u3 | m8) - s8) ^ m8;
+                w4 = ((u4 | m8) - s8) ^ m8; w5 = ((u5 | m8) - s8) ^ m8;
+                w6 = ((u6 | m8) - s8) ^ m8; w7 = ((u7 | m8) - s8) ^ m8;
+            } else {
+                uint vhi_b = base_w + v_sc_w + v_lo_w;
+                bool is5 = (V_DT == 22u);
+                uint hi1  = is5 ? V[vhi_b + blk] : 0u;
+                uint hi2a = is5 ? 0u : V[vhi_b + blk * 2u + 0u];
+                uint hi2b = is5 ? 0u : V[vhi_b + blk * 2u + 1u];
+                w0 = kv_int56_unpack4_swar(l0,        is5 ? hi1        : hi2a,        is5);
+                w1 = kv_int56_unpack4_swar(l0 >> 16u, is5 ? (hi1>> 4u) : (hi2a>> 8u), is5);
+                w2 = kv_int56_unpack4_swar(l1,        is5 ? (hi1>> 8u) : (hi2a>>16u), is5);
+                w3 = kv_int56_unpack4_swar(l1 >> 16u, is5 ? (hi1>>12u) : (hi2a>>24u), is5);
+                w4 = kv_int56_unpack4_swar(l2,        is5 ? (hi1>>16u) : hi2b,        is5);
+                w5 = kv_int56_unpack4_swar(l2 >> 16u, is5 ? (hi1>>20u) : (hi2b>> 8u), is5);
+                w6 = kv_int56_unpack4_swar(l3,        is5 ? (hi1>>24u) : (hi2b>>16u), is5);
+                w7 = kv_int56_unpack4_swar(l3 >> 16u, is5 ? (hi1>>28u) : (hi2b>>24u), is5);
+            }
         } else if (V_DT == 5u) {
             float hsc = uintBitsToFloat(V[base_w]) * 0.5;
             uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
@@ -318,9 +357,9 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
     }
 }
 
-const bool DO_K_RHT = (KV_DT == 15u || KV_DT == 17u || KV_DT == 18u || KV_DT == 19u);
+const bool DO_K_RHT = (KV_DT == 15u || KV_DT == 17u || KV_DT == 18u || KV_DT == 19u || IS_KPC);
 const uint V_RHT_BLK = (KV_DT == 15u || KV_DT == 16u || KV_DT == 17u || KV_DT == 18u) ? 16u
-                     : ((KV_DT == 19u || KV_DT == 20u) ? 32u : 0u);
+                     : ((KV_DT == 19u || KV_DT == 20u || IS_KPC) ? 32u : 0u);
 
 float rht32_lane_fwd(float v, uint d) {
     if (sign_bit(d)) v = -v;
@@ -329,6 +368,81 @@ float rht32_lane_fwd(float v, uint d) {
         v = ((d & st) != 0u) ? (o - v) : (v + o);
     }
     return v * 0.17677669529663688;
+}
+
+// Cooperative 1-pass KPC 6-bit K page loader -> in-place RHT-32 + INT8 re-quant into s_KV!
+// Eliminates 32x redundant zp/sc loads and 8x-16x redundant uncoalesced lo/hi global loads.
+void load_kpc_k_page_coop(uint pg, uint kv_h, uint tile_n, uint tid, uint warp, uint lane, uint lane_base4, uint total_kb) {
+    uint pg_base = (pg * pc.n_kv_heads + kv_h) * (HD * 7u);
+    uint lo_base = pg_base + HD;
+    uint hi_base = pg_base + HD * 5u;
+    uint hd2 = HD >> 1u;
+    uint ch4 = lane & 3u;
+    // Step 1: Load zp[0..HD-1] and sc[0..HD-1] ONCE into s_C[0..2*HD-1]
+    for (uint p = tid; p < hd2; p += THREADS) {
+        vec2 zp2 = unpackHalf2x16(K[pg_base + p]);
+        vec2 sc2 = unpackHalf2x16(K[pg_base + hd2 + p]);
+        s_C[p * 2u + 0u]      = floatBitsToInt(zp2.x);
+        s_C[p * 2u + 1u]      = floatBitsToInt(zp2.y);
+        s_C[HD + p * 2u + 0u] = floatBitsToInt(sc2.x);
+        s_C[HD + p * 2u + 1u] = floatBitsToInt(sc2.y);
+    }
+    // Step 2: Each 4-lane group loads 4 channels x 32 tokens ONCE and transposes u8 into s_KV[slot][c4]
+    uint n_g4 = (tile_n + 3u) >> 2u;
+    for (uint d = tid; d < HD; d += THREADS) {
+        uint c4  = d >> 2u;
+        uint lo0 = K[lo_base + d * 4u + 0u];
+        uint lo1 = (n_g4 > 2u) ? K[lo_base + d * 4u + 1u] : 0u;
+        uint lo2 = (n_g4 > 4u) ? K[lo_base + d * 4u + 2u] : 0u;
+        uint lo3 = (n_g4 > 6u) ? K[lo_base + d * 4u + 3u] : 0u;
+        uint hi0 = K[hi_base + d * 2u + 0u];
+        uint hi1 = (n_g4 > 4u) ? K[hi_base + d * 2u + 1u] : 0u;
+        for (uint g4 = 0u; g4 < 8u; ++g4) {
+            if (g4 < n_g4) {
+                uint lo_sel = (g4 < 2u) ? lo0 : ((g4 < 4u) ? lo1 : ((g4 < 6u) ? lo2 : lo3));
+                uint lw = ((g4 & 1u) == 0u) ? lo_sel : (lo_sel >> 16u);
+                uint hw = ((g4 < 4u) ? hi0 : hi1) >> ((g4 & 3u) * 8u);
+                uint u0 = ( lw         & 0xFu) | (((hw      ) & 3u) << 4u);
+                uint u1 = ((lw >>  4u) & 0xFu) | (((hw >> 2u) & 3u) << 4u);
+                uint u2 = ((lw >>  8u) & 0xFu) | (((hw >> 4u) & 3u) << 4u);
+                uint u3 = ((lw >> 12u) & 0xFu) | (((hw >> 6u) & 3u) << 4u);
+                uint u4 = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
+                uint w0 = subgroupShuffle(u4, lane_base4 + 0u);
+                uint w1 = subgroupShuffle(u4, lane_base4 + 1u);
+                uint w2 = subgroupShuffle(u4, lane_base4 + 2u);
+                uint w3 = subgroupShuffle(u4, lane_base4 + 3u);
+                uint sh = ch4 * 8u;
+                s_KV[(g4 * 4u + ch4) * HD_U32 + c4] = ((w0 >> sh) & 0xFFu)
+                                                    | (((w1 >> sh) & 0xFFu) << 8u)
+                                                    | (((w2 >> sh) & 0xFFu) << 16u)
+                                                    | (((w3 >> sh) & 0xFFu) << 24u);
+            }
+        }
+    }
+    barrier();
+    // Step 3: Per-warp in-place dequant + RHT-32 + INT8 quant from s_KV -> s_KV
+    for (uint b_idx = warp; b_idx < total_kb; b_idx += WG_Y) {
+        uint kt = b_idx / K_SC_BLKS, blk = b_idx % K_SC_BLKS;
+        if (kt < tile_n) {
+            uint d = (blk << 5u) + lane;
+            uint u = (s_KV[kt * HD_U32 + (d >> 2u)] >> (ch4 * 8u)) & 0xFFu;
+            subgroupBarrier();
+            float kv = fma(float(u), intBitsToFloat(s_C[HD + d]), intBitsToFloat(s_C[d]));
+            float kr = rht32_lane_fwd(kv, d);
+            float am = subgroupMax(abs(kr));
+            float ksc = am * (1.0 / 127.0);
+            float inv = (ksc > 0.0) ? (1.0 / ksc) : 0.0;
+            if (lane == 0u) s_kvblk[blk * 32u + kt] = ksc;
+            uint hb = uint(clamp(int(round(kr * inv)), -127, 127)) & 0xFFu;
+            uint hpk = hb | (subgroupShuffle(hb, lane_base4 + 1u) << 8u)
+                          | (subgroupShuffle(hb, lane_base4 + 2u) << 16u)
+                          | (subgroupShuffle(hb, lane_base4 + 3u) << 24u);
+            if (ch4 == 0u) s_KV[kt * HD_U32 + (d >> 2u)] = hpk;
+        } else {
+            if (lane == 0u) s_kvblk[blk * 32u + kt] = 0.0;
+            if (ch4 == 0u) s_KV[kt * HD_U32 + ((blk << 3u) + (lane >> 2u))] = 0u;
+        }
+    }
 }
 
 void main() {
@@ -461,29 +575,62 @@ void main() {
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> zeroC =
         coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
 
-    for (uint t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
-        uint tile_n = min(32u, wg_max_kv - t0);
+    uint kpc_p_beg = (wg_max_kv > wg_min_kv) ? ((wg_min_kv == 0u) ? 0u : (((wg_min_kv - 1u) >> 5u) + 1u)) : 0u;
+    uint kpc_p_end = (wg_max_kv > wg_min_kv) ? (((wg_max_kv <= 1u) ? 0u : (((wg_max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
+    uint n_kv_tiles = IS_KPC ? (kpc_p_end - kpc_p_beg) : ((wg_max_kv > wg_min_kv) ? ((wg_max_kv - wg_min_kv + 31u) >> 5u) : 0u);
+
+    for (uint kv_it = 0u; kv_it < n_kv_tiles; ++kv_it) {
+        uint pg = kpc_p_beg + kv_it;
+        uint t0 = IS_KPC ? ((pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u)) : (wg_min_kv + (kv_it << 5u));
+        uint pg_len_i = IS_KPC ? ((pg == 0u) ? 1u : 32u) : 32u;
+        uint tile_n = min(pg_len_i, wg_max_kv - t0);
 
         // 2a/2b. Load K tile & Native INT8 Cooperative Matrix S = Q_i8 @ K_i8^T (2-pass K_lo for F16 K!)
         uint total_kb = 32u * K_SC_BLKS;
         uint k_passes = IS_F16_K ? 2u : 1u;
-        if (SPLIT_D == 1u) {
+        if (IS_KPC && pg == 0u) {
+            uint pg_base = kv_h * (HD * 7u);
+            for (uint d = tid; d < HD; d += THREADS) {
+                uint p = d >> 1u;
+                uint hsh = (d & 1u) * 16u;
+                s_C[d] = floatBitsToInt(unpackHalf2x16((K[pg_base + p] >> hsh) & 0xFFFFu).x);
+            }
+            barrier();
+            for (uint r = warp; r < BR; r += WG_Y) {
+                uint tq = q0 + (r >> G_SHIFT);
+                uint h  = h_base + (r & G_MASK);
+                float acc = 0.0;
+                if (tq < pc.seq_q && h < pc.n_heads) {
+                    uint q_base = (tq * pc.n_heads + h) * HD;
+                    for (uint d = lane; d < HD; d += 32u) {
+                        acc = fma(Q[q_base + d], intBitsToFloat(s_C[d]), acc);
+                    }
+                    acc = subgroupAdd(acc);
+                }
+                if (lane == 0u) s_S[r * 32u + 0u] = acc;
+            }
+            barrier();
+        } else if (SPLIT_D == 1u) {
             float s0[8], s1[8];
             for (uint e = 0u; e < 8u; ++e) { s0[e] = 0.0; s1[e] = 0.0; }
             for (uint kp = 0u; kp < k_passes; ++kp) {
-                for (uint idx = tid; idx < total_kb; idx += THREADS) {
-                    uint kt = idx / K_SC_BLKS, blk = idx % K_SC_BLKS;
-                    if (kt < tile_n) {
-                        unpack_blk_k(t0 + kt, kv_h, h_words_k, blk, kt, kp);
-                    } else {
-                        s_kvblk[blk * 32u + kt] = 0.0;
-                        if (K_BLK32) {
-                            uint dst = kt * HD_U32 + (blk << 3u);
-                            s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
-                            s_KV[dst + 4u] = 0u; s_KV[dst + 5u] = 0u; s_KV[dst + 6u] = 0u; s_KV[dst + 7u] = 0u;
+                if (IS_KPC) {
+                    load_kpc_k_page_coop(pg, kv_h, tile_n, tid, warp, lane, lane_base4, total_kb);
+                } else {
+                    for (uint idx = tid; idx < total_kb; idx += THREADS) {
+                        uint kt = idx / K_SC_BLKS, blk = idx % K_SC_BLKS;
+                        if (kt < tile_n) {
+                            unpack_blk_k(t0 + kt, kv_h, h_words_k, blk, kt, kp);
                         } else {
-                            uint dst = kt * HD_U32 + (blk << 2u);
-                            s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
+                            s_kvblk[blk * 32u + kt] = 0.0;
+                            if (K_BLK32) {
+                                uint dst = kt * HD_U32 + (blk << 3u);
+                                s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
+                                s_KV[dst + 4u] = 0u; s_KV[dst + 5u] = 0u; s_KV[dst + 6u] = 0u; s_KV[dst + 7u] = 0u;
+                            } else {
+                                uint dst = kt * HD_U32 + (blk << 2u);
+                                s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
+                            }
                         }
                     }
                 }
@@ -586,19 +733,23 @@ void main() {
             uint blk_beg  = (SPLIT_D == 4u) ? (d_half * (K_SC_BLKS >> 1u)) : 0u;
             uint blk_end  = (SPLIT_D == 4u) ? (blk_beg + (K_SC_BLKS >> 1u)) : K_SC_BLKS;
             for (uint kp = 0u; kp < k_passes; ++kp) {
-                for (uint idx = tid; idx < total_kb; idx += THREADS) {
-                    uint kt = idx / K_SC_BLKS, blk = idx % K_SC_BLKS;
-                    if (kt < tile_n) {
-                        unpack_blk_k(t0 + kt, kv_h, h_words_k, blk, kt, kp);
-                    } else {
-                        s_kvblk[blk * 32u + kt] = 0.0;
-                        if (K_BLK32) {
-                            uint dst = kt * HD_U32 + (blk << 3u);
-                            s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
-                            s_KV[dst + 4u] = 0u; s_KV[dst + 5u] = 0u; s_KV[dst + 6u] = 0u; s_KV[dst + 7u] = 0u;
+                if (IS_KPC) {
+                    load_kpc_k_page_coop(pg, kv_h, tile_n, tid, warp, lane, lane_base4, total_kb);
+                } else {
+                    for (uint idx = tid; idx < total_kb; idx += THREADS) {
+                        uint kt = idx / K_SC_BLKS, blk = idx % K_SC_BLKS;
+                        if (kt < tile_n) {
+                            unpack_blk_k(t0 + kt, kv_h, h_words_k, blk, kt, kp);
                         } else {
-                            uint dst = kt * HD_U32 + (blk << 2u);
-                            s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
+                            s_kvblk[blk * 32u + kt] = 0.0;
+                            if (K_BLK32) {
+                                uint dst = kt * HD_U32 + (blk << 3u);
+                                s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
+                                s_KV[dst + 4u] = 0u; s_KV[dst + 5u] = 0u; s_KV[dst + 6u] = 0u; s_KV[dst + 7u] = 0u;
+                            } else {
+                                uint dst = kt * HD_U32 + (blk << 2u);
+                                s_KV[dst + 0u] = 0u; s_KV[dst + 1u] = 0u; s_KV[dst + 2u] = 0u; s_KV[dst + 3u] = 0u;
+                            }
                         }
                     }
                 }

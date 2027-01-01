@@ -1,0 +1,193 @@
+#version 450
+// GQA-Shared Split-K Attention Stage 1 for KPC (K4_INT4 / K5_INT5 / K6_INT6).
+// 4 query heads per workgroup share the SAME KPC K pages and V tokens (4x L1 hit amplification!).
+// Subgroup-size-agnostic (works identically on Intel ANV SIMD16 and AMD RADV Wave32/64).
+// Grid: (n_kv_heads * ceil(gqa/4), num_splits, seq_q), local_size = (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint  K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint  V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPartialO  { float PartialO[]; };
+layout(set = 0, binding = 4) writeonly buffer BufPartialML { float PartialML[]; };
+
+layout(push_constant) uniform Push {
+    uint min_kv;
+    uint max_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    float scale;
+    float logit_softcap;
+    uint kv_dtype;
+    uint sliding_window;
+    uint causal;
+    uint seq_kv;
+} pc;
+
+shared float s_q[4][512];
+shared float s_red[4][32];
+shared float s_w[4][32];
+
+#include "quant_common.glsl"
+
+void main() {
+    uint gqa = pc.n_heads / pc.n_kv_heads;
+    uint grps_per_kvh = (gqa + 3u) >> 2u;
+    uint kv_h = gl_WorkGroupID.x / grps_per_kvh;
+    uint grp  = gl_WorkGroupID.x % grps_per_kvh;
+    uint sp   = gl_WorkGroupID.y;
+    uint qi   = gl_WorkGroupID.z;
+    if (kv_h >= pc.n_kv_heads || sp >= pc.num_splits) return;
+
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint ly   = gl_LocalInvocationID.y; // 0..3
+    uint gh   = grp * 4u + ly;
+    bool h_valid = (gh < gqa);
+    uint h    = kv_h * gqa + gh;
+    uint hd   = pc.head_dim;
+
+    uint max_kv = pc.max_kv;
+    uint min_kv = pc.min_kv;
+    if (qi > 0u && pc.causal != 0u) {
+        max_kv = min(pc.seq_kv, max_kv + qi);
+        min_kv = (pc.sliding_window > 0u && max_kv > pc.sliding_window) ? (max_kv - pc.sliding_window) : 0u;
+    }
+
+    uint slot_idx = (qi * pc.n_heads + h) * pc.num_splits + sp;
+    uint p_start = (max_kv > min_kv) ? ((min_kv == 0u) ? 0u : (((min_kv - 1u) >> 5u) + 1u)) : 0u;
+    uint p_end   = (max_kv > min_kv) ? (((max_kv <= 1u) ? 0u : (((max_kv - 2u) >> 5u) + 1u)) + 1u) : 0u;
+    uint n_pages = (p_end > p_start) ? (p_end - p_start) : 0u;
+    uint pages_per_sp = (n_pages + pc.num_splits - 1u) / pc.num_splits;
+    uint sp_p0 = p_start + sp * pages_per_sp;
+    uint sp_p1 = min(p_end, sp_p0 + pages_per_sp);
+
+    if (sp_p0 >= sp_p1) {
+        if (h_valid && lane == 0u) {
+            PartialML[slot_idx * 2u + 0u] = -3.402823466e+38;
+            PartialML[slot_idx * 2u + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint q_base = (qi * pc.n_heads + h) * hd;
+    uint n_b32  = (hd + 31u) >> 5u;
+    float o_reg[16];
+    for (uint b = 0u; b < n_b32; ++b) {
+        uint d = (b << 5u) + lane;
+        if (d < hd) s_q[ly][d] = h_valid ? (Q[q_base + d] * pc.scale) : 0.0;
+        o_reg[b] = 0.0;
+    }
+    barrier();
+
+    uint bits = (pc.kv_dtype == 21u) ? 4u : ((pc.kv_dtype == 22u) ? 5u : 6u);
+    int kHalf = 1 << int(bits - 1u);
+    uint pg_words = hd * 7u;
+    uint hd2 = hd >> 1u;
+
+    uint h_words_v = kv_head_words(pc.kv_dtype, hd);
+    uint v_sc_w    = ((((hd + 31u) >> 5u) * 2u) + 3u) >> 2u;
+    uint v_lo_w    = (((hd + 1u) >> 1u) + 3u) >> 2u;
+
+    uint lo_word_idx = lane >> 3u;
+    uint lo_shift    = (lane & 7u) * 4u;
+    uint hi2_word    = lane >> 4u;
+    uint hi2_shift   = (lane & 15u) * 2u;
+
+    float m_run = -3.402823466e+38;
+    float l_run = 0.0;
+
+    for (uint pg = sp_p0; pg < sp_p1; ++pg) {
+        uint pt0     = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+        uint pg_len  = (pg == 0u) ? 1u : 32u;
+        uint pg_base = (pg * pc.n_kv_heads + kv_h) * pg_words;
+        uint lo_base = pg_base + hd;
+        uint hi_base = pg_base + hd * 5u;
+
+        float sc_t = 0.0;
+        if (h_valid) {
+            for (uint p = 0u; p < hd2; ++p) {
+                vec2 zp2 = unpackHalf2x16(K[pg_base + p]);
+                uint d0 = p << 1u;
+                uint d1 = d0 + 1u;
+                if (pg == 0u) {
+                    sc_t = fma(s_q[ly][d0], zp2.x, sc_t);
+                    sc_t = fma(s_q[ly][d1], zp2.y, sc_t);
+                } else {
+                    vec2 sc2 = unpackHalf2x16(K[pg_base + hd2 + p]);
+                    uint u0 = ((K[lo_base + d0 * 4u + lo_word_idx] >> lo_shift) & 0x0Fu) |
+                              (((K[hi_base + d0 * 2u + hi2_word] >> hi2_shift) & 3u) << 4u);
+                    uint u1 = ((K[lo_base + d1 * 4u + lo_word_idx] >> lo_shift) & 0x0Fu) |
+                              (((K[hi_base + d1 * 2u + hi2_word] >> hi2_shift) & 3u) << 4u);
+                    sc_t = fma(s_q[ly][d0], fma(float(u0), sc2.x, zp2.x), sc_t);
+                    sc_t = fma(s_q[ly][d1], fma(float(u1), sc2.y, zp2.y), sc_t);
+                }
+            }
+        }
+
+        uint t_lane = pt0 + lane;
+        bool valid  = h_valid && (lane < pg_len) && (t_lane >= min_kv && t_lane < max_kv);
+        float sg = valid ? ((pc.logit_softcap > 0.0) ? pc.logit_softcap * tanh(sc_t / pc.logit_softcap) : sc_t) : -3.402823466e+38;
+        s_red[ly][lane] = sg;
+        barrier();
+        for (uint st = 16u; st > 0u; st >>= 1u) {
+            if (lane < st) s_red[ly][lane] = max(s_red[ly][lane], s_red[ly][lane + st]);
+            barrier();
+        }
+        float mp = s_red[ly][0];
+        bool has_mp = (mp > -1.0e30);
+        float m_new = has_mp ? max(m_run, mp) : m_run;
+        float alpha = (has_mp && m_run > -1.0e30) ? exp(m_run - m_new) : (has_mp ? 0.0 : 1.0);
+        float wt    = (has_mp && valid && sg > -1.0e30) ? exp(sg - m_new) : 0.0;
+        if (has_mp && alpha != 1.0) {
+            for (uint b = 0u; b < n_b32; ++b) o_reg[b] *= alpha;
+        }
+        if (has_mp) m_run = m_new;
+        s_w[ly][lane]   = wt;
+        s_red[ly][lane] = wt;
+        barrier();
+        for (uint st = 16u; st > 0u; st >>= 1u) {
+            if (lane < st) s_red[ly][lane] += s_red[ly][lane + st];
+            barrier();
+        }
+        if (has_mp) l_run = fma(l_run, alpha, s_red[ly][0]);
+
+        uint s_begin = (min_kv > pt0) ? (min_kv - pt0) : 0u;
+        uint s_end   = min(pg_len, max_kv - pt0);
+        if (h_valid) {
+            for (uint s = s_begin; s < s_end; ++s) {
+                float ws = s_w[ly][s];
+                if (ws == 0.0) continue;
+                uint tok = pt0 + s;
+                uint vp_base  = (tok * pc.n_kv_heads + kv_h) * h_words_v;
+                uint vlo_base = vp_base + v_sc_w;
+                uint vhi_base = vlo_base + v_lo_w;
+                for (uint b = 0u; b < n_b32; ++b) {
+                    uint d = (b << 5u) + lane;
+                    if (d < hd) {
+                        uint sc_w_val = V[vp_base + (b >> 1u)];
+                        float sc_v = unpackHalf2x16((sc_w_val >> ((b & 1u) * 16u)) & 0xFFFFu).x;
+                        uint uv = (V[vlo_base + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+                        if (bits == 5u)      uv |= ((V[vhi_base + (d >> 5u)] >> (d & 31u)) & 1u) << 4u;
+                        else if (bits == 6u) uv |= ((V[vhi_base + (d >> 4u)] >> ((d & 15u) * 2u)) & 3u) << 4u;
+                        o_reg[b] = fma(ws, float(int(uv) - kHalf) * sc_v, o_reg[b]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (h_valid) {
+        if (lane == 0u) {
+            PartialML[slot_idx * 2u + 0u] = (l_run > 0.0) ? m_run : -3.402823466e+38;
+            PartialML[slot_idx * 2u + 1u] = l_run;
+        }
+        uint po_base = slot_idx * hd;
+        for (uint b = 0u; b < n_b32; ++b) {
+            uint d = (b << 5u) + lane;
+            if (d < hd) PartialO[po_base + d] = o_reg[b];
+        }
+    }
+}

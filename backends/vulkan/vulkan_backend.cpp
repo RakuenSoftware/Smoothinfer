@@ -66,7 +66,12 @@
 #include "gemm_quant_nvfp4_wmma_spv.hpp"
 #include "gemm_dense_gemv_spv.hpp"
 #include "gemm_spv.hpp"
+#include "attention_kpc_splitk_spv.hpp"
+#include "attention_kpc_splitk_dp4a_spv.hpp"
+#include "attention_kpc_prefill_spv.hpp"
 #include "kv_store_spv.hpp"
+#include "kv_store_kpc_k_spv.hpp"
+#include "kv_store_kpc_v_spv.hpp"
 #include "rht_heads_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
 #include "qk_norm_rope_kv_store_spv.hpp"
@@ -1776,6 +1781,13 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
     }
     if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
     if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
+    if (!(st = create_pipeline(spirv::kv_store_kpc_k_spv, spirv::kv_store_kpc_k_spv_words, 2, 20, pipe_kv_store_kpc_k_))) return st;
+    if (!(st = create_pipeline(spirv::kv_store_kpc_v_spv, spirv::kv_store_kpc_v_spv_words, 2, 20, pipe_kv_store_kpc_v_))) return st;
+    if (!(st = create_pipeline(spirv::attention_kpc_splitk_spv, spirv::attention_kpc_splitk_spv_words, 5, 48, pipe_attention_kpc_splitk_))) return st;
+    if (has_splitk_gqa_dp4a_) {
+        (void)create_pipeline(spirv::attention_kpc_splitk_dp4a_spv, spirv::attention_kpc_splitk_dp4a_spv_words, 5, 48, pipe_attention_kpc_splitk_dp4a_, 32u);
+    }
+    if (!(st = create_pipeline(spirv::attention_kpc_prefill_spv, spirv::attention_kpc_prefill_spv_words, 4, 44, pipe_attention_kpc_prefill_))) return st;
     if (!(st = create_pipeline(spirv::rht_heads_spv, spirv::rht_heads_spv_words, 2, 16, pipe_rht_heads_))) return st;
     if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
     if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;

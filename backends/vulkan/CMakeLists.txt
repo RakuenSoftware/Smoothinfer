@@ -47,8 +47,13 @@ set(SI_VK_SHADERS
   attention_splitk
   attention_splitk_gqa
   attention_splitk_gqa_dp4a
+  attention_kpc_splitk
+  attention_kpc_splitk_dp4a
+  attention_kpc_prefill
   attention_reduce
   kv_store
+  kv_store_kpc_k
+  kv_store_kpc_v
   rht_heads
   qk_norm_rope
   qk_norm_rope_kv_store

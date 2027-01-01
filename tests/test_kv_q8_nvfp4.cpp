@@ -1188,6 +1188,180 @@ int main() {
         std::printf("  [M9] INT4 1P/2P/J2P (220/340/276/396/284/404 B/hd @ HD=128) parity across HD=64..512 PASS\n");
     }
 
+    // [M10] Paged-32 Per-Channel Affine K + RHT-32 Symmetric V (K4_INT4/K5_INT5/K6_INT6) Multi-Backend Parity:
+    //       Tests bulk prefill, incremental M=1 append crossing 32-token page boundaries (range widening!),
+    //       GPU-vs-CPU K/V encode parity, and attention output parity across HD=64/128/256 on all active devices!
+    {
+        struct KpcCase { si::KVDType dt; const char* name; uint32_t expected_b_hd; float attn_tol; };
+        const KpcCase cases[] = {
+            {si::KVDType::K6_INT6, "sk6", 216u, 0.012f},
+            {si::KVDType::K5_INT5, "sk5", 200u, 0.012f},
+            {si::KVDType::K4_INT4, "sk4", 184u, 0.012f},
+        };
+        for (const auto& tc : cases) {
+            si::KVDType parsed{};
+            check(si::parse_kv_dtype(tc.name, parsed) && parsed == tc.dt, "M10 parse_kv_dtype");
+            const std::size_t b_hd = si::kv_k_head_stride_bytes(tc.dt, 128u) + si::kv_v_head_stride_bytes(tc.dt, 128u);
+            check(b_hd == tc.expected_b_hd, "M10 B/hd contract");
+
+            for (uint32_t hd : {64u, 128u, 256u}) {
+                const uint32_t seq_kv = 67u; // crosses 3 pages: [0..31], [32..63], [64..66]
+                const uint32_t nkv = 2u;
+                const uint32_t nq  = (hd == 128u) ? 16u : 8u; // tests GQA=4 and GQA=8 (GT8 on HD=128 via 16/2=8; also test 16)
+                std::mt19937 rng(20270101u + static_cast<uint32_t>(tc.dt) * 1000u + hd);
+                std::normal_distribution<float> nd(0.0f, 1.0f);
+                std::vector<float> k_in(seq_kv * nkv * hd), v_in(seq_kv * nkv * hd);
+                for (uint32_t t = 0u; t < seq_kv; ++t) {
+                    const float spike = (t == 0u) ? 35.0f : ((t == 5u || t == 37u || t == 65u) ? 6.0f : 1.0f);
+                    for (uint32_t h = 0u; h < nkv; ++h) {
+                        for (uint32_t d = 0u; d < hd; ++d) {
+                            const float ch_scale = (d % 17u == 0u) ? 4.5f : 1.0f;
+                            k_in[(t * nkv + h) * hd + d] = nd(rng) * ch_scale * spike;
+                            v_in[(t * nkv + h) * hd + d] = nd(rng) * (d == 3u ? 3.5f : 1.0f);
+                        }
+                    }
+                }
+                const uint32_t n_pages = si::kv_kpc_num_pages(seq_kv);
+                const std::size_t k_bytes = static_cast<std::size_t>(n_pages) * nkv * si::kv_kpc_page_head_bytes(tc.dt, hd);
+                const std::size_t v_str   = si::kv_v_head_stride_bytes(tc.dt, hd);
+                const std::size_t v_bytes = static_cast<std::size_t>(seq_kv) * nkv * v_str;
+
+                // CPU reference: bulk first 40 tokens + incremental M=1 append for tokens 40..66 (tests in-place widening!)
+                auto bk_cpu = cpu->allocate(k_bytes, si::MemDomain::HostPinned);
+                auto bv_cpu = cpu->allocate(v_bytes, si::MemDomain::HostPinned);
+                auto bks_c  = cpu->allocate(k_in.size() * 4u, si::MemDomain::HostPinned);
+                auto bvs_c  = cpu->allocate(v_in.size() * 4u, si::MemDomain::HostPinned);
+                std::memcpy((*bks_c)->host_ptr(), k_in.data(), k_in.size() * 4u);
+                std::memcpy((*bvs_c)->host_ptr(), v_in.data(), v_in.size() * 4u);
+                check(cpu->op_kv_store(cpu->default_stream(), **bks_c, **bvs_c, **bk_cpu, **bv_cpu,
+                                       {40u, nkv, hd, 0u, tc.dt}).is_ok(), "M10 cpu bulk store");
+                for (uint32_t t = 40u; t < seq_kv; ++t) {
+                    auto tk = cpu->allocate(nkv * hd * 4u, si::MemDomain::HostPinned);
+                    auto tv = cpu->allocate(nkv * hd * 4u, si::MemDomain::HostPinned);
+                    std::memcpy((*tk)->host_ptr(), k_in.data() + t * nkv * hd, nkv * hd * 4u);
+                    std::memcpy((*tv)->host_ptr(), v_in.data() + t * nkv * hd, nkv * hd * 4u);
+                    check(cpu->op_kv_store(cpu->default_stream(), **tk, **tv, **bk_cpu, **bv_cpu,
+                                           {1u, nkv, hd, t, tc.dt}).is_ok(), "M10 cpu inc store");
+                }
+                std::vector<uint8_t> k_cpu_raw(k_bytes), v_cpu_raw(v_bytes);
+                std::memcpy(k_cpu_raw.data(), (*bk_cpu)->host_ptr(), k_bytes);
+                std::memcpy(v_cpu_raw.data(), (*bv_cpu)->host_ptr(), v_bytes);
+                // Verify Page-0 BOS attention-sink K (token 0) is lossless FP16 even under 35x spike!
+                {
+                    std::vector<float> k0_dec(hd);
+                    double bos_d2 = 0.0, bos_s2 = 0.0;
+                    for (uint32_t h = 0u; h < nkv; ++h) {
+                        si::kv_decode_kpc_head(tc.dt, k_cpu_raw.data(), 0u, h, nkv, hd, k0_dec.data());
+                        for (uint32_t d = 0u; d < hd; ++d) {
+                            const double orig = static_cast<double>(k_in[h * hd + d]);
+                            const double df = orig - static_cast<double>(k0_dec[d]);
+                            bos_d2 += df * df; bos_s2 += orig * orig;
+                        }
+                    }
+                    check(std::sqrt(bos_d2 / std::max(1e-12, bos_s2)) < 1.5e-3, "M10 Page-0 BOS FP16 sink exactness");
+                }
+
+                // Verify CPU decode (sq=1) and prefill (sq=67) against GPUs
+                for (uint32_t sq : {1u, 67u}) {
+                    const uint32_t pos_off = (sq == 1u) ? (seq_kv - 1u) : 0u;
+                    std::vector<float> q_in(sq * nq * hd);
+                    for (auto& x : q_in) x = nd(rng) * 0.5f;
+                    auto bq_cpu = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                    auto bo_cpu = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+                    std::memcpy((*bq_cpu)->host_ptr(), q_in.data(), q_in.size() * 4u);
+                    si::AttentionParams ap{};
+                    ap.seq_q = sq; ap.seq_kv = seq_kv; ap.n_heads = nq; ap.n_kv_heads = nkv;
+                    ap.head_dim = hd; ap.pos_offset = pos_off;
+                    ap.scale = 1.0f / std::sqrt(static_cast<float>(hd));
+                    ap.causal = true; ap.kv_dtype = tc.dt;
+                    check(cpu->op_attention(cpu->default_stream(), **bq_cpu, **bk_cpu, **bv_cpu, **bo_cpu, ap).is_ok(), "M10 cpu attn");
+                    std::vector<float> ref_o(q_in.size());
+                    std::memcpy(ref_o.data(), (*bo_cpu)->host_ptr(), ref_o.size() * 4u);
+
+                    for (si::Device* gpu : gpus) {
+                        auto gk  = gpu->allocate(k_bytes, si::MemDomain::DeviceLocal);
+                        auto gv  = gpu->allocate(v_bytes, si::MemDomain::DeviceLocal);
+                        auto gks = gpu->allocate(k_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        auto gvs = gpu->allocate(v_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        auto gq  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        auto go  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                        check(gpu->copy_to_device(**gks, 0, k_in.data(), k_in.size() * 4u).is_ok(), "M10 h2d ks");
+                        check(gpu->copy_to_device(**gvs, 0, v_in.data(), v_in.size() * 4u).is_ok(), "M10 h2d vs");
+                        // Run identical bulk(40) + incremental M=1(40..66) on GPU!
+                        check(gpu->op_kv_store(gpu->default_stream(), **gks, **gvs, **gk, **gv,
+                                               {40u, nkv, hd, 0u, tc.dt}).is_ok(), "M10 gpu bulk store");
+                        for (uint32_t t = 40u; t < seq_kv; ++t) {
+                            auto tk = gpu->allocate(nkv * hd * 4u, si::MemDomain::DeviceLocal);
+                            auto tv = gpu->allocate(nkv * hd * 4u, si::MemDomain::DeviceLocal);
+                            check(gpu->copy_to_device(**tk, 0, k_in.data() + t * nkv * hd, nkv * hd * 4u).is_ok(), "M10 h2d inc k");
+                            check(gpu->copy_to_device(**tv, 0, v_in.data() + t * nkv * hd, nkv * hd * 4u).is_ok(), "M10 h2d inc v");
+                            check(gpu->op_kv_store(gpu->default_stream(), **tk, **tv, **gk, **gv,
+                                                   {1u, nkv, hd, t, tc.dt}).is_ok(), "M10 gpu inc store");
+                        }
+                        check(gpu->synchronize().is_ok(), "M10 gpu sync store");
+                        if (sq == 1u) {
+                            // Verify GPU-encoded K & V decoded values match CPU-encoded K & V!
+                            std::vector<uint8_t> k_gpu_raw(k_bytes), v_gpu_raw(v_bytes);
+                            check(gpu->copy_from_device(k_gpu_raw.data(), **gk, 0, k_bytes).is_ok(), "M10 d2h k");
+                            check(gpu->copy_from_device(v_gpu_raw.data(), **gv, 0, v_bytes).is_ok(), "M10 d2h v");
+                            double kd2 = 0.0, ks2 = 0.0, vd2 = 0.0, vs2 = 0.0;
+                            std::vector<float> dc(hd), dg(hd);
+                            for (uint32_t t = 0u; t < seq_kv; ++t) {
+                                for (uint32_t h = 0u; h < nkv; ++h) {
+                                    si::kv_decode_kpc_head(tc.dt, k_cpu_raw.data(), t, h, nkv, hd, dc.data());
+                                    si::kv_decode_kpc_head(tc.dt, k_gpu_raw.data(), t, h, nkv, hd, dg.data());
+                                    for (uint32_t d = 0u; d < hd; ++d) {
+                                        const double df = static_cast<double>(dc[d]) - static_cast<double>(dg[d]);
+                                        kd2 += df * df; ks2 += static_cast<double>(dc[d]) * static_cast<double>(dc[d]);
+                                    }
+                                    si::kv_decode_v_head(tc.dt, v_cpu_raw.data() + (t * nkv + h) * v_str, dc.data(), hd);
+                                    si::kv_decode_v_head(tc.dt, v_gpu_raw.data() + (t * nkv + h) * v_str, dg.data(), hd);
+                                    for (uint32_t d = 0u; d < hd; ++d) {
+                                        const double df = static_cast<double>(dc[d]) - static_cast<double>(dg[d]);
+                                        vd2 += df * df; vs2 += static_cast<double>(dc[d]) * static_cast<double>(dc[d]);
+                                    }
+                                }
+                            }
+                            const double k_rel = std::sqrt(kd2 / std::max(1e-12, ks2));
+                            const double v_rel = std::sqrt(vd2 / std::max(1e-12, vs2));
+                            const double enc_tol = (tc.dt == si::KVDType::K4_INT4) ? 2.5e-3 : 1.0e-3;
+                            if (k_rel >= enc_tol || v_rel >= enc_tol) {
+                                std::fprintf(stderr, "  [M10 ENC PARITY] %s %s HD=%u k_rel=%.6f v_rel=%.6f\n",
+                                             tc.name, gpu->info().id.c_str(), hd, k_rel, v_rel);
+                            }
+                            check(k_rel < enc_tol, "M10 gpu vs cpu KPC-K incremental store parity");
+                            check(v_rel < enc_tol, "M10 gpu vs cpu KPC-V store parity");
+                        }
+                        check(gpu->copy_to_device(**gq, 0, q_in.data(), q_in.size() * 4u).is_ok(), "M10 h2d q");
+                        check(gpu->op_attention(gpu->default_stream(), **gq, **gk, **gv, **go, ap).is_ok(), "M10 gpu attn");
+                        check(gpu->synchronize().is_ok(), "M10 gpu sync attn");
+                        std::vector<float> got_o(q_in.size());
+                        check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "M10 d2h o");
+                        const float diff = max_abs_diff(ref_o, got_o);
+                        double r_num = 0.0, r_den = 0.0;
+                        for (std::size_t ii = 0; ii < ref_o.size(); ++ii) {
+                            const double df = static_cast<double>(ref_o[ii]) - static_cast<double>(got_o[ii]);
+                            r_num += df * df;
+                            r_den += static_cast<double>(ref_o[ii]) * static_cast<double>(ref_o[ii]);
+                        }
+                        const double rel_l2 = std::sqrt(r_num / std::max(1e-12, r_den));
+                        const float eff_tol = (sq == 1u) ? tc.attn_tol : std::max(tc.attn_tol, 0.035f);
+                        if (diff > eff_tol || (sq > 1u && rel_l2 > 0.005)) {
+                            std::fprintf(stderr, "  [M10 MISMATCH] %-8s %s HD=%u sq=%u diff=%.6f > %.6f rel_l2=%.6f\n",
+                                         tc.name, gpu->info().id.c_str(), hd, sq, diff, eff_tol, rel_l2);
+                            ++g_fail;
+                        }
+                        if (hd == 128u) {
+                            std::printf("  [M10]   %-8s %-9s HD=%-3u sq=%-2u max_diff=%.6f\n",
+                                        tc.name, gpu->info().id.c_str(), hd, sq, diff);
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("  [M10] KPC Paged-32 6b-K + Page-0 BOS sink + RHT-32 V (sk4/sk5/sk6: 184/200/216 B/hd) multi-backend parity PASS\n");
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_kv_q8_nvfp4\n");
         return 0;

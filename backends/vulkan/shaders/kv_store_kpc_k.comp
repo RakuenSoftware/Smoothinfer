@@ -1,0 +1,157 @@
+#version 450
+// On-device 6-bit KPC K paged-32 per-channel affine store with Page-0 FP16 BOS sink isolation.
+// Grid: (num_pages, n_kv_heads, 1), local_size_x = 64.
+// Each thread processes disjoint pairs of channels (2p, 2p+1) -> zero inter-thread races on uint32 zp/sc words!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufKSrc { float KSrc[]; };
+layout(set = 0, binding = 1) buffer BufKDst { uint KDst[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_q;
+    uint n_kv_heads;
+    uint head_dim;
+    uint dst_pos_offset;
+    uint bits; // always 6
+} pc;
+
+#include "quant_common.glsl"
+
+void pack_slot_k6(inout uint lo0, inout uint lo1, inout uint lo2, inout uint lo3,
+                  inout uint hi0, inout uint hi1, uint slot, uint u) {
+    uint lw = slot >> 3u;
+    uint ls = (slot & 7u) * 4u;
+    uint mask = ~(0x0Fu << ls);
+    uint val = (u & 0x0Fu) << ls;
+    if      (lw == 0u) lo0 = (lo0 & mask) | val;
+    else if (lw == 1u) lo1 = (lo1 & mask) | val;
+    else if (lw == 2u) lo2 = (lo2 & mask) | val;
+    else               lo3 = (lo3 & mask) | val;
+    uint sh2 = (slot & 15u) * 2u;
+    if (slot < 16u) hi0 = (hi0 & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
+    else            hi1 = (hi1 & ~(3u << sh2)) | (((u >> 4u) & 3u) << sh2);
+}
+
+uint unpack_slot_k6(uint lo0, uint lo1, uint lo2, uint lo3, uint hi0, uint hi1, uint slot) {
+    uint lw = slot >> 3u;
+    uint w  = (lw == 0u) ? lo0 : ((lw == 1u) ? lo1 : ((lw == 2u) ? lo2 : lo3));
+    uint u  = (w >> ((slot & 7u) * 4u)) & 0x0Fu;
+    uint hw = (slot < 16u) ? hi0 : hi1;
+    u |= ((hw >> ((slot & 15u) * 2u)) & 3u) << 4u;
+    return u;
+}
+
+void process_channel(uint d, uint pg_base, uint h, uint ti, uint slot0, uint cnt,
+                     out uint out_zh, out uint out_sh) {
+    const uint levels_u = 63u;
+    const float levels_f = 63.0;
+    uint hd = pc.head_dim;
+    uint lo_base = pg_base + hd;
+    uint hi_base = pg_base + hd * 5u;
+    uint zp_word_idx = pg_base + (d >> 1u);
+    uint sc_word_idx = pg_base + (hd >> 1u) + (d >> 1u);
+    uint hsh = (d & 1u) * 16u;
+
+    float mn = 1e30;
+    float mx = -1e30;
+    for (uint j = 0u; j < cnt; ++j) {
+        float x = KSrc[((ti + j) * pc.n_kv_heads + h) * hd + d];
+        mn = min(mn, x);
+        mx = max(mx, x);
+    }
+
+    uint lo0 = 0u, lo1 = 0u, lo2 = 0u, lo3 = 0u, hi0 = 0u, hi1 = 0u;
+    uint lo_off = lo_base + d * 4u;
+
+    if (slot0 == 0u) {
+        uint z_h = pack_f16_rne(vec2(mn, 0.0)) & 0xFFFFu;
+        float z = unpackHalf2x16(z_h).x;
+        uint s_h = pack_f16_rne(vec2((mx > z) ? ((mx - z) / levels_f) : 0.0, 0.0)) & 0xFFFFu;
+        float s = unpackHalf2x16(s_h).x;
+        float inv = (s > 0.0) ? (1.0 / s) : 0.0;
+        for (uint j = 0u; j < cnt; ++j) {
+            float x = KSrc[((ti + j) * pc.n_kv_heads + h) * hd + d];
+            int qi = (s > 0.0) ? clamp(int(roundEven((x - z) * inv)), 0, int(levels_u)) : 0;
+            pack_slot_k6(lo0, lo1, lo2, lo3, hi0, hi1, j, uint(qi));
+        }
+        out_zh = z_h;
+        out_sh = s_h;
+    } else {
+        lo0 = KDst[lo_off + 0u]; lo1 = KDst[lo_off + 1u];
+        lo2 = KDst[lo_off + 2u]; lo3 = KDst[lo_off + 3u];
+        hi0 = KDst[hi_base + d * 2u + 0u];
+        hi1 = KDst[hi_base + d * 2u + 1u];
+        uint z_old_h = (KDst[zp_word_idx] >> hsh) & 0xFFFFu;
+        uint s_old_h = (KDst[sc_word_idx] >> hsh) & 0xFFFFu;
+        float z_old = unpackHalf2x16(z_old_h).x;
+        float s_old = unpackHalf2x16(s_old_h).x;
+        float mx_old = z_old + levels_f * s_old;
+        bool fits = (mn >= z_old - 0.5 * s_old && mx <= mx_old + 0.5 * s_old &&
+                     (s_old > 0.0 || (mn == z_old && mx == z_old)));
+        if (fits) {
+            float inv = (s_old > 0.0) ? (1.0 / s_old) : 0.0;
+            for (uint j = 0u; j < cnt; ++j) {
+                float x = KSrc[((ti + j) * pc.n_kv_heads + h) * hd + d];
+                int qi = (s_old > 0.0) ? clamp(int(roundEven((x - z_old) * inv)), 0, int(levels_u)) : 0;
+                pack_slot_k6(lo0, lo1, lo2, lo3, hi0, hi1, slot0 + j, uint(qi));
+            }
+            out_zh = z_old_h;
+            out_sh = s_old_h;
+        } else {
+            float new_mn = min(z_old, mn);
+            float new_mx = max(mx_old, mx);
+            uint z_h = pack_f16_rne(vec2(new_mn, 0.0)) & 0xFFFFu;
+            float z = unpackHalf2x16(z_h).x;
+            uint s_h = pack_f16_rne(vec2((new_mx > z) ? ((new_mx - z) / levels_f) : 0.0, 0.0)) & 0xFFFFu;
+            float s = unpackHalf2x16(s_h).x;
+            float inv = (s > 0.0) ? (1.0 / s) : 0.0;
+            uint nlo0 = 0u, nlo1 = 0u, nlo2 = 0u, nlo3 = 0u, nhi0 = 0u, nhi1 = 0u;
+            for (uint tp = 0u; tp < slot0; ++tp) {
+                float xp = fma(float(unpack_slot_k6(lo0, lo1, lo2, lo3, hi0, hi1, tp)), s_old, z_old);
+                int qi = (s > 0.0) ? clamp(int(roundEven((xp - z) * inv)), 0, int(levels_u)) : 0;
+                pack_slot_k6(nlo0, nlo1, nlo2, nlo3, nhi0, nhi1, tp, uint(qi));
+            }
+            for (uint j = 0u; j < cnt; ++j) {
+                float x = KSrc[((ti + j) * pc.n_kv_heads + h) * hd + d];
+                int qi = (s > 0.0) ? clamp(int(roundEven((x - z) * inv)), 0, int(levels_u)) : 0;
+                pack_slot_k6(nlo0, nlo1, nlo2, nlo3, nhi0, nhi1, slot0 + j, uint(qi));
+            }
+            lo0 = nlo0; lo1 = nlo1; lo2 = nlo2; lo3 = nlo3; hi0 = nhi0; hi1 = nhi1;
+            out_zh = z_h;
+            out_sh = s_h;
+        }
+    }
+    KDst[lo_off + 0u] = lo0; KDst[lo_off + 1u] = lo1;
+    KDst[lo_off + 2u] = lo2; KDst[lo_off + 3u] = lo3;
+    KDst[hi_base + d * 2u + 0u] = hi0;
+    KDst[hi_base + d * 2u + 1u] = hi1;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.y;
+    if (pc.seq_q == 0u || h >= pc.n_kv_heads) return;
+
+    uint first_pg = (pc.dst_pos_offset == 0u) ? 0u : (((pc.dst_pos_offset - 1u) >> 5u) + 1u);
+    uint pg       = first_pg + gl_WorkGroupID.x;
+    uint pg_start = (pg == 0u) ? 0u : (((pg - 1u) << 5u) + 1u);
+    uint pg_len   = (pg == 0u) ? 1u : 32u;
+    uint t_begin  = max(pg_start, pc.dst_pos_offset);
+    uint t_end    = min(pg_start + pg_len, pc.dst_pos_offset + pc.seq_q);
+    if (t_begin >= t_end) return;
+
+    uint ti    = t_begin - pc.dst_pos_offset;
+    uint slot0 = t_begin - pg_start;
+    uint cnt   = t_end - t_begin;
+
+    uint pg_words = pc.head_dim * 7u;
+    uint pg_base  = (pg * pc.n_kv_heads + h) * pg_words;
+    uint hd2      = pc.head_dim >> 1u;
+
+    for (uint p = gl_LocalInvocationID.x; p < hd2; p += 64u) {
+        uint z0, s0, z1, s1;
+        process_channel(p * 2u + 0u, pg_base, h, ti, slot0, cnt, z0, s0);
+        process_channel(p * 2u + 1u, pg_base, h, ti, slot0, cnt, z1, s1);
+        KDst[pg_base + p]       = z0 | (z1 << 16u);
+        KDst[pg_base + hd2 + p] = s0 | (s1 << 16u);
+    }
+}
