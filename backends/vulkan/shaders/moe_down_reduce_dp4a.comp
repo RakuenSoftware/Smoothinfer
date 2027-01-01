@@ -40,9 +40,10 @@ void main() {
     const uint down_dt = (SPEC_DOWN_DT != 0u) ? SPEC_DOWN_DT : pc.down_dt;
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    const bool need_iq3 = (down_dt == 22u);
-    const bool need_iq4 = (down_dt == 16u);
-    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
+    const bool need_iq3   = (down_dt == 22u);
+    const bool need_ksign = (down_dt == 19u || down_dt == 20u || down_dt == 22u);
+    const bool need_iq4   = (down_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_ksign, need_iq4, lane, ly);
 
     uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
     uint m  = gl_WorkGroupID.y;

@@ -621,6 +621,9 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
     const bool is_ggml_4x4 =
         ((p.b_dtype == DType::Q8_0 && (p.K & 31u) == 0u) ||
          (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
+         (p.b_dtype == DType::IQ2_XXS && (p.K & 255u) == 0u) ||
+         (p.b_dtype == DType::IQ2_XS && (p.K & 255u) == 0u) ||
+         (p.b_dtype == DType::IQ2_S && (p.K & 255u) == 0u) ||
          (p.b_dtype == DType::IQ3_XXS && (p.K & 255u) == 0u) ||
          (p.b_dtype == DType::IQ4_XS && (p.K & 255u) == 0u) ||
          (p.b_dtype == DType::Q5_K && (p.K & 255u) == 0u && p.M <= 8u) ||
@@ -1123,6 +1126,7 @@ bool try_gemm_quant_blocked_x4(ThreadPool& pool, const CpuFeatures& features,
     }
     const bool q8_simd_dtype = (p.b_dtype == DType::Q8_0 || p.b_dtype == DType::Q4_0 ||
                                 p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K ||
+                                p.b_dtype == DType::IQ2_XXS || p.b_dtype == DType::IQ2_XS || p.b_dtype == DType::IQ2_S ||
                                 p.b_dtype == DType::IQ3_XXS || p.b_dtype == DType::IQ4_XS);
     if (q8_simd_dtype && p.K >= 256u && p.N >= 32u) {
         const uint32_t nb_q8 = p.K >> 5u;
@@ -1715,6 +1719,7 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool has_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     auto is_q8_dt = [](DType dt) noexcept {
         return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
+               dt == DType::IQ2_XXS || dt == DType::IQ2_XS || dt == DType::IQ2_S ||
                dt == DType::IQ3_XXS || dt == DType::IQ4_XS || dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
     };
     auto is_f32_x4_dt = [](DType dt) noexcept {
@@ -1992,6 +1997,7 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool has_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     auto is_q8_dt = [](DType dt) noexcept {
         return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
+               dt == DType::IQ2_XXS || dt == DType::IQ2_XS || dt == DType::IQ2_S ||
                dt == DType::IQ3_XXS || dt == DType::IQ4_XS || dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
     };
     auto is_f32_x4_dt = [](DType dt) noexcept {

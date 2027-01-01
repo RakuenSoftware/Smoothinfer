@@ -76,9 +76,10 @@ void main() {
         sRowU[ly] = (eid * pc.FF + n0_s) * u_rb;
     }
 
-    const bool need_iq3 = (gate_dt == 22u || up_dt == 22u);
-    const bool need_iq4 = (gate_dt == 16u || up_dt == 16u);
-    SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(need_iq3, need_iq4, lane, ly);
+    const bool need_iq3   = (gate_dt == 22u || up_dt == 22u);
+    const bool need_ksign = (need_iq3 || gate_dt == 19u || gate_dt == 20u || up_dt == 19u || up_dt == 20u);
+    const bool need_iq4   = (gate_dt == 16u || up_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(need_iq3, need_ksign, need_iq4, lane, ly);
     barrier();
 
     const bool use_slm = (gl_WorkGroupSize.x == 8u);
