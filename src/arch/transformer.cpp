@@ -1859,7 +1859,7 @@ struct TrunkRunner {
             } else if (cfg.is_mla() && (lw.wkv_a.buf || !lw.has_own_kv)) {
                 if (Status st = self.run_layer_mla(l, app, kv_slot, lw, adev, asc, *norm_buf, *proj_out, seq_q, pos_offset, phys_first_app, dsa_app_sel); !st) return st;
             } else {
-                if (Status st = self.run_layer_standard_attn(l, kv_slot, lw, adev, asc, *norm_buf, *proj_out, seq_q, pos_offset, mm_bidir_spans, prof); !st) return st;
+                if (Status st = self.run_layer_standard_attn(l, kv_slot, lw, adev, asc, *norm_buf, *proj_out, seq_q, pos_offset, mm_bidir_spans, prof, h_buf.get()); !st) return st;
             }
 
             const bool can_fuse_attn_add_norm =

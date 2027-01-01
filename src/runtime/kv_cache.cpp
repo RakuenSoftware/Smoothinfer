@@ -118,6 +118,22 @@ Status PagedKVCache::reallocate_layer(uint32_t layer, KVDType new_kv_dtype) {
     return Status::ok();
 }
 
+void PagedKVCache::update_representative_kv_dtype() noexcept {
+    if (kv_dtype_ != KVDType::Q8_INT4 && kv_dtype_ != KVDType::Q8_INT6 && kv_dtype_ != KVDType::Q8_INT8) return;
+    uint32_t n8 = 0u, n6 = 0u, n4 = 0u;
+    for (const auto& l : layers_) {
+        if (l.shards.empty()) continue;
+        if (l.kv_dtype == KVDType::Q8_INT8) ++n8;
+        else if (l.kv_dtype == KVDType::Q8_INT6) ++n6;
+        else if (l.kv_dtype == KVDType::Q8_INT4) ++n4;
+    }
+    if (n8 + n6 + n4 == 0u) return;
+    if (n8 >= n6 && n8 >= n4) kv_dtype_ = KVDType::Q8_INT8;
+    else if (n6 >= n4)        kv_dtype_ = KVDType::Q8_INT6;
+    else                      kv_dtype_ = KVDType::Q8_INT4;
+    kv_layout_version_ = kv_dtype_layout_version(kv_dtype_);
+}
+
 void PagedKVCache::reset() noexcept {
     current_len_ = 0;
     block_table_.clear();
@@ -379,7 +395,14 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
             }
         } else {
             // Cross-dtype conversion path: gather source heads -> F32 -> re-encode to dst
-            const std::size_t total_heads = static_cast<std::size_t>(num_tokens) * n_kv_heads_;
+            uint32_t layer_kvh = 0u, dst_layer_kvh = 0u;
+            for (const auto& ss : sl.shards) layer_kvh += ss.n_kv_heads;
+            for (const auto& ds : dl.shards) dst_layer_kvh += ds.n_kv_heads;
+            if (layer_kvh != dst_layer_kvh) {
+                return Status::invalid_argument("PagedKVCache::copy_from total KV head count mismatch");
+            }
+            if (layer_kvh == 0u) continue;
+            const std::size_t total_heads = static_cast<std::size_t>(num_tokens) * layer_kvh;
             std::vector<float> k_f32(total_heads * lhd);
             std::vector<float> v_f32(total_heads * lhd);
 
@@ -400,7 +423,7 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
                     for (uint32_t h = 0; h < ss.n_kv_heads; ++h) {
                         const std::size_t src_k_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_k_stride;
                         const std::size_t src_v_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_v_stride;
-                        const std::size_t dst_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * lhd;
+                        const std::size_t dst_idx = (static_cast<std::size_t>(t) * layer_kvh + (head_off + h)) * lhd;
                         kv_decode_k_head(src_dt, k_raw.data() + src_k_idx, k_f32.data() + dst_idx, lhd, true);
                         kv_decode_v_head(src_dt, v_raw.data() + src_v_idx, v_f32.data() + dst_idx, lhd, true);
                     }
@@ -414,7 +437,7 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
                 std::vector<float> sk(shard_heads * lhd), sv(shard_heads * lhd);
                 for (uint32_t t = 0; t < num_tokens; ++t) {
                     for (uint32_t h = 0; h < ds.n_kv_heads; ++h) {
-                        const std::size_t g_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * lhd;
+                        const std::size_t g_idx = (static_cast<std::size_t>(t) * layer_kvh + (head_off + h)) * lhd;
                         const std::size_t l_idx = (static_cast<std::size_t>(t) * ds.n_kv_heads + h) * lhd;
                         std::memcpy(sk.data() + l_idx, k_f32.data() + g_idx, lhd * sizeof(float));
                         std::memcpy(sv.data() + l_idx, v_f32.data() + g_idx, lhd * sizeof(float));
