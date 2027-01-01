@@ -218,9 +218,28 @@ Status CudaDevice::op_qk_norm_rope_kv_store(Stream&, Buffer& q,
         case 18u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<18>); break;
         case 19u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<19>); break;
         case 20u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<20>); break;
-        case 21u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<21>); break;
-        case 22u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<22>); break;
-        case 23u: launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store_qs<23>); break;
+        case 21u:
+        case 22u:
+        case 23u: {
+            const uint32_t bdim_kpc = (p.head_dim >= 128u && (p.head_dim & 31u) == 0u) ? 128u : 64u;
+            auto launch_kpc = [&]<uint32_t VBITS>() {
+                si::gpu::si_launch_pdl(has_pdl_ && p.tokens == 1u, grd, dim3(bdim_kpc), stream_->handle(),
+                    si::gpu::k_qk_norm_rope_kv_store_kpc<VBITS>,
+                    static_cast<float*>(q.native_handle()),
+                    static_cast<const float*>(k_src.native_handle()),
+                    static_cast<const float*>(v_src.native_handle()),
+                    q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
+                    k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
+                    static_cast<uint32_t*>(k_dst.native_handle()),
+                    static_cast<uint32_t*>(v_dst.native_handle()),
+                    p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags,
+                    p.rope_dim, capturing_graph_ ? d_pos_ : nullptr);
+            };
+            if      (dt == 21u) launch_kpc.template operator()<4u>();
+            else if (dt == 22u) launch_kpc.template operator()<5u>();
+            else                launch_kpc.template operator()<6u>();
+            break;
+        }
         default:  launch_qk_kv(si::gpu::k_qk_norm_rope_kv_store);        break;
     }
     return check_launch();
@@ -234,8 +253,10 @@ Status CudaDevice::op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src
         const uint32_t* pos_ptr = capturing_graph_ ? d_pos_ : nullptr;
         if (p.seq_q == 1u && p.head_dim <= 512u) {
             dim3 grd_m1(p.n_kv_heads, 2u);
+            const uint32_t bdim_m1 = (p.head_dim >= 128u && (p.head_dim & 31u) == 0u) ? 128u : 64u;
             auto launch_m1 = [&]<uint32_t VBITS>() {
-                si::gpu::k_kv_store_kpc_m1<VBITS><<<grd_m1, 64u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(has_pdl_, grd_m1, dim3(bdim_m1), stream_->handle(),
+                    si::gpu::k_kv_store_kpc_m1<VBITS>,
                     static_cast<const float*>(k_src.native_handle()),
                     static_cast<const float*>(v_src.native_handle()),
                     static_cast<uint8_t*>(k_dst.native_handle()),
@@ -252,12 +273,13 @@ Status CudaDevice::op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src
             : (kv_kpc_tok_page(p.dst_pos_offset + p.seq_q - 1u) - kv_kpc_tok_page(p.dst_pos_offset) + 1u);
         dim3 grd_k(num_pages, p.n_kv_heads);
         dim3 grd_v(p.seq_q * p.n_kv_heads);
+        const uint32_t bdim_v = (p.head_dim >= 128u && (p.head_dim & 31u) == 0u) ? 128u : 64u;
         si::gpu::k_kv_store_kpc_k<<<grd_k, 128u, 0, stream_->handle()>>>(
             static_cast<const float*>(k_src.native_handle()),
             static_cast<uint8_t*>(k_dst.native_handle()),
             p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
         auto launch_v = [&]<uint32_t VBITS>() {
-            si::gpu::k_kv_store_kpc_v<VBITS><<<grd_v, 64u, 0, stream_->handle()>>>(
+            si::gpu::k_kv_store_kpc_v<VBITS><<<grd_v, bdim_v, 0, stream_->handle()>>>(
                 static_cast<const float*>(v_src.native_handle()),
                 static_cast<uint32_t*>(v_dst.native_handle()),
                 p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, pos_ptr);
