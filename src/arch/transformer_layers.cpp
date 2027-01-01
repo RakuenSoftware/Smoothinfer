@@ -1387,7 +1387,8 @@ struct StandardAttnRunner {
             if (self.qs_policy_.tier == QsTier::Auto && (self.qs_auto_any_adaptable_ || trace_auto) &&
                 pos_offset == 0u && self.kv_cache_.seq_len() == 0u &&
                 seq_q >= 8u && !cfg.has_v_norm && !lw.attn_k_eq_v &&
-                (init_layer_dt == KVDType::Q8_INT4 || init_layer_dt == KVDType::Q8_INT6 || init_layer_dt == KVDType::Q8_INT8) &&
+                (init_layer_dt == KVDType::Q8_INT4 || init_layer_dt == KVDType::Q8_INT5 ||
+                 init_layer_dt == KVDType::Q8_INT6 || init_layer_dt == KVDType::Q8_INT8) &&
                 layer_hd >= 32u && (layer_hd & 15u) == 0u && kv_slot < self.qs_auto_layer_live_probed_.size()) {
                 const bool is_cpu_v = (adev.info().kind == DeviceKind::Cpu && v_buf->host_ptr() != nullptr);
                 if (is_cpu_v || self.qs_auto_layer_live_probed_[kv_slot] == 0u) {
@@ -1398,13 +1399,16 @@ struct StandardAttnRunner {
                     const uint64_t cap_b  = self.qs_auto_kv_budget_bytes_;
                     const uint64_t max_toks = static_cast<uint64_t>((self.kv_cache_.max_seq_len() + PagedKVCache::kBlockSize - 1u) / PagedKVCache::kBlockSize) * PagedKVCache::kBlockSize;
                     const std::size_t cur_vs = kv_v_head_stride_bytes(init_layer_dt, layer_hd);
+                    const std::size_t v5_s   = kv_v_head_stride_bytes(KVDType::Q8_INT5, layer_hd);
                     const std::size_t v6_s   = kv_v_head_stride_bytes(KVDType::Q8_INT6, layer_hd);
                     const std::size_t v8_s   = kv_v_head_stride_bytes(KVDType::Q8_INT8, layer_hd);
+                    const uint64_t extra_5 = (v5_s > cur_vs) ? (max_toks * layer_kvh * (v5_s - cur_vs)) : 0u;
                     const uint64_t extra_6 = (v6_s > cur_vs) ? (max_toks * layer_kvh * (v6_s - cur_vs)) : 0u;
                     const uint64_t extra_8 = (v8_s > cur_vs) ? (max_toks * layer_kvh * (v8_s - cur_vs)) : 0u;
+                    const bool allow_promote_qs5 = (cap_b == 0u) || (kv_now + extra_5 <= cap_b);
                     const bool allow_promote_qs6 = (cap_b == 0u) || (kv_now + extra_6 <= cap_b);
                     const bool allow_promote_qs8 = (cap_b == 0u) || (kv_now + extra_8 <= cap_b);
-                    const bool can_adapt = qs_layer_can_adapt_live(init_layer_dt, min_dt, allow_promote_qs6, allow_promote_qs8);
+                    const bool can_adapt = qs_layer_can_adapt_live(init_layer_dt, min_dt, allow_promote_qs6, allow_promote_qs8, allow_promote_qs5);
                     const uint32_t early_end = std::min<uint32_t>(n_slots, std::max<uint32_t>(5u, n_slots / 6u));
                     const bool need_early_ref = (kv_slot >= 1u && kv_slot < early_end);
                     if (trace_auto || can_adapt || need_early_ref) {
@@ -1556,7 +1560,7 @@ struct StandardAttnRunner {
                             const KVDType target_dt = can_adapt
                                 ? qs_adapt_layer_kv_dtype_from_live_v(
                                       init_layer_dt, min_dt, rel_err_4, max_head_rel, max_chan_err,
-                                      allow_promote_qs6, allow_promote_qs8, rel_r, loc_r, lfrac)
+                                      allow_promote_qs6, allow_promote_qs8, rel_r, loc_r, lfrac, allow_promote_qs5)
                                 : init_layer_dt;
                             if (trace_auto) {
                                 SI_LOG_INFO("qs_auto_live_trace L=%02u %s->%s R=%.4f relR=%.2f locR=%.2f gate=%.3f rel4=%.4f max_h4=%.4f",
@@ -1579,7 +1583,7 @@ struct StandardAttnRunner {
                     }
                     self.qs_auto_layer_live_probed_[kv_slot] = 1u;
                     if (kv_slot == self.qs_auto_last_active_slot_ && self.qs_auto_live_adapted_count_ > 0u) {
-                        uint32_t c8 = 0u, c6 = 0u, c4 = 0u;
+                        uint32_t c8 = 0u, c6 = 0u, c5 = 0u, c4 = 0u;
                         const auto dts = self.kv_cache_.layer_kv_dtypes();
                         for (uint32_t k = 0u; k < dts.size(); ++k) {
                             const uint32_t phys_k = cfg.has_loop() ? cfg.app_to_phys_layer(k) : k;
@@ -1587,12 +1591,13 @@ struct StandardAttnRunner {
                             if (cfg.is_hy4_flash() || cfg.is_gdn_layer(phys_k) || cfg.layer_num_kv_heads(phys_k) == 0u || src_k != k) continue;
                             if (dts[k] == KVDType::Q8_INT8) ++c8;
                             else if (dts[k] == KVDType::Q8_INT6) ++c6;
+                            else if (dts[k] == KVDType::Q8_INT5) ++c5;
                             else if (dts[k] == KVDType::Q8_INT4) ++c4;
                         }
-                        const uint32_t tot_a = c8 + c6 + c4;
-                        const double avg_b = (tot_a > 0u) ? (c8 * 272.0 + c6 * 252.0 + c4 * 220.0) / static_cast<double>(tot_a) : 252.0;
-                        SI_LOG_INFO("qs_auto_live: adapted %u layer(s) -> final [qs8=%u, qs6=%u, qs4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB)",
-                                    self.qs_auto_live_adapted_count_, c8, c6, c4,
+                        const uint32_t tot_a = c8 + c6 + c5 + c4;
+                        const double avg_b = (tot_a > 0u) ? (c8 * 272.0 + c6 * 252.0 + c5 * 236.0 + c4 * 220.0) / static_cast<double>(tot_a) : 252.0;
+                        SI_LOG_INFO("qs_auto_live: adapted %u layer(s) -> final [qs8=%u, qs6=%u, qs5=%u, qs4=%u] rep=%s avg=%.1f B/hd (total=%.1f MiB)",
+                                    self.qs_auto_live_adapted_count_, c8, c6, c5, c4,
                                     kv_dtype_name(self.kv_cache_.kv_dtype()), avg_b,
                                     static_cast<double>(self.kv_cache_.total_kv_bytes()) / (1024.0 * 1024.0));
                         self.qs_auto_live_adapted_count_ = 0u;
