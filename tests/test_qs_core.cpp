@@ -219,9 +219,9 @@ void test_tier_parsing_and_policy() {
                   std::string_view(reason) == "low_bw_short_ctx_qs8", "auto low_bw 4K -> qs8");
             CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 7200 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT6 &&
                   std::string_view(reason) == "low_bw_med_ctx_qs6", "auto low_bw 16K ample -> qs6");
-            CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 2800 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT6 &&
-                  std::string_view(reason) == "low_bw_med_ctx_qs6", "auto low_bw 16K 40pct -> qs6");
-            CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 2000 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT4 &&
+            CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 2300 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT6 &&
+                  std::string_view(reason) == "low_bw_med_ctx_qs6", "auto low_bw 16K 49pct -> qs6");
+            CHECK(qs_select_auto_kv_dtype(1224 * MiB, 1134 * MiB, 990 * MiB, 1900 * MiB, 16384u, &reason, low_bw) == KVDType::Q8_INT4 &&
                   std::string_view(reason) == "low_bw_long_ctx_qs4", "auto low_bw 16K tight -> qs4");
             CHECK(qs_select_auto_kv_dtype(2448 * MiB, 2268 * MiB, 1980 * MiB, 7200 * MiB, 32768u, &reason, low_bw) == KVDType::Q8_INT4 &&
                   std::string_view(reason) == "low_bw_long_ctx_qs4", "auto low_bw 32K -> qs4");

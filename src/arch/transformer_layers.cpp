@@ -466,6 +466,29 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
             const uint32_t d_q = nk * hk;
             const uint32_t d_k = R * nk * hk;
             const uint32_t d_v = R * nv * hv;
+            // Fast zero-copy direct strided op_gemm (ldc = conv_d): eliminates 3*seq_q copy_buffer calls & 3 scratch buffers!
+            bool direct_strided = false;
+            if (seq_q >= 2u && !lw.prefill_npu_dev && !active_lora_ && active_task_id_ < 0 &&
+                lw.wq.buf && lw.wk.buf && lw.wv.buf &&
+                lw.wq.w8a8_act_mode == W8A8ActMode::None &&
+                lw.wk.w8a8_act_mode == W8A8ActMode::None &&
+                lw.wv.w8a8_act_mode == W8A8ActMode::None) {
+                auto try_strided = [&](const WeightBuf& wb, uint32_t N_cols, uint32_t col_off, bool reuse_a) -> Status {
+                    GemmParams gp{};
+                    gp.M = seq_q; gp.N = N_cols; gp.K = H;
+                    gp.trans_b = true; gp.alpha = wb.tensor_scale; gp.beta = 0.0f;
+                    gp.b_dtype = wb.dtype; gp.reuse_a_preq = reuse_a;
+                    gp.ldc = conv_d; gp.c_col_offset = col_off;
+                    gp.qs_role = QsGemmRole::General;
+                    return adev.op_gemm(as, norm_buf, *wb.buf, **qkvz_or, gp);
+                };
+                if (try_strided(lw.wq, d_q, 0u, false).is_ok() &&
+                    try_strided(lw.wk, d_k, d_q, true).is_ok() &&
+                    try_strided(lw.wv, d_v, d_q + d_k, true).is_ok()) {
+                    direct_strided = true;
+                }
+            }
+            if (!direct_strided) {
             auto qb = ensure_scratch(adev, asc.q, static_cast<std::size_t>(seq_q) * d_q * sizeof(float));
             auto kb = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * d_k * sizeof(float));
             auto vb = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * d_v * sizeof(float));
@@ -499,6 +522,7 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
                     std::memcpy(dst + d_q + d_k, vh.data() + static_cast<std::size_t>(t) * d_v, d_v * sizeof(float));
                 }
                 if (!(st = adev.copy_to_device(**qkvz_or, 0, packed.data(), packed.size() * sizeof(float)))) return st;
+            }
             }
         }
 

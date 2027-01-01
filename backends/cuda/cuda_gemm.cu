@@ -1238,6 +1238,8 @@ bool CudaDevice::launch_cublas_gemm_ex(const void* b_ptr, cudaDataType_t b_type,
                                        void* c_ptr, const GemmParams& p, cublasGemmAlgo_t algo) const {
     const float alpha_v = p.alpha;
     const float beta_v  = p.beta;
+    const int ldc_val = static_cast<int>((p.ldc > 0u) ? p.ldc : p.N);
+    void* c_dst = static_cast<float*>(c_ptr) + p.c_col_offset;
     return cublasGemmEx(
         cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
         static_cast<int>(p.N), static_cast<int>(p.M), static_cast<int>(p.K),
@@ -1245,7 +1247,7 @@ bool CudaDevice::launch_cublas_gemm_ex(const void* b_ptr, cudaDataType_t b_type,
         b_ptr, b_type, static_cast<int>(p.K),
         a_ptr, a_type, static_cast<int>(p.K),
         &beta_v,
-        c_ptr, CUDA_R_32F, static_cast<int>(p.N),
+        c_dst, CUDA_R_32F, ldc_val,
         CUBLAS_COMPUTE_32F, algo) == CUBLAS_STATUS_SUCCESS;
 }
 
@@ -1254,7 +1256,7 @@ bool CudaDevice::try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer&
     // Native Compact Planar+Swizzled Blackwell NVFP4 path (36 B / 64 elems):
     //   - M >= 16: ZERO weight conversion! Passes qs & swizzled sf directly to cuBLASLt FP4 TC!
     //   - M = 1..15: Blackwell sm_120a cvt.rn.f16x2.e2m1x2 coalesced GEMV!
-    if (p.b_dtype != DType::NVFP4 || !p.trans_b || (p.K & 63u) != 0u) return false;
+    if (p.b_dtype != DType::NVFP4 || !p.trans_b || (p.K & 63u) != 0u || (p.ldc != 0u && p.ldc != p.N) || p.c_col_offset != 0u) return false;
     const auto& cb = static_cast<const CudaBuffer&>(b);
     const auto& pm = cb.nvfp4_meta();
     if (!pm.active || pm.N != p.N || pm.K != p.K) return false;
@@ -1417,6 +1419,7 @@ bool CudaDevice::try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer
                                         const GemmParams& p, Status& out_st) {
     // Blackwell sm_120+ Native NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) cublasLtMatmul path.
     if (nvfp4_lt_disabled() || !cublaslt_ || !has_fp4_tc_ || !p.trans_b || capturing_graph_ ||
+        (p.ldc != 0u && p.ldc != p.N) || p.c_col_offset != 0u ||
         !(is_native_nvfp4_weight_dtype(p.b_dtype) || nvfp4_allow_lossy_ggml_dequant()) ||
         !si::gpu::can_dequant_to_nvfp4(p.b_dtype) ||
         !(p.M >= 64u || (p.M >= 32u && (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT))) ||
@@ -1673,6 +1676,9 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
         if (ensure_dev_buf_opt(q8_act_, q8_bytes, q8_alloc)) {
             q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         }
+    }
+    if ((p.ldc != 0u && p.ldc != p.N) || p.c_col_offset != 0u) {
+        return Status::unimplemented("cuda op_gemm strided output unsupported on ggml kernel path");
     }
     if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma,
                                    static_cast<const float*>(a.native_handle()),

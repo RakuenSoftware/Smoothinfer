@@ -1055,6 +1055,8 @@ Status CudaDevice::launch_f32_gemm(const Buffer& a, const Buffer& b, Buffer& c, 
     if (cublas_ && p.trans_b && p.M >= 16u && !capturing_graph_) {
         const float alpha_v = p.alpha;
         const float beta_v  = p.beta;
+        const int ldc_val = static_cast<int>((p.ldc > 0u) ? p.ldc : p.N);
+        void* c_dst = static_cast<float*>(c.native_handle()) + p.c_col_offset;
         const cublasStatus_t cb = cublasGemmEx(
             cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
             static_cast<int>(p.N), static_cast<int>(p.M), static_cast<int>(p.K),
@@ -1062,10 +1064,13 @@ Status CudaDevice::launch_f32_gemm(const Buffer& a, const Buffer& b, Buffer& c, 
             b.native_handle(), CUDA_R_32F, static_cast<int>(p.K),
             a.native_handle(), CUDA_R_32F, static_cast<int>(p.K),
             &beta_v,
-            c.native_handle(), CUDA_R_32F, static_cast<int>(p.N),
+            c_dst, CUDA_R_32F, ldc_val,
             has_int8_mma_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
             has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
         if (cb == CUBLAS_STATUS_SUCCESS) return Status::ok();
+    }
+    if ((p.ldc != 0u && p.ldc != p.N) || p.c_col_offset != 0u) {
+        return Status::unimplemented("cuda op_gemm strided output unsupported on F32 fallback kernel");
     }
     if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
         si::gpu::si_launch_pdl(has_pdl_, dim3(p.N), dim3(256u), stream_->handle(),
