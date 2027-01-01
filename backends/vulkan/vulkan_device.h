@@ -447,6 +447,7 @@ private:
 
     BufferPtr argmax_buf_;
     BufferPtr a_f16_buf_;
+    BufferPtr fused_up_buf_;
     BufferPtr attn_po_buf_;
     BufferPtr attn_ml_buf_;
     BufferPtr rht_q_buf_;
@@ -534,6 +535,9 @@ private:
     PipelineBundle pipe_attention_prefill_{};
     PipelineBundle pipe_attention_prefill_f32_{};
     uint32_t attn_prefill_f32_br_ = 4u;
+    PipelineBundle pipe_attention_prefill_qs_[2][5]{};
+    bool has_attn_prefill_qs_ = false;
+    uint32_t attn_prefill_qs_br_ = 8u;
     PipelineBundle pipe_attention_prefill_wmma_[3]{};
     PipelineBundle pipe_attention_prefill_wmma_512_{};
     PipelineBundle pipe_attention_splitk_{};

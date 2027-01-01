@@ -353,7 +353,7 @@ inline constexpr KVDType qs_select_auto_kv_dtype(uint64_t kv_bytes_qs8,
     }
     if (hints.is_low_bw_backend && kv_max_seq_len >= 16384u && read_b6 > kLowBwLongReadThresh) {
         if (!hints.has_fast_int4_decode && kv_max_seq_len < 24576u &&
-            kv_bytes_qs6 <= avail_kv_budget && kv_bytes_qs6 * 100u <= avail_kv_budget * 35u) {
+            kv_bytes_qs6 <= avail_kv_budget && kv_bytes_qs6 * 100u <= avail_kv_budget * 45u) {
             if (out_reason) *out_reason = "low_bw_med_ctx_qs6";
             return KVDType::Q8_INT6;
         }

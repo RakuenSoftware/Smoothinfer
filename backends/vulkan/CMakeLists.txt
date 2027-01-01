@@ -40,6 +40,7 @@ set(SI_VK_SHADERS
   gemm_quant_nvfp4_wmma
   attention
   attention_prefill
+  attention_prefill_qs
   attention_prefill_wmma
   attention_prefill_wmma_hd512
   attention_prefill_wmma_i8

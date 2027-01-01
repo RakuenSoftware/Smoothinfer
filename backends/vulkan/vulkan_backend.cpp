@@ -24,6 +24,7 @@
 #include "add_spv.hpp"
 #include "argmax_spv.hpp"
 #include "attention_prefill_spv.hpp"
+#include "attention_prefill_qs_spv.hpp"
 #include "attention_prefill_wmma_spv.hpp"
 #include "attention_prefill_wmma_hd512_spv.hpp"
 #include "attention_prefill_wmma_i8_spv.hpp"
@@ -1728,6 +1729,24 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
         } else {
             (void)create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_f32_, attn_sg,
                                   {{0u, prefill_steps}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 1u}, {4u, f32_br}});
+        }
+        if (exact_sg != 0u && attn_sg_val <= 32u && (64u % attn_sg_val) == 0u) {
+            attn_prefill_qs_br_ = (attn_sg_val <= 16u) ? 8u : 4u;
+            bool ok_qs = true;
+            static constexpr uint32_t kQsHds[2] = {64u, 128u};
+            for (uint32_t hi = 0u; hi < 2u && ok_qs; ++hi) {
+                const uint32_t hd_v = kQsHds[hi];
+                const uint32_t steps = hd_v / attn_sg_val;
+                for (uint32_t mi = 0u; mi < 5u; ++mi) {
+                    if (!create_pipeline(spirv::attention_prefill_qs_spv, spirv::attention_prefill_qs_spv_words,
+                                         4, 44, pipe_attention_prefill_qs_[hi][mi], attn_sg,
+                                         {{0u, hd_v}, {1u, attn_sg_val}, {2u, steps}, {3u, mi}, {4u, attn_prefill_qs_br_}})) {
+                        ok_qs = false;
+                        break;
+                    }
+                }
+            }
+            has_attn_prefill_qs_ = ok_qs;
         }
     }
     if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_lx_256}}))) return st;

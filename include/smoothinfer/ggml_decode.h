@@ -205,12 +205,20 @@ RAD_GG_HD int32_t rad_ggml_pack_i8x4(int a, int b, int c, int d) {
                      ((uint32_t)(uint8_t)d << 24));
 }
 
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SI_XPU_HAS_SPIRV_SDOT) && SI_XPU_HAS_SPIRV_SDOT
+extern SYCL_EXTERNAL int32_t __spirv_SDotKHR(int32_t, int32_t, int32_t) noexcept;
+#endif
+
 /* Signed 4x int8 dot product accumulate: c + sum_{k=0..3} int8(a[k]) * int8(b[k]). */
 RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(SI_XPU_HAS_SPIRV_SDOT) && SI_XPU_HAS_SPIRV_SDOT
+    return c + __spirv_SDotKHR(a, b, 0);
 #elif defined(__SYCL_DEVICE_ONLY__) && defined(SI_XPU_HAS_DOT_ACC) && SI_XPU_HAS_DOT_ACC
-    return sycl::ext::oneapi::dot_acc(a, b, c);
+    return sycl::ext::oneapi::dot_acc(
+        sycl::bit_cast<sycl::vec<int8_t, 4>>(a),
+        sycl::bit_cast<sycl::vec<int8_t, 4>>(b), c);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
@@ -234,6 +242,14 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
     const int32_t b0 = (int8_t)(b & 0xFF), b1 = (int8_t)((b >> 8) & 0xFF),
                   b2 = (int8_t)((b >> 16) & 0xFF), b3 = (int8_t)((b >> 24) & 0xFF);
     return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
+}
+
+RAD_GG_HD int32_t rad_ggml_sdot4_0(int32_t a, int32_t b) {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SI_XPU_HAS_SPIRV_SDOT) && SI_XPU_HAS_SPIRV_SDOT
+    return __spirv_SDotKHR(a, b, 0);
+#else
+    return rad_ggml_sdot4(a, b, 0);
 #endif
 }
 

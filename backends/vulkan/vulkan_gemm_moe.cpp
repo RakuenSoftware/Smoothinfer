@@ -49,6 +49,18 @@ Status VulkanDevice::op_fused_gate_up_silu(Stream& s, const Buffer& x,
     const uint64_t work = 2ull * static_cast<uint64_t>(FF) * H;
     struct Push { uint32_t N, K, use_gelu; } pc{FF, H, gelu ? 1u : 0u};
     const uint32_t gx = (FF + 3u) / 4u;
+    if (has_dp4a_q8_ && !has_wmma_f16_ &&
+        ((gate_dt == DType::Q4_K && (H & 255u) == 0u) || (gate_dt == DType::Q8_0 && (H & 63u) == 0u)) &&
+        FF >= 32u) {
+        // Non-WMMA DP4A GPUs (e.g. Intel Xe-LP): 2x DP4A GEMV sharing cached A_q8_1 + silu_mul beats FP32 dot4_nib 2.2x!
+        const std::size_t up_bytes = static_cast<std::size_t>(M) * FF * sizeof(float);
+        if (Status st = ensure_buf(fused_up_buf_, up_bytes); !st) return st;
+        Status st = op_gemm(s, x, w_gate, act, {.M = M, .N = FF, .K = H, .trans_b = true, .b_dtype = gate_dt});
+        if (!st) return st;
+        st = op_gemm(s, x, w_up, *fused_up_buf_, {.M = M, .N = FF, .K = H, .trans_b = true, .b_dtype = up_dt});
+        if (!st) return st;
+        return op_silu_mul(s, act, *fused_up_buf_, act, {.count = M * FF, .gelu = gelu});
+    }
     if (gate_dt == DType::Q4_K && (H & 255u) == 0u) {
         return dispatch_compute(pipe_gate_up_silu_q4_k_, {&x, &w_gate, &w_up, &act},
                                 &pc, sizeof(pc), gx, 1, 1, 1u << 3, work);
@@ -85,6 +97,17 @@ Status VulkanDevice::op_fused_qkv(Stream& s, const Buffer& x,
     struct Push { uint32_t Q_dim, KV_dim, K; } pc{Q_dim, KV_dim, H};
     const uint32_t gx = (total_n + 7u) / 8u;
     const uint32_t wmask = (1u << 4) | (1u << 5) | (1u << 6);
+    if (has_dp4a_q8_ && !has_wmma_f16_ &&
+        (((q_dt == DType::Q4_K && k_dt == DType::Q4_K && (v_dt == DType::Q4_K || v_dt == DType::Q6_K)) && (H & 255u) == 0u) ||
+         (q_dt == DType::Q8_0 && k_dt == DType::Q8_0 && v_dt == DType::Q8_0 && (H & 63u) == 0u)) &&
+        Q_dim >= 32u && KV_dim >= 32u) {
+        // Non-WMMA DP4A GPUs (e.g. Intel Xe-LP): 3x DP4A GEMV sharing cached A_q8_1 beats FP32 dot4_nib!
+        Status st = op_gemm(s, x, wq, q, {.M = M, .N = Q_dim, .K = H, .trans_b = true, .b_dtype = q_dt});
+        if (!st) return st;
+        st = op_gemm(s, x, wk, k, {.M = M, .N = KV_dim, .K = H, .trans_b = true, .b_dtype = k_dt});
+        if (!st) return st;
+        return op_gemm(s, x, wv, v, {.M = M, .N = KV_dim, .K = H, .trans_b = true, .b_dtype = v_dt});
+    }
     if (q_dt == DType::Q4_K && k_dt == DType::Q4_K &&
         (v_dt == DType::Q4_K || v_dt == DType::Q6_K) && (H & 255u) == 0u) {
         const uint32_t vi = (v_dt == DType::Q6_K) ? 1u : 0u;
@@ -175,7 +198,7 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
                             (p.M <= 12u || !has_wmma_f16_) &&
                             (p.b_dtype == DType::Q5_K ||
                              (p.b_dtype == DType::Q6_K && (p.M >= 4u || p.N >= 32u)) ||
-                             (p.b_dtype == DType::Q4_K && p.M >= 4u));
+                             (p.b_dtype == DType::Q4_K && (p.M >= 4u || (!has_wmma_f16_ && p.N >= 32u))));
     if (dp4a_q8_ok || dp4a_k_ok) {
         if (Status qst = ensure_a_q8_1(a, static_cast<std::size_t>(p.M) * p.K); !qst) return qst;
         return dispatch_gemm_dp4a_prequant(b, c, p, dt_code, work);

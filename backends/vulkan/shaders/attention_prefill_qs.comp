@@ -1,0 +1,172 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Cooperative SLM FlashAttention-2 Prefill for Canonical QS Tiers (qs4/qs5/qs6/qs8/qs16, HD=64/128):
+// - Br=8 subgroups/WG (128 threads @ SIMD16), Bc=4 KV tokens cooperatively decoded into 4 KB SLM (s_K/s_V)
+// - Register-resident pre-scaled Q & O (only 16 floats/thread @ HD=128 -> zero Xe-LP spills!)
+// - Compile-time specialized SPEC_MODE (0=qs8, 1=qs6, 2=qs4, 3=qs5, 4=qs16) with zero runtime dtype branches.
+// Grid: (ceil(seq_q / Br), n_heads, 1), local_size = (attn_sg, Br, 1).
+layout(local_size_x = 16, local_size_x_id = 1, local_size_y = 8, local_size_y_id = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_HD    = 128u;
+layout(constant_id = 2) const uint SPEC_STEPS = 8u;
+layout(constant_id = 3) const uint SPEC_MODE  = 0u; // 0=qs8, 1=qs6, 2=qs4, 3=qs5, 4=qs16
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint  K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint  V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufO { float O[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_q;
+    uint seq_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos_offset;
+    float scale;
+    uint causal;
+    uint sliding_window;
+    float logit_softcap;
+    uint kv_dtype;
+} pc;
+
+shared float s_K[4][128];
+shared float s_V[4][128];
+
+#include "quant_common.glsl"
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint Br   = gl_WorkGroupSize.y;
+    uint wg_n = gl_WorkGroupSize.x * Br;
+    uint tid  = ly * gl_WorkGroupSize.x + lane;
+    uint q0   = gl_WorkGroupID.x * Br;
+    uint h    = gl_WorkGroupID.y;
+    if (q0 >= pc.seq_q || h >= pc.n_heads) return;
+
+    uint tq      = q0 + ly;
+    bool q_valid = (tq < pc.seq_q);
+    uint kv_h    = h / (pc.n_heads / pc.n_kv_heads);
+    uint q_base  = (tq * pc.n_heads + h) * SPEC_HD;
+
+    float q_reg[SPEC_STEPS];
+    float o_acc[SPEC_STEPS];
+    for (uint s = 0u; s < SPEC_STEPS; ++s) {
+        uint d = lane + s * gl_WorkGroupSize.x;
+        q_reg[s] = q_valid ? (Q[q_base + d] * pc.scale) : 0.0;
+        o_acc[s] = 0.0;
+    }
+
+    uint q_last    = min(pc.seq_q - 1u, q0 + Br - 1u);
+    uint wg_max_kv = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + q_last + 1u) : pc.seq_kv;
+    uint q0_max_kv = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv;
+    uint wg_min_kv = (pc.sliding_window > 0u && q0_max_kv > pc.sliding_window) ? (q0_max_kv - pc.sliding_window) : 0u;
+    uint my_max_kv = q_valid ? ((pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + tq + 1u) : pc.seq_kv) : 0u;
+    uint my_min_kv = (q_valid && pc.sliding_window > 0u && my_max_kv > pc.sliding_window) ? (my_max_kv - pc.sliding_window) : 0u;
+
+    const uint sc_w9 = (((SPEC_HD >> 5u) * 2u) + 3u) >> 2u;
+    const uint sc_w16 = ((SPEC_HD >> 4u) + 3u) >> 2u;
+    const uint lo_w   = SPEC_HD >> 3u;
+    const uint h_words_k = (SPEC_MODE == 4u) ? (SPEC_HD >> 1u) : (sc_w9 + (SPEC_HD >> 2u));
+    const uint h_words_v = (SPEC_MODE == 0u || SPEC_MODE == 4u) ? (sc_w9 + (SPEC_HD >> 2u))
+                         : (SPEC_MODE == 2u) ? (1u + 2u * sc_w16 + lo_w)
+                         : (SPEC_MODE == 3u) ? (1u + 2u * sc_w16 + lo_w + (SPEC_HD >> 5u))
+                                             : (1u + 2u * sc_w16 + lo_w + (SPEC_HD >> 4u));
+
+    float m_run = -3.402823466e+38;
+    float l_run = 0.0;
+
+    for (uint t0 = wg_min_kv; t0 < wg_max_kv; t0 += 4u) {
+        uint tile_n = min(4u, wg_max_kv - t0);
+        for (uint kt = 0u; kt < tile_n; ++kt) {
+            uint tok_h  = (t0 + kt) * pc.n_kv_heads + kv_h;
+            uint base_k = tok_h * h_words_k;
+            uint base_v = tok_h * h_words_v;
+            for (uint d = tid; d < SPEC_HD; d += wg_n) {
+                float kf;
+                if (SPEC_MODE == 4u) {
+                    vec2 h2 = unpackHalf2x16(K[base_k + (d >> 1u)]);
+                    kf = ((d & 1u) == 0u) ? h2.x : h2.y;
+                } else {
+                    uint b32 = d >> 5u;
+                    vec2 h2  = unpackHalf2x16(K[base_k + (b32 >> 1u)]);
+                    float ksc = ((b32 & 1u) == 0u) ? h2.x : h2.y;
+                    int kq = bitfieldExtract(int(K[base_k + sc_w9 + (d >> 2u)]), int((d & 3u) * 8u), 8);
+                    kf = float(kq) * ksc;
+                }
+                s_K[kt][d] = kf;
+
+                float vf;
+                if (SPEC_MODE == 0u || SPEC_MODE == 4u) {
+                    uint b32 = d >> 5u;
+                    vec2 h2  = unpackHalf2x16(V[base_v + (b32 >> 1u)]);
+                    float vsc = ((b32 & 1u) == 0u) ? h2.x : h2.y;
+                    int vq = bitfieldExtract(int(V[base_v + sc_w9 + (d >> 2u)]), int((d & 3u) * 8u), 8);
+                    vf = float(vq) * vsc;
+                } else if (SPEC_MODE == 2u) {
+                    float g  = uintBitsToFloat(V[base_v]);
+                    uint blk = d >> 4u;
+                    uint f0  = (V[base_v + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+                    uint fz  = (V[base_v + 1u + sc_w16 + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+                    uint n0  = (V[base_v + 1u + 2u * sc_w16 + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+                    int q0   = ((n0 & 8u) != 0u) ? -int(n0 & 7u) : int(n0 & 7u);
+                    vf = g * (fp8_e4m3_pos_to_f32(f0) * float(q0) + 7.0 * fp8_e4m3_signed_to_f32(fz));
+                } else {
+                    const bool is5 = (SPEC_MODE == 3u);
+                    const int kHalf = is5 ? 16 : 32;
+                    const float inv_lvl = is5 ? (1.0 / 32.0) : (1.0 / 64.0);
+                    vec2 g2 = unpackHalf2x16(V[base_v]);
+                    float gs_step = g2.x * (inv_lvl * (1.0 / 255.0));
+                    float gz_step = g2.y * (1.0 / 127.0);
+                    uint blk = d >> 4u;
+                    uint su  = (V[base_v + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+                    int  zi  = bitfieldExtract(int(V[base_v + 1u + sc_w16 + (blk >> 2u)]), int((blk & 3u) * 8u), 8);
+                    float sc_b  = gs_step * float(su);
+                    float z_eff = gz_step * float(zi) + 0.5 * sc_b;
+                    uint lo4 = (V[base_v + 1u + 2u * sc_w16 + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+                    uint hi  = is5
+                        ? ((V[base_v + 1u + 2u * sc_w16 + lo_w + (d >> 5u)] >> (d & 31u)) & 0x01u)
+                        : ((V[base_v + 1u + 2u * sc_w16 + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u);
+                    int qi = int(lo4 | (hi << 4u)) - kHalf;
+                    vf = fma(sc_b, float(qi), z_eff);
+                }
+                s_V[kt][d] = vf;
+            }
+        }
+        barrier();
+
+        for (uint kt = 0u; kt < tile_n; ++kt) {
+            uint tk = t0 + kt;
+            bool is_active = q_valid && (tk >= my_min_kv) && (tk < my_max_kv);
+            float partial = 0.0;
+            if (is_active) {
+                for (uint s = 0u; s < SPEC_STEPS; ++s) {
+                    partial = fma(q_reg[s], s_K[kt][lane + s * gl_WorkGroupSize.x], partial);
+                }
+            }
+            float score = subgroupAdd(partial);
+            if (is_active) {
+                if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+                float m_new = max(m_run, score);
+                float alpha = exp(m_run - m_new);
+                float p     = exp(score - m_new);
+                l_run = fma(l_run, alpha, p);
+                m_run = m_new;
+                for (uint s = 0u; s < SPEC_STEPS; ++s) {
+                    o_acc[s] = fma(o_acc[s], alpha, p * s_V[kt][lane + s * gl_WorkGroupSize.x]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (q_valid) {
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        for (uint s = 0u; s < SPEC_STEPS; ++s) {
+            O[q_base + lane + s * gl_WorkGroupSize.x] = o_acc[s] * inv_l;
+        }
+    }
+}
