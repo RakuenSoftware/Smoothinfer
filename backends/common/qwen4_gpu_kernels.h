@@ -9438,6 +9438,12 @@ __device__ __forceinline__ void si_ggml_w32_to_lds_fp16(const uint8_t* row_ptr, 
     const __fp16 d1_h = static_cast<__fp16>(w.d1);
     const v2hf hd0 = {d0_h, d0_h};
     const v2hf hd1 = {d1_h, d1_h};
+    constexpr bool kHasMin = (T == RAD_GG_Q4_0 || T == RAD_GG_Q4_1 || T == RAD_GG_Q5_0 || T == RAD_GG_Q5_1 ||
+                              T == RAD_GG_Q2_K || T == RAD_GG_Q3_K || T == RAD_GG_Q4_K || T == RAD_GG_Q5_K);
+    const __fp16 m0_h = static_cast<__fp16>(w.m0);
+    const __fp16 m1_h = static_cast<__fp16>(w.m1);
+    const v2hf hm0 = {m0_h, m0_h};
+    const v2hf hm1 = {m1_h, m1_h};
     const v2hf k1152 = {static_cast<__fp16>(1152.0f), static_cast<__fp16>(1152.0f)};
     auto* dst_u2 = reinterpret_cast<uint2*>(dst32);
     auto cvt_u32 = [](v2hf h) -> uint32_t {
@@ -9452,8 +9458,14 @@ __device__ __forceinline__ void si_ggml_w32_to_lds_fp16(const uint8_t* row_ptr, 
         const uint32_t p01 = ((u & 0x000000FFu) | ((u & 0x0000FF00u) << 8u)) | 0x64006400u;
         const uint32_t p23 = (((u >> 16u) & 0x000000FFu) | ((u >> 8u) & 0x00FF0000u)) | 0x64006400u;
         const v2hf hd = (g < 4u) ? hd0 : hd1;
-        dst_u2[g] = make_uint2(cvt_u32((cvt_h2(p01) - k1152) * hd),
-                               cvt_u32((cvt_h2(p23) - k1152) * hd));
+        if constexpr (kHasMin) {
+            const v2hf hm = (g < 4u) ? hm0 : hm1;
+            dst_u2[g] = make_uint2(cvt_u32((cvt_h2(p01) - k1152) * hd + hm),
+                                   cvt_u32((cvt_h2(p23) - k1152) * hd + hm));
+        } else {
+            dst_u2[g] = make_uint2(cvt_u32((cvt_h2(p01) - k1152) * hd),
+                                   cvt_u32((cvt_h2(p23) - k1152) * hd));
+        }
     }
 }
 #endif

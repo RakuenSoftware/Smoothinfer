@@ -334,7 +334,7 @@ Status CudaDevice::hc_read_fused_q8_mb(Buffer& h, const Buffer* prev_y, const Bu
     auto* n_q8   = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
     auto* lo_ptr = static_cast<float*>(hc_lo_->native_handle());
 
-    if (p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
+    if (n_q8 && p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
         si::gpu::k_hc_write_norm_q8_1_mb_1024<<<p.tokens * p.hc_count, 1024u, 0, stream_->handle()>>>(
             static_cast<float*>(h.native_handle()),
             prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
@@ -397,13 +397,23 @@ Status CudaDevice::hc_read_fused_batched_fallback(Stream& s, Buffer& h,
         n_q8 = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
     }
 
-    si::gpu::k_hc_write_norm_q8_1_batched<<<p.tokens * p.hc_count, 256u, 0, stream_->handle()>>>(
-        static_cast<float*>(h.native_handle()),
-        prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
-        prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
-        static_cast<const float*>(w_norm.native_handle()),
-        static_cast<float*>(view_n.native_handle()),
-        n_q8, p.tokens, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+    if (n_q8 && p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
+        si::gpu::k_hc_write_norm_q8_1_mb_1024<<<p.tokens * p.hc_count, 1024u, 0, stream_->handle()>>>(
+            static_cast<float*>(h.native_handle()),
+            prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
+            prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
+            static_cast<const float*>(w_norm.native_handle()),
+            static_cast<float*>(view_n.native_handle()),
+            n_q8, p.tokens, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+    } else {
+        si::gpu::k_hc_write_norm_q8_1_batched<<<p.tokens * p.hc_count, 256u, 0, stream_->handle()>>>(
+            static_cast<float*>(h.native_handle()),
+            prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
+            prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
+            static_cast<const float*>(w_norm.native_handle()),
+            static_cast<float*>(view_n.native_handle()),
+            n_q8, p.tokens, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+    }
     Status st = check_launch();
     if (!st) return st;
 
@@ -470,7 +480,7 @@ Status CudaDevice::hc_read_fused_m1(Buffer& h, const Buffer* prev_y, const Buffe
     auto* lo_ptr = static_cast<float*>(hc_lo_->native_handle());
 
     // 1. Optional prev hc_write + grouped RMSNorm + Q8_1 quantize (1024-thread + Hopper/Blackwell PDL!)
-    if (p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
+    if (n_q8 && p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
         si::gpu::si_launch_pdl(has_pdl_, dim3(p.hc_count), dim3(1024u), stream_->handle(),
             si::gpu::k_hc_write_norm_q8_1_m1_1024,
             static_cast<float*>(h.native_handle()),
